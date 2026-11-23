@@ -1,0 +1,599 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Schema;
+
+use DateTimeZone;
+use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\ConfigDiffer;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\Exception\ConfigValidationException;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Event\EventDispatcher;
+use PhrameCms\Core\Event\ListenerProvider;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Field\Type\StringFieldType;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\BundleSchemaCompiler;
+use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
+use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
+use PhrameCms\Entity\Schema\Config\FieldInstanceConfigSchemaProvider;
+use PhrameCms\Entity\Schema\Config\FieldStorageConfigSchemaProvider;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Workflow\WorkflowState;
+
+final class ConfigEntitySchemaRegistryTest extends TestCase
+{
+    public function testFullContentModelLifecycleAndReusableFieldStorageAcrossTwoBundles(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+
+        // 1. Create Entity Type
+        $contentType = new EntityTypeDefinition(
+            id: 'content',
+            label: 'Content',
+            description: 'Editorial content items',
+            revisionable: true,
+            translatable: false,
+        );
+        $registry->saveEntityType($contentType);
+
+        $loadedType = $registry->getEntityType('content');
+        self::assertNotNull($loadedType);
+        self::assertSame($contentType->toArray(), $loadedType->toArray());
+        self::assertCount(1, $registry->listEntityTypes());
+        self::assertTrue($storage->exists('entity.type.content'));
+
+        // 2. Create two Bundles under the same Entity Type
+        $articleBundle = new BundleDefinition('content', 'article', 'Article', 'Long-form news', WorkflowState::Draft);
+        $pageBundle = new BundleDefinition('content', 'page', 'Page', 'Static pages', WorkflowState::InReview);
+        $registry->saveBundle($articleBundle);
+        $registry->saveBundle($pageBundle);
+
+        self::assertSame($articleBundle->toArray(), $registry->getBundle('content', 'article')?->toArray());
+        self::assertSame($pageBundle->toArray(), $registry->getBundle('content', 'page')?->toArray());
+        self::assertCount(2, $registry->listBundles('content'));
+        self::assertCount(2, $registry->listBundles());
+
+        // 3. Create reusable Field Storage on entity type 'content'
+        $summaryStorage = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'summary',
+            type: 'text',
+            cardinality: 1,
+            settings: ['format' => 'markdown', 'maxLength' => 500],
+        );
+        $tagsStorage = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'tags',
+            type: 'string',
+            cardinality: 3,
+            settings: ['maxLength' => 40],
+        );
+        $registry->saveFieldStorage($summaryStorage);
+        $registry->saveFieldStorage($tagsStorage);
+
+        self::assertSame($summaryStorage->toArray(), $registry->getFieldStorage('content', 'summary')?->toArray());
+        self::assertCount(2, $registry->listFieldStorages('content'));
+        self::assertCount(2, $registry->listFieldStorages());
+
+        // 4. Attach 'summary' FieldStorage to BOTH 'article' and 'page' with independent instance overrides
+        $articleSummary = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'summary',
+            label: 'Article Summary',
+            description: 'Required teaser for article feeds',
+            required: true,
+            defaultValue: null,
+            constraints: ['maxLength' => 200],
+            apiVisible: true,
+        );
+        $pageSummary = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'page',
+            fieldName: 'summary',
+            label: 'Meta Summary',
+            description: 'Optional SEO summary',
+            required: false,
+            defaultValue: 'Default page summary',
+            constraints: ['maxLength' => 160],
+            apiVisible: false,
+        );
+        $articleTags = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'tags',
+            label: 'Article Tags',
+            defaultValue: ['general'],
+        );
+
+        $registry->saveFieldInstance($articleSummary);
+        $registry->saveFieldInstance($pageSummary);
+        $registry->saveFieldInstance($articleTags);
+
+        self::assertSame($articleSummary->toArray(), $registry->getFieldInstance('content', 'article', 'summary')?->toArray());
+        self::assertSame($pageSummary->toArray(), $registry->getFieldInstance('content', 'page', 'summary')?->toArray());
+        self::assertCount(2, $registry->listFieldInstances('content', 'article'));
+        self::assertCount(1, $registry->listFieldInstances('content', 'page'));
+
+        // 5. Verify BundleSchemaCompiler compiles distinct schemas reusing the same FieldStorage
+        $compiler = new BundleSchemaCompiler($registry, FieldTypeRegistry::withBuiltInTypes());
+        $articleSchema = $compiler->compile('content', 'article');
+        $pageSchema = $compiler->compile('content', 'page');
+
+        self::assertSame(['summary'], $articleSchema['required']);
+        self::assertArrayNotHasKey('required', $pageSchema);
+        /** @var array<string, array<string, mixed>> $articleProps */
+        $articleProps = $articleSchema['properties'];
+        /** @var array<string, array<string, mixed>> $pageProps */
+        $pageProps = $pageSchema['properties'];
+        self::assertSame(200, $articleProps['summary']['maxLength']);
+        self::assertSame(160, $pageProps['summary']['maxLength']);
+        self::assertSame('Default page summary', $pageProps['summary']['default']);
+
+        // 6. Verify deleting attached FieldStorage is rejected until all instances are detached
+        try {
+            $registry->deleteFieldStorage('content', 'summary');
+            self::fail('Expected SchemaConflictException when deleting attached field storage.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('article', $e->getMessage());
+            self::assertStringContainsString('page', $e->getMessage());
+        }
+
+        $registry->deleteFieldInstance('content', 'article', 'summary');
+        // Still attached to 'page'
+        try {
+            $registry->deleteFieldStorage('content', 'summary');
+            self::fail('Expected SchemaConflictException while still attached to page.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('page', $e->getMessage());
+        }
+
+        // Detach from 'page', then deletion succeeds
+        $registry->deleteFieldInstance('content', 'page', 'summary');
+        $registry->deleteFieldStorage('content', 'summary');
+        self::assertNull($registry->getFieldStorage('content', 'summary'));
+        self::assertFalse($storage->exists('field.storage.content.summary'));
+
+        // Clean up remaining definitions in reverse dependency order
+        $registry->deleteFieldInstance('content', 'article', 'tags');
+        $registry->deleteFieldStorage('content', 'tags');
+        $registry->deleteBundle('content', 'article');
+        $registry->deleteBundle('content', 'page');
+        $registry->deleteEntityType('content');
+
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listBundles());
+        self::assertSame([], $registry->listFieldStorages());
+    }
+
+    public function testAllFourConfigSchemaProvidersValidateViaConfigManagerImport(): void
+    {
+        $providers = ConfigEntitySchemaRegistry::schemaProviders();
+        self::assertCount(4, $providers);
+        self::assertInstanceOf(EntityTypeConfigSchemaProvider::class, $providers[0]);
+        self::assertInstanceOf(BundleConfigSchemaProvider::class, $providers[1]);
+        self::assertInstanceOf(FieldStorageConfigSchemaProvider::class, $providers[2]);
+        self::assertInstanceOf(FieldInstanceConfigSchemaProvider::class, $providers[3]);
+
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+
+        $result = $configManager->import([
+            'entity.type.content' => [
+                'id' => 'content',
+                'label' => 'Content',
+                'description' => 'All editorial content',
+                'revisionable' => true,
+                'translatable' => false,
+            ],
+            'entity.bundle.content.article' => [
+                'entityType' => 'content',
+                'id' => 'article',
+                'label' => 'Article',
+                'description' => 'News articles',
+                'defaultState' => 'draft',
+            ],
+            'field.storage.content.title' => [
+                'entityType' => 'content',
+                'name' => 'title',
+                'type' => 'string',
+                'cardinality' => 1,
+                'settings' => ['maxLength' => 255],
+            ],
+            'field.instance.content.article.title' => [
+                'entityType' => 'content',
+                'bundle' => 'article',
+                'fieldName' => 'title',
+                'label' => 'Title',
+                'description' => 'Article headline',
+                'required' => true,
+                'defaultValue' => null,
+                'constraints' => ['minLength' => 3],
+                'apiVisible' => true,
+            ],
+        ]);
+
+        self::assertFalse($result->dryRun);
+        self::assertCount(4, $result->diff->created);
+
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+        self::assertSame('Article', $registry->getBundle('content', 'article')?->label);
+        self::assertSame(255, $registry->getFieldStorage('content', 'title')?->settings['maxLength']);
+        self::assertTrue($registry->getFieldInstance('content', 'article', 'title')?->required);
+    }
+
+    public function testConfigManagerRejectsInvalidPayloadsAcrossAllFourPrefixes(): void
+    {
+        $providers = ConfigEntitySchemaRegistry::schemaProviders();
+        $expectedPrefixes = ['entity.type.', 'entity.bundle.', 'field.storage.', 'field.instance.'];
+        foreach ($providers as $index => $provider) {
+            $schema = $provider->schema();
+            self::assertSame($expectedPrefixes[$index], $provider->prefix());
+            self::assertSame(BundleSchemaCompiler::JSON_SCHEMA_DRAFT, $schema['$schema']);
+            self::assertFalse($schema['additionalProperties']);
+        }
+
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+
+        $invalidConfigs = [
+            // entity.type.*
+            'entity.type missing id' => ['entity.type.a' => ['label' => 'A']],
+            'entity.type missing label' => ['entity.type.a' => ['id' => 'a']],
+            'entity.type bad id pattern' => ['entity.type.a' => ['id' => 'BadType', 'label' => 'Bad']],
+            'entity.type bad id type' => ['entity.type.a' => ['id' => 123, 'label' => 'Bad']],
+            'entity.type bad label type' => ['entity.type.a' => ['id' => 'a', 'label' => 123]],
+            'entity.type bad description type' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'description' => 123]],
+            'entity.type bad revisionable type' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'revisionable' => 'yes']],
+            'entity.type bad translatable type' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'translatable' => 'no']],
+            'entity.type extra prop' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'extra' => 1]],
+            // entity.bundle.*
+            'entity.bundle missing entityType' => ['entity.bundle.c.b' => ['id' => 'b', 'label' => 'B']],
+            'entity.bundle missing id' => ['entity.bundle.c.b' => ['entityType' => 'c', 'label' => 'B']],
+            'entity.bundle missing label' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b']],
+            'entity.bundle bad entityType type' => ['entity.bundle.c.b' => ['entityType' => 1, 'id' => 'b', 'label' => 'B']],
+            'entity.bundle bad id type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 1, 'label' => 'B']],
+            'entity.bundle bad label type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 1]],
+            'entity.bundle bad description type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'description' => 1]],
+            'entity.bundle bad defaultState enum' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 'invalid_state']],
+            'entity.bundle bad defaultState type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 1]],
+            'entity.bundle extra prop' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'extra' => true]],
+            // field.storage.*
+            'field.storage missing entityType' => ['field.storage.c.f' => ['name' => 'f', 'type' => 'string']],
+            'field.storage bad entityType type' => ['field.storage.c.f' => ['entityType' => 1, 'name' => 'f', 'type' => 'string']],
+            'field.storage bad name type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 1, 'type' => 'string']],
+            'field.storage bad type type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 1]],
+            'field.storage bad cardinality min' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => -5]],
+            'field.storage bad cardinality type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => 'many']],
+            'field.storage bad settings type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'settings' => ['list']]],
+            'field.storage extra prop' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'extra' => 1]],
+            // field.instance.*
+            'field.instance missing entityType' => ['field.instance.c.b.f' => ['bundle' => 'b', 'fieldName' => 'f', 'label' => 'F']],
+            'field.instance bad entityType type' => ['field.instance.c.b.f' => ['entityType' => 1, 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F']],
+            'field.instance bad bundle type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 1, 'fieldName' => 'f', 'label' => 'F']],
+            'field.instance bad fieldName type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 1, 'label' => 'F']],
+            'field.instance bad label type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 1]],
+            'field.instance bad description type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'description' => 1]],
+            'field.instance bad required type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'required' => 'yes']],
+            'field.instance bad constraints type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'constraints' => ['list']]],
+            'field.instance bad apiVisible type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'apiVisible' => 'yes']],
+            'field.instance extra prop' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'unknownProp' => true]],
+        ];
+
+        foreach ($invalidConfigs as $label => $payload) {
+            try {
+                $configManager->import($payload);
+                self::fail(sprintf('Expected ConfigValidationException for "%s".', $label));
+            } catch (ConfigValidationException $e) {
+                self::assertNotEmpty($e->validationResult()->errors);
+            }
+        }
+
+        // Atomic import failure: nothing persisted
+        self::assertSame([], $storage->listAll());
+    }
+
+    public function testIntegrityConflictsThrowSchemaConflictAndUnknownFieldTypeExceptions(): void
+    {
+        $configManager = $this->createConfigManager(new InMemoryConfigStorage());
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        // Save bundle without entity type
+        try {
+            $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+            self::fail('Expected SchemaConflictException when parent entity type is missing.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('parent entity type', $e->getMessage());
+        }
+
+        // Save field storage without entity type
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+            self::fail('Expected SchemaConflictException when parent entity type is missing.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('parent entity type', $e->getMessage());
+        }
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+
+        // Save field storage with unknown field type
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'unknown_field'));
+            self::fail('Expected UnknownFieldTypeException for unknown field type.');
+        } catch (UnknownFieldTypeException $e) {
+            self::assertStringContainsString('unknown_field', $e->getMessage());
+        }
+
+        // Attach field instance without bundle
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        try {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title'));
+            self::fail('Expected SchemaConflictException when bundle does not exist.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('bundle', $e->getMessage());
+        }
+
+        // Attach field instance without field storage
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        try {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'missing_field', 'Missing'));
+            self::fail('Expected SchemaConflictException when field storage does not exist.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('field storage', $e->getMessage());
+        }
+
+        // Attach valid instance, then check conflict rules on type change, deleteBundle, deleteEntityType
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title'));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'integer'));
+            self::fail('Expected SchemaConflictException when changing type of attached storage.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('Cannot change field storage', $e->getMessage());
+        }
+
+        try {
+            $registry->deleteBundle('content', 'article');
+            self::fail('Expected SchemaConflictException when deleting bundle with attached instances.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('still attached', $e->getMessage());
+        }
+
+        try {
+            $registry->deleteEntityType('content');
+            self::fail('Expected SchemaConflictException when deleting entity type with bundles.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('bundle', $e->getMessage());
+        }
+
+        $registry->deleteFieldInstance('content', 'article', 'title');
+        $registry->deleteBundle('content', 'article');
+
+        try {
+            $registry->deleteEntityType('content');
+            self::fail('Expected SchemaConflictException when deleting entity type with field storages.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('field storage', $e->getMessage());
+        }
+    }
+
+    public function testFilteringByEntityTypeAndCorruptStoredConfigHandling(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'tag', 'Tag'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+
+        self::assertCount(1, $registry->listBundles('content'));
+        self::assertSame('article', $registry->listBundles('content')[0]->id);
+        self::assertCount(1, $registry->listFieldStorages('taxonomy_term'));
+        self::assertSame('name', $registry->listFieldStorages('taxonomy_term')[0]->name);
+        self::assertNull($registry->getEntityType('missing'));
+        self::assertNull($registry->getBundle('content', 'missing'));
+        self::assertNull($registry->getFieldStorage('content', 'missing'));
+        self::assertNull($registry->getFieldInstance('content', 'article', 'missing'));
+
+        // Updating storage settings (without changing type) succeeds even while attached
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string', settings: ['maxLength' => 120]));
+        self::assertSame(120, $registry->getFieldStorage('content', 'title')?->settings['maxLength']);
+
+        // Mismatched id in raw storage raises EntityException
+        $storage->write('entity.type.corrupt', ['id' => 'other', 'label' => 'Corrupt']);
+        try {
+            $registry->getEntityType('corrupt');
+            self::fail('Expected EntityException for mismatched id.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('mismatched id', $e->getMessage());
+        }
+
+        // Changing storage type succeeds when not attached to any bundle
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'unused', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'unused', 'integer'));
+        self::assertSame('integer', $registry->getFieldStorage('content', 'unused')?->type);
+
+        // Minimal config hydration uses defaults
+        $storage->write('entity.type.minimal', ['id' => 'minimal', 'label' => 'Minimal']);
+        $minimalType = $registry->getEntityType('minimal');
+        self::assertNotNull($minimalType);
+        self::assertSame('', $minimalType->description);
+        self::assertTrue($minimalType->revisionable);
+        self::assertFalse($minimalType->translatable);
+
+        $storage->write('entity.bundle.minimal.item', ['entityType' => 'minimal', 'id' => 'item', 'label' => 'Item']);
+        $minimalBundle = $registry->getBundle('minimal', 'item');
+        self::assertNotNull($minimalBundle);
+        self::assertSame(WorkflowState::Draft, $minimalBundle->defaultState);
+
+        $storage->write('field.storage.minimal.code', ['entityType' => 'minimal', 'name' => 'code', 'type' => 'string']);
+        $minimalStorage = $registry->getFieldStorage('minimal', 'code');
+        self::assertNotNull($minimalStorage);
+        self::assertSame(1, $minimalStorage->cardinality);
+        self::assertSame([], $minimalStorage->settings);
+
+        $storage->write('field.instance.minimal.item.code', [
+            'entityType' => 'minimal',
+            'bundle' => 'item',
+            'fieldName' => 'code',
+            'label' => 'Code',
+        ]);
+        $minimalInstance = $registry->getFieldInstance('minimal', 'item', 'code');
+        self::assertNotNull($minimalInstance);
+        self::assertFalse($minimalInstance->required);
+        self::assertNull($minimalInstance->defaultValue);
+        self::assertSame([], $minimalInstance->constraints);
+        self::assertTrue($minimalInstance->apiVisible);
+
+        // Corrupt stored config triggers EntityException
+        $storage->write('entity.type.bad_bool', ['id' => 'bad_bool', 'label' => 'Bad', 'revisionable' => 'yes']);
+        try {
+            $registry->getEntityType('bad_bool');
+            self::fail('Expected EntityException for invalid bool.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('boolean', $e->getMessage());
+        }
+        $storage->delete('entity.type.bad_bool');
+        $storage->delete('entity.type.corrupt');
+
+        // Multiple entity types & prefix boundary isolation (e.g., 'user' vs 'user_profile')
+        $registry->saveEntityType(new EntityTypeDefinition('user', 'User'));
+        $registry->saveEntityType(new EntityTypeDefinition('user_profile', 'User Profile'));
+        self::assertCount(5, $registry->listEntityTypes());
+        $registry->saveBundle(new BundleDefinition('user', 'account', 'Account'));
+        $registry->saveBundle(new BundleDefinition('user_profile', 'bio', 'Bio'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('user', 'bio_text', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('user_profile', 'bio_text', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('user_profile', 'bio', 'bio_text', 'Bio Text'));
+        self::assertCount(1, $registry->listBundles('user'));
+        self::assertCount(1, $registry->listFieldStorages('user'));
+        // Deleting 'user.bio_text' must NOT conflict with 'user_profile.bio.bio_text'
+        $registry->deleteFieldStorage('user', 'bio_text');
+        self::assertNull($registry->getFieldStorage('user', 'bio_text'));
+
+        // Sorted conflict bundle names when multiple bundles attach the same storage
+        $registry->saveBundle(new BundleDefinition('content', 'zeta', 'Zeta'));
+        $registry->saveBundle(new BundleDefinition('content', 'alpha', 'Alpha'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'zeta', 'title', 'Title'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'alpha', 'title', 'Title'));
+        try {
+            $registry->deleteFieldStorage('content', 'title');
+            self::fail('Expected SchemaConflictException listing sorted bundles.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('alpha, article, zeta', $e->getMessage());
+        }
+
+        // Prefix boundary on listFieldInstances ('art' vs 'article')
+        $registry->saveBundle(new BundleDefinition('content', 'art', 'Art'));
+        self::assertSame([], $registry->listFieldInstances('content', 'art'));
+
+        // Custom FieldTypeRegistry injection is respected
+        $restrictedRegistry = new ConfigEntitySchemaRegistry($configManager, new FieldTypeRegistry([new StringFieldType()]));
+        try {
+            $restrictedRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'count', 'integer'));
+            self::fail('Expected UnknownFieldTypeException with restricted FieldTypeRegistry.');
+        } catch (UnknownFieldTypeException $e) {
+            self::assertStringContainsString('integer', $e->getMessage());
+        }
+
+        // Mismatched bundle / storage / instance identifiers
+        $storage->write('entity.bundle.content.mismatch', ['entityType' => 'content', 'id' => 'other', 'label' => 'M']);
+        try {
+            $registry->getBundle('content', 'mismatch');
+            self::fail('Expected EntityException for bundle mismatch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('mismatched entityType/id', $e->getMessage());
+        }
+
+        $storage->write('field.storage.content.mismatch', ['entityType' => 'content', 'name' => 'other', 'type' => 'string']);
+        try {
+            $registry->getFieldStorage('content', 'mismatch');
+            self::fail('Expected EntityException for storage mismatch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('mismatched entityType/name', $e->getMessage());
+        }
+
+        $storage->write('field.instance.content.article.mismatch', [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'fieldName' => 'other',
+            'label' => 'M',
+        ]);
+        try {
+            $registry->getFieldInstance('content', 'article', 'mismatch');
+            self::fail('Expected EntityException for instance mismatch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('mismatched identifiers', $e->getMessage());
+        }
+
+        // Invalid machine names rejected on get/delete/list methods
+        $invalidCalls = [
+            static fn() => $registry->getEntityType('Bad'),
+            static fn() => $registry->deleteEntityType('Bad'),
+            static fn() => $registry->getBundle('Bad', 'article'),
+            static fn() => $registry->getBundle('content', 'Bad'),
+            static fn() => $registry->deleteBundle('Bad', 'article'),
+            static fn() => $registry->deleteBundle('content', 'Bad'),
+            static fn() => $registry->listBundles('Bad'),
+            static fn() => $registry->getFieldStorage('Bad', 'title'),
+            static fn() => $registry->getFieldStorage('content', 'Bad'),
+            static fn() => $registry->deleteFieldStorage('Bad', 'title'),
+            static fn() => $registry->deleteFieldStorage('content', 'Bad'),
+            static fn() => $registry->listFieldStorages('Bad'),
+            static fn() => $registry->getFieldInstance('Bad', 'article', 'title'),
+            static fn() => $registry->getFieldInstance('content', 'Bad', 'title'),
+            static fn() => $registry->getFieldInstance('content', 'article', 'Bad'),
+            static fn() => $registry->deleteFieldInstance('Bad', 'article', 'title'),
+            static fn() => $registry->deleteFieldInstance('content', 'Bad', 'title'),
+            static fn() => $registry->deleteFieldInstance('content', 'article', 'Bad'),
+            static fn() => $registry->listFieldInstances('Bad', 'article'),
+            static fn() => $registry->listFieldInstances('content', 'Bad'),
+        ];
+
+        foreach ($invalidCalls as $call) {
+            try {
+                $call();
+                self::fail('Expected EntityException for invalid machine name.');
+            } catch (EntityException) {
+            }
+        }
+    }
+
+    private function createConfigManager(InMemoryConfigStorage $storage): ConfigManager
+    {
+        $clock = new SystemClock(new DateTimeZone('UTC'));
+        $snapshotStore = new InMemorySnapshotStore($clock);
+
+        return new ConfigManager(
+            storage: $storage,
+            snapshotStore: $snapshotStore,
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            differ: new ConfigDiffer(),
+            eventDispatcher: new EventDispatcher(new ListenerProvider()),
+            clock: $clock,
+        );
+    }
+}

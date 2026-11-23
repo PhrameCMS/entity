@@ -1,0 +1,832 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Storage;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Event\EventDispatcher;
+use PhrameCms\Core\Event\ListenerProvider;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Model\EntityQuery;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\BundleSchemaCompiler;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
+use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use Psr\Clock\ClockInterface;
+
+abstract class DatabaseEntityRepositoryTestCase extends TestCase
+{
+    abstract protected function createConnection(): ConnectionInterface;
+
+    public function testEntityCrudAndImmutableRevisionHistoryOrdering(): void
+    {
+        $clock = new class (new DateTimeImmutable('2026-11-23T10:00:00+00:00', new DateTimeZone('UTC'))) implements ClockInterface {
+            public function __construct(public DateTimeImmutable $current) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->current;
+            }
+        };
+
+        [$repository, , $connection] = $this->createArticleRepository($clock);
+        self::assertInstanceOf(EntityRepositoryInterface::class, $repository);
+
+        // Blank ID lookup returns null before creating tables
+        self::assertNull($repository->findById('   '));
+        self::assertFalse($connection->schema()->hasTable(EntitySchemaInstaller::ENTITIES_TABLE));
+
+        // Create with default state (draft), default field value ('Pending review'), and datetime normalization (+02:00 -> UTC)
+        $created = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'First Post',
+                'slug' => 'first-post',
+                'published_at' => '2026-11-23T12:00:00+02:00',
+                'views' => 10,
+                'featured' => true,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            logMessage: 'Initial draft',
+            id: 'ent_article_1',
+        );
+
+        self::assertSame('ent_article_1', $created->id);
+        self::assertSame('content', $created->entityType);
+        self::assertSame('article', $created->bundle);
+        self::assertSame(WorkflowState::Draft, $created->state);
+        self::assertSame('Pending review', $created->fields['status_note']);
+        self::assertSame('2026-11-23T10:00:00Z', $created->fields['published_at']);
+        self::assertSame('usr_1', $created->createdBy);
+        self::assertSame('usr_1', $created->updatedBy);
+        self::assertSame('2026-11-23T10:00:00+00:00', $created->createdAt->format(\DateTimeInterface::ATOM));
+
+        $fetched = $repository->findById('ent_article_1');
+        self::assertNotNull($fetched);
+        self::assertSame($created->toArray(), $fetched->toArray());
+
+        // Update 1 (same clock tick to verify seq tie-breaking in revision ordering)
+        $updated1 = $repository->update(
+            entityId: 'ent_article_1',
+            fields: ['title' => 'First Post Revised', 'status_note' => 'Ready for edit'],
+            actorId: 'agt_1',
+            actorType: ActorType::Agent,
+            logMessage: 'AI copy edit',
+        );
+        self::assertNotSame($created->revisionId, $updated1->revisionId);
+        self::assertSame('First Post Revised', $updated1->fields['title']);
+        self::assertSame('first-post', $updated1->fields['slug']);
+        self::assertSame('Ready for edit', $updated1->fields['status_note']);
+        self::assertSame('usr_1', $updated1->createdBy);
+        self::assertSame('agt_1', $updated1->updatedBy);
+
+        // Transition at a later timestamp
+        $clock->current = new DateTimeImmutable('2026-11-23T11:00:00+00:00', new DateTimeZone('UTC'));
+        $published = $repository->transition(
+            entityId: 'ent_article_1',
+            target: WorkflowState::Published,
+            actorId: 'usr_editor',
+            actorType: ActorType::Human,
+            logMessage: 'Published live',
+        );
+        self::assertSame(WorkflowState::Published, $published->state);
+        self::assertNotSame($updated1->revisionId, $published->revisionId);
+
+        // Verify immutable revision history is ordered newest-first
+        $revisions = $repository->revisions('ent_article_1');
+        self::assertCount(3, $revisions);
+
+        self::assertSame($published->revisionId, $revisions[0]->revisionId);
+        self::assertSame(WorkflowState::Published, $revisions[0]->state);
+        self::assertSame('usr_editor', $revisions[0]->actorId);
+        self::assertSame(ActorType::Human, $revisions[0]->actorType);
+        self::assertSame('Published live', $revisions[0]->logMessage);
+
+        self::assertSame($updated1->revisionId, $revisions[1]->revisionId);
+        self::assertSame(WorkflowState::Draft, $revisions[1]->state);
+        self::assertSame('First Post Revised', $revisions[1]->fields['title']);
+        self::assertSame('agt_1', $revisions[1]->actorId);
+        self::assertSame(ActorType::Agent, $revisions[1]->actorType);
+        self::assertSame('AI copy edit', $revisions[1]->logMessage);
+
+        // First revision preserved original immutable fields!
+        self::assertSame($created->revisionId, $revisions[2]->revisionId);
+        self::assertSame(WorkflowState::Draft, $revisions[2]->state);
+        self::assertSame('First Post', $revisions[2]->fields['title']);
+        self::assertSame('Pending review', $revisions[2]->fields['status_note']);
+        self::assertSame('usr_1', $revisions[2]->actorId);
+        self::assertSame(ActorType::Human, $revisions[2]->actorType);
+        self::assertSame('Initial draft', $revisions[2]->logMessage);
+
+        // Clear optional field with null on update (alongside a subsequent field to verify loop continues)
+        $cleared = $repository->update('ent_article_1', ['status_note' => null, 'views' => 42], 'usr_1', ActorType::Human, 'Cleared note');
+        self::assertArrayNotHasKey('status_note', $cleared->fields);
+        self::assertSame(42, $cleared->fields['views']);
+        $reloadedAfterUpdate = $repository->findById('ent_article_1');
+        self::assertNotNull($reloadedAfterUpdate);
+        self::assertSame($cleared->revisionId, $reloadedAfterUpdate->revisionId);
+
+        // Delete entity and verify it and its revisions are removed from DB
+        $repository->delete('ent_article_1');
+        self::assertNull($repository->findById('ent_article_1'));
+        self::assertSame(
+            0,
+            $connection->query()
+                ->table(EntitySchemaInstaller::REVISIONS_TABLE)
+                ->where('entity_id', '=', 'ent_article_1')
+                ->count(),
+        );
+
+        $this->expectException(EntityNotFoundException::class);
+        $repository->revisions('ent_article_1');
+    }
+
+    public function testWorkflowTransitionsValidAndInvalid(): void
+    {
+        [$repository] = $this->createArticleRepository();
+
+        $entity = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Workflow Item', 'slug' => 'workflow-item'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame(WorkflowState::Draft, $entity->state);
+
+        // draft -> in_review -> published -> archived -> draft -> published -> draft -> archived -> draft
+        $entity = $repository->transition($entity->id, WorkflowState::InReview, 'usr_1', ActorType::Human);
+        self::assertSame(WorkflowState::InReview, $entity->state);
+
+        $entity = $repository->transition($entity->id, WorkflowState::Draft, 'usr_1', ActorType::Human);
+        self::assertSame(WorkflowState::Draft, $entity->state);
+
+        $entity = $repository->transition($entity->id, WorkflowState::InReview, 'usr_1', ActorType::Human);
+        $entity = $repository->transition($entity->id, WorkflowState::Archived, 'usr_1', ActorType::Human);
+        self::assertSame(WorkflowState::Archived, $entity->state);
+
+        // Invalid: archived -> published
+        try {
+            $repository->transition($entity->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+            self::fail('Expected InvalidWorkflowTransitionException for archived -> published.');
+        } catch (InvalidWorkflowTransitionException $e) {
+            self::assertStringContainsString('archived', $e->getMessage());
+            self::assertStringContainsString('published', $e->getMessage());
+        }
+
+        // Invalid: archived -> in_review
+        try {
+            $repository->transition($entity->id, WorkflowState::InReview, 'usr_1', ActorType::Human);
+            self::fail('Expected InvalidWorkflowTransitionException for archived -> in_review.');
+        } catch (InvalidWorkflowTransitionException $e) {
+            self::assertStringContainsString('in_review', $e->getMessage());
+        }
+
+        // Valid: archived -> draft -> published
+        $entity = $repository->transition($entity->id, WorkflowState::Draft, 'usr_1', ActorType::Human);
+        $entity = $repository->transition($entity->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+        self::assertSame(WorkflowState::Published, $entity->state);
+
+        // Verify persisted state & revisionId on reload after transition
+        $reloadedPublished = $repository->findById($entity->id);
+        self::assertNotNull($reloadedPublished);
+        self::assertSame($entity->revisionId, $reloadedPublished->revisionId);
+        self::assertSame(WorkflowState::Published, $reloadedPublished->state);
+
+        // Invalid: published -> in_review
+        try {
+            $repository->transition($entity->id, WorkflowState::InReview, 'usr_1', ActorType::Human);
+            self::fail('Expected InvalidWorkflowTransitionException for published -> in_review.');
+        } catch (InvalidWorkflowTransitionException $e) {
+            self::assertStringContainsString('published', $e->getMessage());
+        }
+
+        // Invalid: self-transition published -> published
+        $this->expectException(InvalidWorkflowTransitionException::class);
+        $repository->transition($entity->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+    }
+
+    public function testEntityReferenceValidationChecksExistenceEntityTypeAndAllowedBundles(): void
+    {
+        [$repository, $registry] = $this->createArticleRepository();
+
+        // Register taxonomy_term entity type with 'topic' and 'category' bundles, plus 'media' type
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'topic', 'Topic'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'category', 'Category'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'topic', 'name', 'Name', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'category', 'name', 'Name', required: true));
+
+        $registry->saveEntityType(new EntityTypeDefinition('media', 'Media'));
+        $registry->saveBundle(new BundleDefinition('media', 'image', 'Image'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('media', 'url', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('media', 'image', 'url', 'URL', required: true));
+
+        // Add single and multi-value entity_reference fields to 'content.article'
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'primary_category',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['category']],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'topics',
+            type: 'entity_reference',
+            cardinality: 3,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic', 'category']],
+        ));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'primary_category', 'Primary Category'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'topics',
+            label: 'Topics',
+            constraints: ['target_bundles' => ['topic']],
+        ));
+
+        $cat = $repository->create('taxonomy_term', 'category', ['name' => 'Engineering'], 'usr_1', ActorType::Human, id: 'term_cat_1');
+        $topic1 = $repository->create('taxonomy_term', 'topic', ['name' => 'PHP'], 'usr_1', ActorType::Human, id: 'term_topic_1');
+        $topic2 = $repository->create('taxonomy_term', 'topic', ['name' => 'AI'], 'usr_1', ActorType::Human, id: 'term_topic_2');
+        $image = $repository->create('media', 'image', ['url' => 'https://example.test/a.png'], 'usr_1', ActorType::Human, id: 'media_1');
+
+        // Valid references succeed
+        $article = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'Typed CMS',
+                'slug' => 'typed-cms',
+                'primary_category' => $cat->id,
+                'topics' => [$topic1->id, $topic2->id],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame($cat->id, $article->fields['primary_category']);
+        self::assertSame([$topic1->id, $topic2->id], $article->fields['topics']);
+
+        // Missing target entity ID rejected on create
+        try {
+            $repository->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Bad Ref', 'slug' => 'bad-ref', 'primary_category' => 'missing_id'],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected EntityException for missing reference target.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+        }
+
+        // Wrong target_entity_type rejected
+        try {
+            $repository->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Wrong Type', 'slug' => 'wrong-type', 'primary_category' => $image->id],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected EntityException for wrong target entity type.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('expected "taxonomy_term"', $e->getMessage());
+        }
+
+        // Disallowed target_bundles rejected on update
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('expected one of [topic]');
+        $repository->update(
+            entityId: $article->id,
+            fields: ['topics' => [$topic1->id, $cat->id]],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+    }
+
+    public function testFilteringSortingAndPaginationViaEntityQuery(): void
+    {
+        $clock = new class (new DateTimeImmutable('2026-11-23T10:00:00+00:00', new DateTimeZone('UTC'))) implements ClockInterface {
+            public function __construct(public DateTimeImmutable $current) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->current;
+            }
+        };
+
+        [$repository, $registry] = $this->createArticleRepository($clock);
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'tags', 'Tags'));
+
+        $repository->create('content', 'article', [
+            'title' => 'Alpha PHP Guide',
+            'slug' => 'alpha-php-guide',
+            'views' => 100,
+            'featured' => true,
+            'tags' => ['php', 'cms'],
+        ], 'usr_1', ActorType::Human, WorkflowState::Published, id: 'ent_1');
+
+        $clock->current = new DateTimeImmutable('2026-11-23T10:05:00+00:00', new DateTimeZone('UTC'));
+        $repository->create('content', 'article', [
+            'title' => 'Beta AI Workflows',
+            'slug' => 'beta-ai-workflows',
+            'views' => 250,
+            'featured' => false,
+            'tags' => ['ai', 'cms'],
+        ], 'usr_2', ActorType::Agent, WorkflowState::Published, id: 'ent_2');
+
+        $clock->current = new DateTimeImmutable('2026-11-23T10:10:00+00:00', new DateTimeZone('UTC'));
+        $repository->create('content', 'article', [
+            'title' => 'Gamma Draft Guide',
+            'slug' => 'gamma-draft-guide',
+            'views' => 50,
+            'featured' => true,
+            'tags' => ['php', 'drafts'],
+        ], 'usr_1', ActorType::Human, WorkflowState::Draft, id: 'ent_3');
+
+        $clock->current = new DateTimeImmutable('2026-11-23T10:15:00+00:00', new DateTimeZone('UTC'));
+        $repository->create('content', 'article', [
+            'title' => 'Delta Release Notes',
+            'slug' => 'delta-release-notes',
+            'views' => 175,
+            'featured' => false,
+            'tags' => ['release'],
+        ], 'usr_3', ActorType::Human, WorkflowState::Published, id: 'ent_4');
+
+        // 1. Filter by WorkflowState + sort by views DESC + pagination
+        $page1 = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            sort: [['field' => 'views', 'direction' => 'desc']],
+            limit: 2,
+            offset: 0,
+            state: WorkflowState::Published,
+        ));
+        self::assertSame(3, $page1->total);
+        self::assertSame(2, $page1->limit);
+        self::assertSame(0, $page1->offset);
+        self::assertSame(['ent_2', 'ent_4'], array_map(static fn($r): string => $r->id, $page1->items));
+
+        $page2 = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            sort: [['field' => 'views', 'direction' => 'desc']],
+            limit: 2,
+            offset: 2,
+            state: WorkflowState::Published,
+        ));
+        self::assertSame(3, $page2->total);
+        self::assertSame(['ent_1'], array_map(static fn($r): string => $r->id, $page2->items));
+
+        // 2. Filter by field equality (boolean and list-membership)
+        $featuredPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['featured' => true, 'tags' => 'php'],
+            sort: [['field' => 'createdAt', 'direction' => 'asc']],
+        ));
+        self::assertSame(['ent_1', 'ent_3'], array_map(static fn($r): string => $r->id, $featuredPage->items));
+
+        // 3. Filter by IN operator (explicit map & list shorthand)
+        $inPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['slug' => ['in' => ['alpha-php-guide', 'delta-release-notes']]],
+            sort: [['field' => 'title', 'direction' => 'asc']],
+        ));
+        self::assertSame(['ent_1', 'ent_4'], array_map(static fn($r): string => $r->id, $inPage->items));
+
+        $shorthandInPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['tags' => ['ai', 'release']],
+            sort: [['field' => 'id', 'direction' => 'asc']],
+        ));
+        self::assertSame(['ent_2', 'ent_4'], array_map(static fn($r): string => $r->id, $shorthandInPage->items));
+
+        // 4. Filter by CONTAINS (case-insensitive substring) and comparison operators
+        $containsPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['title' => ['contains' => 'guide'], 'views' => ['>=' => 100]],
+        ));
+        self::assertSame(['ent_1'], array_map(static fn($r): string => $r->id, $containsPage->items));
+
+        $rangePage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['views' => ['>' => 50, '<' => 200], 'featured' => ['!=' => true]],
+        ));
+        self::assertSame(['ent_4'], array_map(static fn($r): string => $r->id, $rangePage->items));
+
+        // 5. Filter by contains on multi-value list, lte/gte/eq/neq aliases, empty IN, and nullable field sorting
+        $listContainsPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'tags' => ['contains' => 'rel'],
+                'createdBy' => ['eq' => 'usr_3'],
+                'views' => ['lte' => 175, 'gte' => 175],
+            ],
+        ));
+        self::assertSame(['ent_4'], array_map(static fn($r): string => $r->id, $listContainsPage->items));
+
+        $emptyInPage = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['slug' => []],
+        ));
+        self::assertSame(0, $emptyInPage->total);
+        self::assertSame([], $emptyInPage->items);
+
+        // Sort with nullable published_at field (nulls first in ASC) + updatedBy/state tie-breaking
+        $sortedNulls = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            sort: [
+                ['field' => 'state', 'direction' => 'asc'],
+                ['field' => 'published_at', 'direction' => 'asc'],
+                ['field' => 'updatedAt', 'direction' => 'desc'],
+            ],
+        ));
+        self::assertSame('ent_3', $sortedNulls->items[0]->id);
+    }
+
+    public function testErrorPathsForMissingEntitiesDuplicateIdsAndValidationFailures(): void
+    {
+        [$repository, , $connection] = $this->createArticleRepository();
+
+        // Missing entity on update / transition / delete / revisions
+        try {
+            $repository->update('missing', ['title' => 'X'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityNotFoundException on update.');
+        } catch (EntityNotFoundException) {
+        }
+
+        try {
+            $repository->transition('missing', WorkflowState::Published, 'usr_1', ActorType::Human);
+            self::fail('Expected EntityNotFoundException on transition.');
+        } catch (EntityNotFoundException) {
+        }
+
+        try {
+            $repository->delete('missing');
+            self::fail('Expected EntityNotFoundException on delete.');
+        } catch (EntityNotFoundException) {
+        }
+
+        // Duplicate explicit ID
+        $repository->create('content', 'article', ['title' => 'One', 'slug' => 'one'], 'usr_1', ActorType::Human, id: 'dup_id');
+        try {
+            $repository->create('content', 'article', ['title' => 'Two', 'slug' => 'two'], 'usr_1', ActorType::Human, id: 'dup_id');
+            self::fail('Expected EntityException for duplicate ID.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('already exists', $e->getMessage());
+        }
+
+        // Invalid bundle or entity type
+        try {
+            $repository->create('content', 'nonexistent', ['title' => 'X'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityNotFoundException for nonexistent bundle.');
+        } catch (EntityNotFoundException) {
+        }
+
+        // Invalid field value (bad slug, missing required field, unknown field)
+        try {
+            $repository->create('content', 'article', ['title' => 'Bad Slug', 'slug' => 'Not A Slug'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException for invalid slug.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('validation failed', $e->getMessage());
+        }
+
+        // Invalid datetime calendar date rejected by DateTimeFieldType::validate()
+        try {
+            $repository->create('content', 'article', [
+                'title' => 'Bad Date',
+                'slug' => 'bad-date',
+                'published_at' => '2026-02-30T10:00:00Z',
+            ], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException for invalid calendar datetime.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('published_at', $e->getMessage());
+        }
+
+        // Invalid actorId
+        try {
+            $repository->create('content', 'article', ['title' => 'No Actor', 'slug' => 'no-actor'], '   ', ActorType::Human);
+            self::fail('Expected EntityException for blank actorId.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Actor ID', $e->getMessage());
+        }
+
+        // Blank/missing findById and auto-generated ID inside existing transaction
+        self::assertNull($repository->findById('   '));
+        $autoCreated = $connection->transactional(
+            static fn() => $repository->create('content', 'article', ['title' => 'Auto ID', 'slug' => 'auto-id'], 'usr_1', ActorType::Human),
+        );
+        self::assertStringStartsWith('ent_', $autoCreated->id);
+        self::assertSame(28, strlen($autoCreated->id));
+        self::assertStringStartsWith('rev_', $autoCreated->revisionId);
+        self::assertSame(28, strlen($autoCreated->revisionId));
+
+        // 64-char explicit ID succeeds; 65-char ID fails
+        $maxLenId = str_repeat('a', 64);
+        $maxCreated = $repository->create('content', 'article', ['title' => 'Max ID', 'slug' => 'max-id'], 'usr_1', ActorType::Human, id: $maxLenId);
+        self::assertSame($maxLenId, $maxCreated->id);
+
+        try {
+            $repository->create('content', 'article', ['title' => 'Too Long', 'slug' => 'too-long'], 'usr_1', ActorType::Human, id: str_repeat('a', 65));
+            self::fail('Expected EntityException for 65-char entity ID.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('64 characters', $e->getMessage());
+        }
+
+        // Entity with empty fields encodes '{}' in DB and decodes cleanly
+        $registry = $this->createEmptyBundleRegistry();
+        $emptyRepo = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: FieldTypeRegistry::withBuiltInTypes(),
+        );
+        $emptyEntity = $emptyRepo->create('note', 'blank', [], 'usr_1', ActorType::Human);
+        self::assertSame([], $emptyEntity->fields);
+        $rawRow = $connection->query()
+            ->table(EntitySchemaInstaller::ENTITIES_TABLE)
+            ->select('fields')
+            ->where('id', '=', $emptyEntity->id)
+            ->first();
+        self::assertSame('{}', $rawRow['fields'] ?? null);
+
+        // Custom BundleSchemaCompiler with BundleSchemaAlterEvent + custom EntitySchemaInstaller
+        $listenerProvider = new ListenerProvider();
+        $listenerProvider->addListener(
+            BundleSchemaAlterEvent::class,
+            static function (BundleSchemaAlterEvent $event): void {
+                /** @var array<string, mixed> $props */
+                $props = $event->schema['properties'];
+                $props['extra_altered'] = ['type' => 'string'];
+                $event->schema['properties'] = $props;
+            },
+        );
+        $customCompiler = new BundleSchemaCompiler(
+            $registry,
+            FieldTypeRegistry::withBuiltInTypes(),
+            new EventDispatcher($listenerProvider),
+        );
+        $customInstaller = new EntitySchemaInstaller($connection, null, 'alt_entities', 'alt_revisions');
+        $alteredRepo = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: FieldTypeRegistry::withBuiltInTypes(),
+            schemaCompiler: $customCompiler,
+            schemaValidator: new JsonSchemaValidator(),
+            schemaInstaller: $customInstaller,
+        );
+        $alteredRecord = $alteredRepo->create('note', 'blank', ['extra_altered' => 'hello'], 'usr_1', ActorType::Human);
+        self::assertSame(['extra_altered' => 'hello'], $alteredRecord->fields);
+        self::assertTrue($connection->schema()->hasTable('alt_entities'));
+
+        // Missing entityType throws EntityNotFoundException
+        try {
+            $repository->create('missing_type', 'article', ['title' => 'X'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityNotFoundException for missing entityType.');
+        } catch (EntityNotFoundException) {
+        }
+
+        // Invalid machine name on create throws EntityException
+        try {
+            $repository->create('BadType', 'article', ['title' => 'X'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException for invalid entityType.');
+        } catch (EntityException) {
+        }
+
+        // Invalid explicit ID (empty or > 64 chars)
+        try {
+            $repository->create('content', 'article', ['title' => 'Bad ID', 'slug' => 'bad-id'], 'usr_1', ActorType::Human, id: '  ');
+            self::fail('Expected EntityException for blank entity ID.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Entity ID', $e->getMessage());
+        }
+
+        // Invalid operand for contains / in filter
+        try {
+            $repository->list(new EntityQuery('content', 'article', filters: ['title' => ['contains' => 123]]));
+            self::fail('Expected EntityException for non-string contains operand.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('contains', $e->getMessage());
+        }
+
+        try {
+            $repository->list(new EntityQuery('content', 'article', filters: ['slug' => ['in' => 'not-an-array']]));
+            self::fail('Expected EntityException for non-array in operand.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('requires an array', $e->getMessage());
+        }
+
+        // Unsupported filter operator
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Unsupported filter operator');
+        $repository->list(new EntityQuery('content', 'article', filters: ['title' => ['regex' => '.*']]));
+    }
+
+    public function testJsonFieldRoundTripAcrossCreateUpdateTransitionListAndRevisions(): void
+    {
+        $clock = new class (new DateTimeImmutable('2026-11-23T12:00:00+00:00', new DateTimeZone('UTC'))) implements ClockInterface {
+            public function __construct(public DateTimeImmutable $current) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->current;
+            }
+        };
+
+        [$repository, $registry, $connection] = $this->createArticleRepository($clock);
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'meta', 'json'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'meta', 'Meta'));
+
+        $initialMeta = [
+            'author' => 'Alice',
+            'nested' => ['count' => 2],
+            'tags' => ['cms', 'php'],
+        ];
+
+        $created = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'JSON Article',
+                'slug' => 'json-round-trip',
+                'meta' => $initialMeta,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            logMessage: 'Created with json field',
+            id: 'ent_json_1',
+        );
+
+        self::assertSame($initialMeta, $created->fields['meta']);
+        $fetchedAfterCreate = $repository->findById('ent_json_1');
+        self::assertNotNull($fetchedAfterCreate);
+        self::assertSame($created->toArray(), $fetchedAfterCreate->toArray());
+
+        // Updating an unrelated field must preserve the json field as a denormalized array
+        $clock->current = new DateTimeImmutable('2026-11-23T12:01:00+00:00', new DateTimeZone('UTC'));
+        $updatedUnrelated = $repository->update(
+            entityId: 'ent_json_1',
+            fields: ['title' => 'JSON Article Revised'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            logMessage: 'Updated title only',
+        );
+        self::assertSame($initialMeta, $updatedUnrelated->fields['meta']);
+        $fetchedAfterUnrelated = $repository->findById('ent_json_1');
+        self::assertNotNull($fetchedAfterUnrelated);
+        self::assertSame($updatedUnrelated->toArray(), $fetchedAfterUnrelated->toArray());
+
+        // Updating the json field itself must also return denormalized array matching findById()
+        $clock->current = new DateTimeImmutable('2026-11-23T12:02:00+00:00', new DateTimeZone('UTC'));
+        $updatedMeta = [
+            'author' => 'Bob',
+            'nested' => ['count' => 5],
+            'tags' => ['entity'],
+        ];
+        $updatedJson = $repository->update(
+            entityId: 'ent_json_1',
+            fields: ['meta' => $updatedMeta],
+            actorId: 'agt_1',
+            actorType: ActorType::Agent,
+            logMessage: 'Updated json metadata',
+        );
+        self::assertSame($updatedMeta, $updatedJson->fields['meta']);
+        $fetchedAfterJsonUpdate = $repository->findById('ent_json_1');
+        self::assertNotNull($fetchedAfterJsonUpdate);
+        self::assertSame($updatedJson->toArray(), $fetchedAfterJsonUpdate->toArray());
+
+        // Transitioning must preserve denormalized fields and uniform normalized revision JSON payload
+        $clock->current = new DateTimeImmutable('2026-11-23T12:03:00+00:00', new DateTimeZone('UTC'));
+        $transitioned = $repository->transition(
+            entityId: 'ent_json_1',
+            target: WorkflowState::InReview,
+            actorId: 'usr_editor',
+            actorType: ActorType::Human,
+            logMessage: 'Submitted for review',
+        );
+        self::assertSame($updatedMeta, $transitioned->fields['meta']);
+        $fetchedAfterTransition = $repository->findById('ent_json_1');
+        self::assertNotNull($fetchedAfterTransition);
+        self::assertSame($transitioned->toArray(), $fetchedAfterTransition->toArray());
+
+        $updateRevisionRow = $connection->query()
+            ->table(EntitySchemaInstaller::REVISIONS_TABLE)
+            ->select('fields')
+            ->where('revision_id', '=', $updatedJson->revisionId)
+            ->first();
+        $transitionRevisionRow = $connection->query()
+            ->table(EntitySchemaInstaller::REVISIONS_TABLE)
+            ->select('fields')
+            ->where('revision_id', '=', $transitioned->revisionId)
+            ->first();
+        self::assertNotNull($updateRevisionRow);
+        self::assertNotNull($transitionRevisionRow);
+        self::assertSame($updateRevisionRow['fields'] ?? null, $transitionRevisionRow['fields'] ?? null);
+
+        // list() returns matching denormalized EntityRecord
+        $page = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['slug' => 'json-round-trip'],
+        ));
+        self::assertCount(1, $page->items);
+        self::assertSame($transitioned->toArray(), $page->items[0]->toArray());
+
+        // revisions() returns denormalized arrays for every revision newest-first
+        $revisions = $repository->revisions('ent_json_1');
+        self::assertCount(4, $revisions);
+        self::assertSame($updatedMeta, $revisions[0]->fields['meta']);
+        self::assertSame($updatedMeta, $revisions[1]->fields['meta']);
+        self::assertSame($initialMeta, $revisions[2]->fields['meta']);
+        self::assertSame($initialMeta, $revisions[3]->fields['meta']);
+    }
+
+    /**
+     * @return array{DatabaseEntityRepository, ConfigEntitySchemaRegistry, ConnectionInterface}
+     */
+    private function createArticleRepository(?ClockInterface $clock = null): array
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'status_note', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'published_at', 'datetime'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'views', 'integer'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'featured', 'boolean'));
+
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'status_note', 'Status Note', defaultValue: 'Pending review'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'published_at', 'Published At'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'views', 'Views'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'featured', 'Featured'));
+
+        $connection = $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+            clock: $clock,
+        );
+
+        return [$repository, $registry, $connection];
+    }
+
+    private function createEmptyBundleRegistry(): ConfigEntitySchemaRegistry
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $registry = new ConfigEntitySchemaRegistry($configManager, FieldTypeRegistry::withBuiltInTypes());
+        $registry->saveEntityType(new EntityTypeDefinition('note', 'Note'));
+        $registry->saveBundle(new BundleDefinition('note', 'blank', 'Blank'));
+
+        return $registry;
+    }
+}
