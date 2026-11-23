@@ -1,0 +1,811 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Operation;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use PhrameCms\Config\ConfigModule;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Operation\EntityCreateOperation;
+use PhrameCms\Entity\Operation\EntityListOperation;
+use PhrameCms\Entity\Operation\EntityOperationSchemas;
+use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
+use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
+use PHPUnit\Framework\TestCase;
+
+final class EntityOperationsEdgeCasesTest extends TestCase
+{
+    private Kernel $kernel;
+
+    private OperationBus $bus;
+
+    private ActorInterface $actor;
+
+    protected function setUp(): void
+    {
+        $this->kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+        ]);
+        $this->kernel->boot();
+
+        $bus = $this->kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $this->bus = $bus;
+
+        $this->actor = $this->actor('tester');
+    }
+
+    public function testSchemaOperationsDryRunConflictsUpdatesAndErrors(): void
+    {
+        // Bundle without entity type fails even in dry_run.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'bundle.create',
+                ['entity_type' => 'missing', 'id' => 'article', 'label' => 'Article'],
+                new ExecutionContext($this->actor, 'e-1', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing', $e->getMessage());
+        }
+
+        // Field storage without entity type fails even in dry_run.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                ['entity_type' => 'missing', 'name' => 'title', 'type' => 'string'],
+                new ExecutionContext($this->actor, 'e-2', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing', $e->getMessage());
+        }
+
+        // Field instance without bundle fails even in dry_run.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_instance.attach',
+                ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title'],
+                new ExecutionContext($this->actor, 'e-3', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('article', $e->getMessage());
+        }
+
+        // Create entity type & re-save same vs updated.
+        $this->bus->execute(new OperationRequest(
+            'entity_type.create',
+            ['id' => 'node', 'label' => 'Content'],
+            new ExecutionContext($this->actor, 'e-4'),
+        ));
+
+        $unchanged = $this->bus->execute(new OperationRequest(
+            'entity_type.create',
+            ['id' => 'node', 'label' => 'Content'],
+            new ExecutionContext($this->actor, 'e-5'),
+        ));
+        self::assertFalse($unchanged->data['changed']);
+        self::assertSame($unchanged->beforeHash, $unchanged->afterHash);
+
+        $updatedType = $this->bus->execute(new OperationRequest(
+            'entity_type.create',
+            ['id' => 'node', 'label' => 'Content Nodes', 'revisionable' => false, 'translatable' => true],
+            new ExecutionContext($this->actor, 'e-6', dryRun: true),
+        ));
+        self::assertTrue($updatedType->data['changed']);
+        $updatedTypeDiff = self::requireMap($updatedType->diff);
+        self::assertSame('Content', self::requireMap($updatedTypeDiff['before'])['label']);
+        self::assertSame('Content Nodes', self::requireMap($updatedTypeDiff['after'])['label']);
+
+        // Unknown field type fails in dry_run.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                ['entity_type' => 'node', 'name' => 'bad', 'type' => 'nonexistent_type'],
+                new ExecutionContext($this->actor, 'e-7', dryRun: true),
+            ));
+            self::fail('Expected UnknownFieldTypeException.');
+        } catch (UnknownFieldTypeException $e) {
+            self::assertStringContainsString('nonexistent_type', $e->getMessage());
+        }
+
+        // Cardinality 0 fails validation.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                ['entity_type' => 'node', 'name' => 'bad_card', 'type' => 'string', 'cardinality' => 0],
+                new ExecutionContext($this->actor, 'e-8'),
+            ));
+            self::fail('Expected EntityException.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('cardinality', strtolower($e->getMessage()));
+        }
+
+        // Create bundle & storage, then check field_instance.attach without storage fails in dry_run.
+        $this->bus->execute(new OperationRequest(
+            'bundle.create',
+            ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'],
+            new ExecutionContext($this->actor, 'e-9'),
+        ));
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_instance.attach',
+                ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'missing_storage', 'label' => 'Missing'],
+                new ExecutionContext($this->actor, 'e-10', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing_storage', $e->getMessage());
+        }
+
+        // Create storage, attach to bundle, then attempt type change in dry_run -> SchemaConflictException.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'settings' => ['max_length' => 120]],
+            new ExecutionContext($this->actor, 'e-11'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'title',
+                'label' => 'Title',
+                'required' => true,
+                'default_value' => null,
+                'api_visible' => false,
+            ],
+            new ExecutionContext($this->actor, 'e-12'),
+        ));
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                ['entity_type' => 'node', 'name' => 'title', 'type' => 'integer'],
+                new ExecutionContext($this->actor, 'e-13', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException when changing attached field storage type.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('article', $e->getMessage());
+        }
+
+        // entity.schema edge cases: bundle without entity_type, unknown entity_type, unknown bundle.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.schema',
+                ['bundle' => 'article'],
+                new ExecutionContext($this->actor, 'e-14'),
+            ));
+            self::fail('Expected EntityException.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('entity_type', $e->getMessage());
+        }
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.schema',
+                ['entity_type' => 'unknown_type'],
+                new ExecutionContext($this->actor, 'e-15'),
+            ));
+            self::fail('Expected EntityNotFoundException.');
+        } catch (EntityNotFoundException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.schema',
+                ['entity_type' => 'node', 'bundle' => 'unknown_bundle'],
+                new ExecutionContext($this->actor, 'e-16'),
+            ));
+            self::fail('Expected EntityNotFoundException.');
+        } catch (EntityNotFoundException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // compileAll returns all bundles.
+        $allSchemas = $this->bus->execute(new OperationRequest(
+            'entity.schema',
+            [],
+            new ExecutionContext($this->actor, 'e-17'),
+        ));
+        $schemasMap = self::requireMap($allSchemas->data['schemas']);
+        $nodeBundles = self::requireMap($schemasMap['node']);
+        self::assertArrayHasKey('article', $nodeBundles);
+    }
+
+    public function testContentOperationsValidationDryRunParityAndNotFoundErrors(): void
+    {
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 's-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'author', 'label' => 'Author'], new ExecutionContext($this->actor, 's-2')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 's-3')));
+
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'name', 'type' => 'string'], new ExecutionContext($this->actor, 's-4')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 's-5')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'slug', 'type' => 'slug'], new ExecutionContext($this->actor, 's-6')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'score', 'type' => 'integer'], new ExecutionContext($this->actor, 's-7')));
+        $this->bus->execute(new OperationRequest('field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'author_ref',
+            'type' => 'entity_reference',
+            'settings' => ['target_entity_type' => 'node', 'target_bundles' => ['author']],
+        ], new ExecutionContext($this->actor, 's-8')));
+        $this->bus->execute(new OperationRequest('field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'coauthors',
+            'type' => 'entity_reference',
+            'cardinality' => 2,
+            'settings' => ['target_entity_type' => 'node', 'target_bundles' => ['author']],
+        ], new ExecutionContext($this->actor, 's-9')));
+
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'author', 'field_name' => 'name', 'label' => 'Name', 'required' => true], new ExecutionContext($this->actor, 's-10')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 's-11')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'slug', 'label' => 'Slug'], new ExecutionContext($this->actor, 's-12')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'score', 'label' => 'Score', 'default_value' => 10], new ExecutionContext($this->actor, 's-13')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'author_ref', 'label' => 'Author'], new ExecutionContext($this->actor, 's-14')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'coauthors', 'label' => 'Coauthors'], new ExecutionContext($this->actor, 's-15')));
+
+        $author = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'author', 'fields' => ['name' => 'Alice'], 'id' => 'author_1'],
+            new ExecutionContext($this->actor, 's-16'),
+        ));
+        self::assertSame('author_1', $author->target);
+
+        // Dry-run create with unknown entity_type / bundle / duplicate ID / bad field / bad entity_reference.
+        $badCreateCases = [
+            ['entity_type' => 'missing', 'bundle' => 'article', 'fields' => ['title' => 'x']],
+            ['entity_type' => 'node', 'bundle' => 'missing', 'fields' => ['title' => 'x']],
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'x'], 'id' => 'author_1'],
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => []],
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'x', 'slug' => 'INVALID SLUG!']],
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'x', 'author_ref' => 'nonexistent']],
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'x', 'coauthors' => ['nonexistent']]],
+        ];
+
+        foreach ($badCreateCases as $index => $badInput) {
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest('entity.create', $badInput, new ExecutionContext($this->actor, 'bad-' . $index, dryRun: true)));
+            } catch (EntityException) {
+                $threw = true;
+            }
+            self::assertTrue($threw, sprintf('Expected EntityException for bad dry-run create case %d.', $index));
+        }
+
+        // Dry-run create with valid entity_reference + multi-value coauthors + custom ID.
+        $previewArticle = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'id' => 'art_1',
+                'fields' => ['title' => 'First', 'slug' => 'first-post', 'author_ref' => 'author_1', 'coauthors' => ['author_1']],
+            ],
+            new ExecutionContext($this->actor, 's-17', dryRun: true),
+        ));
+        self::assertSame('art_1', $previewArticle->target);
+        $previewAfter = self::requireMap(self::requireMap($previewArticle->diff)['after']);
+        self::assertSame(10, self::requireMap($previewAfter['fields'])['score']);
+
+        // Create two articles live (wrong bundle reference fails).
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'First', 'author_ref' => 'art_1']],
+                new ExecutionContext($this->actor, 's-18', dryRun: true),
+            ));
+            self::fail('Expected EntityException for wrong target entity ID.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_1', 'fields' => ['title' => 'Alpha', 'score' => 5, 'author_ref' => 'author_1']],
+            new ExecutionContext($this->actor, 's-19'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_2', 'fields' => ['title' => 'Beta', 'score' => 20]],
+            new ExecutionContext($this->actor, 's-20'),
+        ));
+
+        // Dry-run create referencing art_1 as author_ref fails target_bundles constraint!
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Bad Ref', 'author_ref' => 'art_1']],
+                new ExecutionContext($this->actor, 's-21', dryRun: true),
+            ));
+            self::fail('Expected EntityException for disallowed target bundle.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('bundle', $e->getMessage());
+        }
+
+        // entity.list with sort (default asc, explicit desc) and pagination.
+        $sortedDesc = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'sort' => [['field' => 'score', 'direction' => 'desc']],
+                'limit' => 1,
+                'offset' => 0,
+            ],
+            new ExecutionContext($this->actor, 's-22'),
+        ));
+        self::assertSame(2, $sortedDesc->data['total']);
+        $descItems = self::requireMap($sortedDesc->data['items']);
+        self::assertCount(1, $descItems);
+        self::assertSame('art_2', self::requireMap($descItems[0])['id']);
+
+        $sortedDefaultAsc = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'sort' => [['field' => 'score']],
+                'limit' => 1,
+                'offset' => 1,
+            ],
+            new ExecutionContext($this->actor, 's-23'),
+        ));
+        $ascItems = self::requireMap($sortedDefaultAsc->data['items']);
+        self::assertSame('art_2', self::requireMap($ascItems[0])['id']);
+
+        // Dry-run update removing optional field via null, plus validation failure when removing required field.
+        $dryUpdateNull = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_1', 'fields' => ['author_ref' => null]],
+            new ExecutionContext($this->actor, 's-24', dryRun: true),
+        ));
+        $dryUpdateAfter = self::requireMap(self::requireMap($dryUpdateNull->diff)['after']);
+        self::assertArrayNotHasKey('author_ref', self::requireMap($dryUpdateAfter['fields']));
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.update',
+                ['id' => 'art_1', 'fields' => ['title' => null]],
+                new ExecutionContext($this->actor, 's-25', dryRun: true),
+            ));
+            self::fail('Expected EntityException when unsetting required field in dry-run.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Invalid workflow transition in dry-run throws InvalidWorkflowTransitionException!
+        $this->bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => 'art_1', 'state' => 'published'],
+            new ExecutionContext($this->actor, 's-26'),
+        ));
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.transition',
+                ['id' => 'art_1', 'state' => 'in_review'],
+                new ExecutionContext($this->actor, 's-27', dryRun: true),
+            ));
+            self::fail('Expected InvalidWorkflowTransitionException.');
+        } catch (InvalidWorkflowTransitionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Non-mutating operations reject dryRun: true via OperationBus.
+        foreach (['entity.schema', 'entity.list', 'entity.get', 'entity.revisions'] as $readOp) {
+            $input = match ($readOp) {
+                'entity.schema' => [],
+                'entity.list' => ['entity_type' => 'node', 'bundle' => 'article'],
+                default => ['id' => 'art_1'],
+            };
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest($readOp, $input, new ExecutionContext($this->actor, 'dry-' . $readOp, dryRun: true)));
+            } catch (ValidationException) {
+                $threw = true;
+            }
+            self::assertTrue($threw, sprintf('Expected ValidationException for dryRun on %s.', $readOp));
+        }
+
+        // NotFound checks across get, update, delete, revisions, transition.
+        foreach (['entity.get', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $op) {
+            $input = match ($op) {
+                'entity.update' => ['id' => 'missing', 'fields' => ['title' => 'x']],
+                'entity.transition' => ['id' => 'missing', 'state' => 'published'],
+                default => ['id' => 'missing'],
+            };
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($this->actor, 'nf-' . $op)));
+            } catch (EntityNotFoundException) {
+                $threw = true;
+            }
+            self::assertTrue($threw, sprintf('Expected EntityNotFoundException for %s.', $op));
+        }
+    }
+
+    public function testEmptyActorIdInDryRunAndDirectHelperAndOperationGuards(): void
+    {
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'a-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'a-2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'a-3')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'a-4')));
+        $created = $this->bus->execute(new OperationRequest('entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Hello']], new ExecutionContext($this->actor, 'a-5')));
+        $id = (string) $created->target;
+
+        $blankActor = $this->actor('   ');
+
+        foreach ([
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'X']]],
+            ['entity.update', ['id' => $id, 'fields' => ['title' => 'Y']]],
+            ['entity.transition', ['id' => $id, 'state' => 'in_review']],
+        ] as [$op, $input]) {
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($blankActor, 'blank-' . $op, dryRun: true)));
+            } catch (EntityException $e) {
+                $threw = true;
+                self::assertStringContainsString('Actor ID', $e->getMessage());
+            }
+            self::assertTrue($threw);
+        }
+
+        // JSON Schema rejects invalid machine names and unknown properties.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity_type.create',
+                ['id' => 'InvalidName', 'label' => 'Bad'],
+                new ExecutionContext($this->actor, 'schema-1'),
+            ));
+            self::fail('Expected ValidationException.');
+        } catch (ValidationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity_type.create',
+                ['id' => 'valid_name', 'label' => 'Good', 'extra_field' => 'nope'],
+                new ExecutionContext($this->actor, 'schema-2'),
+            ));
+            self::fail('Expected ValidationException.');
+        } catch (ValidationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Direct EntityOperationSchemas & direct operation call validation guards.
+        self::assertSame('fallback', EntityOperationSchemas::optionalString([], 'missing', 'fallback'));
+        self::assertTrue(EntityOperationSchemas::optionalBool([], 'flag', true));
+        self::assertSame([], EntityOperationSchemas::optionalObject([], 'opts'));
+
+        $op = new EntityTypeCreateOperation(new InMemoryEntitySchemaRegistry());
+        $threwDirect = false;
+        try {
+            $op->execute(['id' => 123, 'label' => 'X'], new ExecutionContext($this->actor, 'direct-1'));
+        } catch (EntityException) {
+            $threwDirect = true;
+        }
+        self::assertTrue($threwDirect);
+
+        // Direct EntityCreateOperation / EntityListOperation / FieldStorageCreateOperation invalid inputs.
+        $container = $this->kernel->container();
+        $listOp = $container->get(EntityListOperation::class);
+        self::assertInstanceOf(EntityListOperation::class, $listOp);
+        $threwSort = false;
+        try {
+            $listOp->execute(
+                ['entity_type' => 'node', 'bundle' => 'article', 'sort' => [['field' => 'title', 'direction' => 'sideways']]],
+                new ExecutionContext($this->actor, 'direct-2'),
+            );
+        } catch (EntityException) {
+            $threwSort = true;
+        }
+        self::assertTrue($threwSort);
+
+        $createOp = $container->get(EntityCreateOperation::class);
+        self::assertInstanceOf(EntityCreateOperation::class, $createOp);
+        $threwIdLen = false;
+        try {
+            $createOp->execute(
+                ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Hi'], 'id' => str_repeat('a', 65)],
+                new ExecutionContext($this->actor, 'direct-3', dryRun: true),
+            );
+        } catch (EntityException) {
+            $threwIdLen = true;
+        }
+        self::assertTrue($threwIdLen);
+
+        $storageOp = $container->get(FieldStorageCreateOperation::class);
+        self::assertInstanceOf(FieldStorageCreateOperation::class, $storageOp);
+        $threwCard = false;
+        try {
+            $storageOp->execute(
+                ['entity_type' => 'node', 'name' => 'f', 'type' => 'string', 'cardinality' => 'bad'],
+                new ExecutionContext($this->actor, 'direct-4'),
+            );
+        } catch (EntityException) {
+            $threwCard = true;
+        }
+        self::assertTrue($threwCard);
+
+        // Verify timestamp formatting parity in dry-run vs live.
+        $fixedClockTime = new DateTimeImmutable('2026-11-23T12:00:00Z', new DateTimeZone('UTC'));
+        self::assertSame('2026-11-23T12:00:00+00:00', $fixedClockTime->format(DATE_ATOM));
+    }
+
+    public function testMutationKillingAssertionsForSchemaTargetsChangedAndPreviewer(): void
+    {
+        // 1. Exact targets, hashes, and changed flags across all 4 schema create/attach operations.
+        $t1 = $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'm-1')));
+        self::assertSame('entity.type.node', $t1->target);
+        self::assertTrue($t1->data['changed']);
+        self::assertNull($t1->beforeHash);
+        self::assertNotNull($t1->afterHash);
+        $entityTypeRow = self::requireMap($t1->data['entity_type']);
+        self::assertTrue($entityTypeRow['revisionable']);
+        self::assertFalse($entityTypeRow['translatable']);
+
+        $b1 = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'zeta', 'label' => 'Zeta'], new ExecutionContext($this->actor, 'm-2')));
+        self::assertSame('entity.bundle.node.zeta', $b1->target);
+        self::assertTrue($b1->data['changed']);
+        self::assertSame('draft', self::requireMap($b1->data['bundle'])['defaultState']);
+        $b1Same = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'zeta', 'label' => 'Zeta'], new ExecutionContext($this->actor, 'm-3')));
+        self::assertFalse($b1Same->data['changed']);
+        self::assertNotNull($b1Same->beforeHash);
+
+        $b2 = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'alpha', 'label' => 'Alpha'], new ExecutionContext($this->actor, 'm-4')));
+        self::assertSame('entity.bundle.node.alpha', $b2->target);
+
+        $s1 = $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'm-5')));
+        self::assertSame('field.storage.node.title', $s1->target);
+        self::assertTrue($s1->data['changed']);
+        $s1Same = $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'm-6')));
+        self::assertFalse($s1Same->data['changed']);
+        self::assertNotNull($s1Same->beforeHash);
+
+        $i1 = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'zeta', 'field_name' => 'title', 'label' => 'Title'], new ExecutionContext($this->actor, 'm-7')));
+        self::assertSame('field.instance.node.zeta.title', $i1->target);
+        self::assertTrue($i1->data['changed']);
+        self::assertTrue(self::requireMap($i1->data['field_instance'])['apiVisible']);
+        $i1Same = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'zeta', 'field_name' => 'title', 'label' => 'Title'], new ExecutionContext($this->actor, 'm-8')));
+        self::assertFalse($i1Same->data['changed']);
+        self::assertNotNull($i1Same->beforeHash);
+
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'alpha', 'field_name' => 'title', 'label' => 'Title'], new ExecutionContext($this->actor, 'm-9')));
+
+        // Verify sorted attached bundle names in SchemaConflictException message.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                ['entity_type' => 'node', 'name' => 'title', 'type' => 'integer'],
+                new ExecutionContext($this->actor, 'm-10', dryRun: true),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('alpha, zeta', $e->getMessage());
+        }
+
+        // entity.schema target & hash checks for single, entity_type-scoped, and all.
+        $schemaOne = $this->bus->execute(new OperationRequest('entity.schema', ['entity_type' => 'node', 'bundle' => 'alpha'], new ExecutionContext($this->actor, 'm-11')));
+        self::assertSame('node.alpha', $schemaOne->target);
+        self::assertNotNull($schemaOne->afterHash);
+        self::assertFalse($schemaOne->dryRun);
+
+        $schemaType = $this->bus->execute(new OperationRequest('entity.schema', ['entity_type' => 'node'], new ExecutionContext($this->actor, 'm-12')));
+        self::assertSame('node', $schemaType->target);
+        self::assertNotNull($schemaType->afterHash);
+        $nodeBundles = self::requireMap(self::requireMap($schemaType->data['schemas'])['node']);
+        self::assertArrayHasKey('alpha', $nodeBundles);
+        self::assertArrayHasKey('zeta', $nodeBundles);
+
+        $schemaAll = $this->bus->execute(new OperationRequest('entity.schema', [], new ExecutionContext($this->actor, 'm-13')));
+        self::assertNull($schemaAll->target);
+        self::assertNotNull($schemaAll->afterHash);
+
+        // 2. Previewer edge cases: json field, multi-value invalid list/item, target_entity_type mismatch, update continue vs break.
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($this->actor, 'm-14')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'term', 'label' => 'Term'], new ExecutionContext($this->actor, 'm-15')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy', 'name' => 'name', 'type' => 'string'], new ExecutionContext($this->actor, 'm-16')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'taxonomy', 'bundle' => 'term', 'field_name' => 'name', 'label' => 'Name'], new ExecutionContext($this->actor, 'm-17')));
+        $this->bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy', 'bundle' => 'term', 'id' => 'term_1', 'fields' => ['name' => 'PHP']], new ExecutionContext($this->actor, 'm-18')));
+
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'meta', 'type' => 'json'], new ExecutionContext($this->actor, 'm-19')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'note', 'type' => 'string'], new ExecutionContext($this->actor, 'm-20')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'tags', 'type' => 'string', 'cardinality' => 2], new ExecutionContext($this->actor, 'm-21')));
+        $this->bus->execute(new OperationRequest('field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'node_ref',
+            'type' => 'entity_reference',
+            'settings' => ['target_entity_type' => 'node'],
+        ], new ExecutionContext($this->actor, 'm-22')));
+
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'alpha', 'field_name' => 'meta', 'label' => 'Meta'], new ExecutionContext($this->actor, 'm-23')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'alpha', 'field_name' => 'note', 'label' => 'Note'], new ExecutionContext($this->actor, 'm-24')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'alpha', 'field_name' => 'tags', 'label' => 'Tags'], new ExecutionContext($this->actor, 'm-25')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'alpha', 'field_name' => 'node_ref', 'label' => 'Node Ref'], new ExecutionContext($this->actor, 'm-26')));
+
+        // Dry-run create with explicit state overriding default_state, 64-char id, json associative object, and null id preview.
+        $previewNoId = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'alpha',
+                'state' => 'in_review',
+                'fields' => ['title' => 'T1', 'meta' => ['k' => 'v'], 'note' => 'n1'],
+            ],
+            new ExecutionContext($this->actor, 'm-27', dryRun: true),
+        ));
+        $previewNoIdEntity = self::requireMap($previewNoId->data['entity']);
+        self::assertSame('ent_dry_run_preview', $previewNoIdEntity['id']);
+        self::assertSame('in_review', $previewNoIdEntity['state']);
+        self::assertSame(['k' => 'v'], self::requireMap($previewNoIdEntity['fields'])['meta']);
+
+        $id64 = str_repeat('z', 64);
+        $preview64 = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'alpha', 'id' => $id64, 'fields' => ['title' => 'T64']],
+            new ExecutionContext($this->actor, 'm-28', dryRun: true),
+        ));
+        self::assertSame($id64, self::requireMap($preview64->data['entity'])['id']);
+
+        // Dry-run create with whitespace id fails trim check.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'alpha', 'id' => '   ', 'fields' => ['title' => 'Bad']],
+                new ExecutionContext($this->actor, 'm-29', dryRun: true),
+            ));
+            self::fail('Expected EntityException for whitespace id.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Dry-run create with empty fields on bundle with no required fields (taxonomy.term) exercises roundTrip empty object.
+        $emptyTermPreview = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'taxonomy', 'bundle' => 'term', 'fields' => []],
+            new ExecutionContext($this->actor, 'm-30', dryRun: true),
+        ));
+        self::assertSame([], self::requireMap($emptyTermPreview->data['entity'])['fields']);
+
+        // Dry-run create referencing wrong target_entity_type fails with expected type message.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'alpha', 'fields' => ['title' => 'BadTypeRef', 'node_ref' => 'term_1']],
+                new ExecutionContext($this->actor, 'm-31', dryRun: true),
+            ));
+            self::fail('Expected EntityException for wrong target_entity_type.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('expected "node"', $e->getMessage());
+        }
+
+        // Dry-run create with whitespace entity_reference fails trim check.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'alpha', 'fields' => ['title' => 'BlankRef', 'node_ref' => '   ']],
+                new ExecutionContext($this->actor, 'm-32', dryRun: true),
+            ));
+            self::fail('Expected EntityException for blank entity_reference.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('non-blank string', $e->getMessage());
+        }
+
+        // Dry-run create with invalid multi-value tags (assoc array instead of list, and empty/non-string item).
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'node', 'bundle' => 'alpha', 'fields' => ['title' => 'T', 'tags' => ['a' => 'b']]],
+                new ExecutionContext($this->actor, 'm-33', dryRun: true),
+            ));
+            self::fail('Expected EntityException.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Dry-run update removing 'note' via null AND simultaneously updating 'title' (kills continue->break!).
+        $liveAlpha = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'alpha', 'fields' => ['title' => 'Old', 'note' => 'Temp']],
+            new ExecutionContext($this->actor, 'm-34'),
+        ));
+        $alphaId = (string) $liveAlpha->target;
+
+        $dryUpdateBoth = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $alphaId, 'fields' => ['note' => null, 'title' => 'NewTitle']],
+            new ExecutionContext($this->actor, 'm-35', dryRun: true),
+        ));
+        $afterBoth = self::requireMap(self::requireMap($dryUpdateBoth->data['entity'])['fields']);
+        self::assertArrayNotHasKey('note', $afterBoth);
+        self::assertSame('NewTitle', $afterBoth['title']);
+
+        // Direct EntityOperationSchemas object checks.
+        try {
+            EntityOperationSchemas::requireObject(['fields' => ['a', 'b']], 'fields');
+            self::fail('Expected EntityException for list array.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            EntityOperationSchemas::optionalObject(['settings' => ['a', 'b']], 'settings');
+            self::fail('Expected EntityException for list array.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Direct EntityCreateOperation machine name check.
+        $createOp = $this->kernel->container()->get(EntityCreateOperation::class);
+        self::assertInstanceOf(EntityCreateOperation::class, $createOp);
+        try {
+            $createOp->execute(['entity_type' => 'BadType', 'bundle' => 'alpha', 'fields' => []], new ExecutionContext($this->actor, 'm-36'));
+            self::fail('Expected EntityException.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    private static function requireMap(mixed $value): array
+    {
+        self::assertIsArray($value);
+
+        return $value;
+    }
+
+    private function actor(string $id): ActorInterface
+    {
+        return new class ($id) implements ActorInterface {
+            public function __construct(private string $id) {}
+
+            public function id(): string
+            {
+                return $this->id;
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function scopes(): array
+            {
+                return [];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+    }
+}

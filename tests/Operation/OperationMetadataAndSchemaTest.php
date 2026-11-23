@@ -1,0 +1,340 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Operation;
+
+use PhrameCms\Config\ConfigModule;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\SchemaValidatorInterface;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\EntityModule;
+use PHPUnit\Framework\TestCase;
+
+final class OperationMetadataAndSchemaTest extends TestCase
+{
+    private OperationRegistry $registry;
+
+    private OperationBus $bus;
+
+    private SchemaValidatorInterface $validator;
+
+    private ActorInterface $actor;
+
+    protected function setUp(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+        ]);
+        $kernel->boot();
+
+        $registry = $kernel->container()->get(OperationRegistry::class);
+        self::assertInstanceOf(OperationRegistry::class, $registry);
+        $this->registry = $registry;
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $this->bus = $bus;
+
+        $validator = $kernel->container()->get(SchemaValidatorInterface::class);
+        self::assertInstanceOf(SchemaValidatorInterface::class, $validator);
+        $this->validator = $validator;
+
+        $this->actor = new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'meta_tester';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function scopes(): array
+            {
+                return [];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+    }
+
+    public function testAllTwelveOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
+    {
+        $expected = [
+            'entity.schema' => ['perms' => ['schema.read'], 'mutates' => false, 'dryRun' => false],
+            'entity_type.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
+            'bundle.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
+            'field_storage.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
+            'field_instance.attach' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
+            'entity.list' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
+            'entity.get' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
+            'entity.create' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.update' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.delete' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.revisions' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
+            'entity.transition' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+        ];
+
+        foreach ($expected as $name => $spec) {
+            $op = $this->registry->get($name);
+            $meta = $op->metadata();
+            self::assertSame($name, $meta->name);
+            self::assertNotSame('', $meta->description);
+            self::assertSame($spec['perms'], $meta->requiredPermissions, $name);
+            self::assertSame($spec['mutates'], $meta->mutatesState, $name);
+            self::assertSame($spec['dryRun'], $meta->supportsDryRun, $name);
+            self::assertFalse($meta->inputSchema['additionalProperties'] ?? true, $name . ' inputSchema');
+            self::assertFalse($meta->outputSchema['additionalProperties'] ?? true, $name . ' outputSchema');
+        }
+    }
+
+    public function testAllOperationResultsMatchOutputSchemasAndRejectInvalidOutputs(): void
+    {
+        $r1 = $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'o-1')));
+        $this->assertValidOutput('entity_type.create', $r1->data);
+
+        $r2 = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'o-2')));
+        $this->assertValidOutput('bundle.create', $r2->data);
+
+        $r3 = $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'o-3')));
+        $this->assertValidOutput('field_storage.create', $r3->data);
+
+        $r4 = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'o-4')));
+        $this->assertValidOutput('field_instance.attach', $r4->data);
+
+        $r5 = $this->bus->execute(new OperationRequest('entity.schema', ['entity_type' => 'node', 'bundle' => 'article'], new ExecutionContext($this->actor, 'o-5')));
+        $this->assertValidOutput('entity.schema', $r5->data);
+        $r5All = $this->bus->execute(new OperationRequest('entity.schema', [], new ExecutionContext($this->actor, 'o-5b')));
+        $this->assertValidOutput('entity.schema', $r5All->data);
+
+        $r6 = $this->bus->execute(new OperationRequest('entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'One']], new ExecutionContext($this->actor, 'o-6')));
+        $this->assertValidOutput('entity.create', $r6->data);
+        $id = (string) $r6->target;
+
+        $r7 = $this->bus->execute(new OperationRequest('entity.get', ['id' => $id], new ExecutionContext($this->actor, 'o-7')));
+        self::assertFalse($r7->dryRun);
+        $this->assertValidOutput('entity.get', $r7->data);
+
+        $r8 = $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article'], new ExecutionContext($this->actor, 'o-8')));
+        self::assertFalse($r8->dryRun);
+        $this->assertValidOutput('entity.list', $r8->data);
+
+        $r9 = $this->bus->execute(new OperationRequest('entity.update', ['id' => $id, 'fields' => ['title' => 'Two']], new ExecutionContext($this->actor, 'o-9')));
+        $this->assertValidOutput('entity.update', $r9->data);
+
+        $r10 = $this->bus->execute(new OperationRequest('entity.transition', ['id' => $id, 'state' => 'published'], new ExecutionContext($this->actor, 'o-10')));
+        self::assertFalse($r10->dryRun);
+        $this->assertValidOutput('entity.transition', $r10->data);
+
+        $r11 = $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $id], new ExecutionContext($this->actor, 'o-11')));
+        self::assertFalse($r11->dryRun);
+        $this->assertValidOutput('entity.revisions', $r11->data);
+
+        $r12 = $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id], new ExecutionContext($this->actor, 'o-12')));
+        $this->assertValidOutput('entity.delete', $r12->data);
+    }
+
+    public function testInputSchemaValidationRejectsMissingBadTypesBoundariesAndExtraKeys(): void
+    {
+        $invalidCases = [
+            // entity.schema
+            ['entity.schema', ['entity_type' => 'BadName']],
+            ['entity.schema', ['bundle' => 'BadName']],
+            ['entity.schema', ['extra' => 1]],
+
+            // entity_type.create
+            ['entity_type.create', ['label' => 'No ID']],
+            ['entity_type.create', ['id' => 'node']],
+            ['entity_type.create', ['id' => 'Bad', 'label' => 'X']],
+            ['entity_type.create', ['id' => 'node', 'label' => '']],
+            ['entity_type.create', ['id' => 'node', 'label' => 'X', 'description' => 123]],
+            ['entity_type.create', ['id' => 'node', 'label' => 'X', 'revisionable' => 'yes']],
+            ['entity_type.create', ['id' => 'node', 'label' => 'X', 'translatable' => 'no']],
+            ['entity_type.create', ['id' => 'node', 'label' => 'X', 'extra' => true]],
+
+            // bundle.create
+            ['bundle.create', ['id' => 'article', 'label' => 'Article']],
+            ['bundle.create', ['entity_type' => 'node', 'label' => 'Article']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article']],
+            ['bundle.create', ['entity_type' => 'Bad', 'id' => 'article', 'label' => 'Article']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'Bad', 'label' => 'Article']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => '']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'description' => 9]],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'default_state' => 'invalid']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'extra' => 1]],
+
+            // field_storage.create
+            ['field_storage.create', ['name' => 'title', 'type' => 'string']],
+            ['field_storage.create', ['entity_type' => 'node', 'type' => 'string']],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'title']],
+            ['field_storage.create', ['entity_type' => 'Bad', 'name' => 'title', 'type' => 'string']],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'Bad', 'type' => 'string']],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'Bad']],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'cardinality' => -2]],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'settings' => 'bad']],
+            ['field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'extra' => 1]],
+
+            // field_instance.attach
+            ['field_instance.attach', ['bundle' => 'article', 'field_name' => 'title', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'field_name' => 'title', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title']],
+            ['field_instance.attach', ['entity_type' => 'Bad', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'Bad', 'field_name' => 'title', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'Bad', 'label' => 'Title']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => '']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'description' => 1]],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'required' => 'yes']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'constraints' => 'bad']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'api_visible' => 'yes']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'extra' => 1]],
+
+            // entity.list
+            ['entity.list', ['bundle' => 'article']],
+            ['entity.list', ['entity_type' => 'node']],
+            ['entity.list', ['entity_type' => 'Bad', 'bundle' => 'article']],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'Bad']],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'state' => 'bogus']],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'filters' => 'bad']],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'sort' => 'bad']],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'sort' => [['direction' => 'asc']]]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'sort' => [['field' => '']]]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'sort' => [['field' => 'title', 'direction' => 'up']]]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'sort' => [['field' => 'title', 'extra' => 1]]]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 0]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 501]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'offset' => -1]],
+            ['entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'extra' => 1]],
+
+            // entity.get
+            ['entity.get', []],
+            ['entity.get', ['id' => '']],
+            ['entity.get', ['id' => str_repeat('a', 65)]],
+            ['entity.get', ['id' => 'ent_1', 'extra' => 1]],
+
+            // entity.create
+            ['entity.create', ['bundle' => 'article', 'fields' => []]],
+            ['entity.create', ['entity_type' => 'node', 'fields' => []]],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article']],
+            ['entity.create', ['entity_type' => 'Bad', 'bundle' => 'article', 'fields' => []]],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'Bad', 'fields' => []]],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => 'bad']],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => [], 'state' => 'bogus']],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => [], 'log_message' => 9]],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => [], 'id' => '']],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => [], 'id' => str_repeat('a', 65)]],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => [], 'extra' => 1]],
+
+            // entity.update
+            ['entity.update', ['fields' => []]],
+            ['entity.update', ['id' => 'ent_1']],
+            ['entity.update', ['id' => '', 'fields' => []]],
+            ['entity.update', ['id' => str_repeat('a', 65), 'fields' => []]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => 'bad']],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'log_message' => 5]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'extra' => 1]],
+
+            // entity.delete
+            ['entity.delete', []],
+            ['entity.delete', ['id' => '']],
+            ['entity.delete', ['id' => str_repeat('a', 65)]],
+            ['entity.delete', ['id' => 'ent_1', 'extra' => 1]],
+
+            // entity.revisions
+            ['entity.revisions', []],
+            ['entity.revisions', ['id' => '']],
+            ['entity.revisions', ['id' => str_repeat('a', 65)]],
+            ['entity.revisions', ['id' => 'ent_1', 'extra' => 1]],
+
+            // entity.transition
+            ['entity.transition', ['state' => 'published']],
+            ['entity.transition', ['id' => 'ent_1']],
+            ['entity.transition', ['id' => '', 'state' => 'published']],
+            ['entity.transition', ['id' => str_repeat('a', 65), 'state' => 'published']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'bogus']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'log_message' => 7]],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'extra' => 1]],
+        ];
+
+        foreach ($invalidCases as $idx => [$operation, $input]) {
+            $caught = false;
+            try {
+                $this->bus->execute(new OperationRequest($operation, $input, new ExecutionContext($this->actor, 'inv-' . $idx)));
+            } catch (ValidationException) {
+                $caught = true;
+            }
+            self::assertTrue($caught, sprintf('Case #%d (%s) should fail JSON Schema validation.', $idx, $operation));
+        }
+
+        // Exact boundary checks that MUST pass schema validation (64-char ID, limit=500, limit=1, offset=0).
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'N'], new ExecutionContext($this->actor, 'b-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A'], new ExecutionContext($this->actor, 'b-2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'b-3')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'required' => true], new ExecutionContext($this->actor, 'b-4')));
+
+        $id64 = str_repeat('a', 64);
+        $created64 = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => $id64, 'fields' => ['title' => 'Boundary']],
+            new ExecutionContext($this->actor, 'b-5'),
+        ));
+        self::assertSame($id64, $created64->target);
+        $this->bus->execute(new OperationRequest('entity.get', ['id' => $id64], new ExecutionContext($this->actor, 'b-6')));
+        $this->bus->execute(new OperationRequest('entity.update', ['id' => $id64, 'fields' => ['title' => 'Boundary2']], new ExecutionContext($this->actor, 'b-7')));
+        $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $id64], new ExecutionContext($this->actor, 'b-8')));
+        $this->bus->execute(new OperationRequest('entity.transition', ['id' => $id64, 'state' => 'in_review'], new ExecutionContext($this->actor, 'b-9')));
+        $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 500, 'offset' => 0], new ExecutionContext($this->actor, 'b-10')));
+        $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 1, 'offset' => 0], new ExecutionContext($this->actor, 'b-11')));
+        $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64], new ExecutionContext($this->actor, 'b-12')));
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     */
+    private function assertValidOutput(string $operationName, array $data): void
+    {
+        $op = $this->registry->get($operationName);
+        self::assertInstanceOf(OperationInterface::class, $op);
+        $schema = $op->metadata()->outputSchema;
+
+        $result = $this->validator->validate($data, $schema);
+        self::assertTrue($result->isValid(), sprintf('Output of %s did not match its outputSchema.', $operationName));
+
+        // Verify outputSchema enforces required properties & additionalProperties: false.
+        $withExtra = $data;
+        $withExtra['__unexpected__'] = true;
+        self::assertFalse(
+            $this->validator->validate($withExtra, $schema)->isValid(),
+            sprintf('outputSchema for %s must reject additionalProperties.', $operationName),
+        );
+
+        foreach ($data as $key => $_value) {
+            $withoutKey = $data;
+            unset($withoutKey[$key]);
+            self::assertFalse(
+                $this->validator->validate($withoutKey, $schema)->isValid(),
+                sprintf('outputSchema for %s must require "%s".', $operationName, $key),
+            );
+        }
+    }
+}

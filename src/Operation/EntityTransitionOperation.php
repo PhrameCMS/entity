@@ -1,0 +1,169 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
+use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use Psr\Clock\ClockInterface;
+
+final readonly class EntityTransitionOperation implements OperationInterface
+{
+    private const string UTC_FORMAT = 'Y-m-d\TH:i:s.u\Z';
+
+    public function __construct(
+        private EntityRepositoryInterface $repository,
+        private PolicyEnforcerInterface $policyEnforcer,
+        private ClockInterface $clock = new SystemClock(new DateTimeZone('UTC')),
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        return new OperationMetadata(
+            name: 'entity.transition',
+            description: 'Transition an entity workflow state by appending an immutable revision, with dry-run diff support.',
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['id', 'state'],
+                'properties' => [
+                    'id' => [
+                        'type' => 'string',
+                        'minLength' => 1,
+                        'maxLength' => 64,
+                    ],
+                    'state' => [
+                        'type' => 'string',
+                        'enum' => WorkflowState::values(),
+                    ],
+                    'log_message' => ['type' => 'string'],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['entity', 'diff'],
+                'properties' => [
+                    'entity' => EntityOperationSchemas::entityRecordSchema(),
+                    'diff' => EntityOperationSchemas::diffSchema(),
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: [],
+            mutatesState: true,
+            supportsDryRun: true,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $id = EntityOperationSchemas::requireString($input, 'id');
+        $stateRaw = EntityOperationSchemas::requireString($input, 'state');
+        $logMessage = EntityOperationSchemas::optionalString($input, 'log_message');
+
+        $targetState = WorkflowState::tryFrom($stateRaw);
+        if ($targetState === null) {
+            throw new EntityException(sprintf('Invalid state "%s".', $stateRaw));
+        }
+
+        $existing = $this->repository->findById($id);
+        if ($existing === null) {
+            throw EntityNotFoundException::forId($id);
+        }
+
+        $action = $targetState === WorkflowState::Published ? 'publish' : 'update';
+        $permission = sprintf('entity.%s.%s.%s', $existing->entityType, $existing->bundle, $action);
+
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $existing->entityType,
+                'bundle' => $existing->bundle,
+                'target_state' => $targetState->value,
+            ],
+        );
+
+        if (!$existing->state->canTransitionTo($targetState)) {
+            throw InvalidWorkflowTransitionException::between($existing->state, $targetState);
+        }
+
+        $before = $existing->toArray();
+        $beforeHash = EntityOperationSchemas::hashArray($before);
+
+        if ($context->dryRun) {
+            $actorId = $context->actor->id();
+            if (trim($actorId) === '') {
+                throw new EntityException('Actor ID must be a non-empty string.');
+            }
+
+            $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);
+            $previewRecord = new EntityRecord(
+                id: $existing->id,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                revisionId: 'rev_dry_run_preview',
+                state: $targetState,
+                fields: $existing->fields,
+                createdAt: $existing->createdAt,
+                updatedAt: new DateTimeImmutable($nowFormatted),
+                createdBy: $existing->createdBy,
+                updatedBy: $actorId,
+            );
+
+            $after = $previewRecord->toArray();
+            $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+            return new OperationResult(
+                data: [
+                    'entity' => $after,
+                    'diff' => $diff,
+                ],
+                dryRun: true,
+                diff: $diff,
+                target: $existing->id,
+                beforeHash: $beforeHash,
+                afterHash: EntityOperationSchemas::hashArray($after),
+            );
+        }
+
+        $transitioned = $this->repository->transition(
+            entityId: $id,
+            target: $targetState,
+            actorId: $context->actor->id(),
+            actorType: $context->actor->type(),
+            logMessage: $logMessage,
+        );
+
+        $after = $transitioned->toArray();
+        $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+        return new OperationResult(
+            data: [
+                'entity' => $after,
+                'diff' => $diff,
+            ],
+            dryRun: false,
+            diff: $diff,
+            target: $transitioned->id,
+            beforeHash: $beforeHash,
+            afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+}

@@ -1,0 +1,147 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+
+final readonly class FieldInstanceAttachOperation implements OperationInterface
+{
+    public function __construct(
+        private EntitySchemaRegistryInterface $schemaRegistry,
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        return new OperationMetadata(
+            name: 'field_instance.attach',
+            description: 'Attach or update a field instance on an entity bundle with dry-run diff support.',
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['entity_type', 'bundle', 'field_name', 'label'],
+                'properties' => [
+                    'entity_type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'bundle' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'field_name' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'label' => [
+                        'type' => 'string',
+                        'minLength' => 1,
+                    ],
+                    'description' => ['type' => 'string'],
+                    'required' => ['type' => 'boolean'],
+                    'default_value' => [
+                        'type' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
+                    ],
+                    'constraints' => ['type' => 'object'],
+                    'api_visible' => ['type' => 'boolean'],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['entity_type', 'bundle', 'field_name', 'changed', 'field_instance', 'diff'],
+                'properties' => [
+                    'entity_type' => ['type' => 'string'],
+                    'bundle' => ['type' => 'string'],
+                    'field_name' => ['type' => 'string'],
+                    'changed' => ['type' => 'boolean'],
+                    'field_instance' => ['type' => 'object'],
+                    'diff' => EntityOperationSchemas::diffSchema(),
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: ['schema.modify'],
+            mutatesState: true,
+            supportsDryRun: true,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $entityType = EntityOperationSchemas::requireString($input, 'entity_type');
+        $bundle = EntityOperationSchemas::requireString($input, 'bundle');
+        $fieldName = EntityOperationSchemas::requireString($input, 'field_name');
+        $label = EntityOperationSchemas::requireString($input, 'label');
+        $description = EntityOperationSchemas::optionalString($input, 'description');
+        $required = EntityOperationSchemas::optionalBool($input, 'required', false);
+        $defaultValue = array_key_exists('default_value', $input) ? $input['default_value'] : null;
+        $constraints = EntityOperationSchemas::optionalObject($input, 'constraints');
+        $apiVisible = EntityOperationSchemas::optionalBool($input, 'api_visible', true);
+
+        $definition = new FieldInstanceDefinition(
+            entityType: $entityType,
+            bundle: $bundle,
+            fieldName: $fieldName,
+            label: $label,
+            description: $description,
+            required: $required,
+            defaultValue: $defaultValue,
+            constraints: $constraints,
+            apiVisible: $apiVisible,
+        );
+
+        if ($this->schemaRegistry->getBundle($entityType, $bundle) === null) {
+            throw new SchemaConflictException(sprintf(
+                'Cannot attach field instance "%s.%s.%s": bundle "%s.%s" does not exist.',
+                $entityType,
+                $bundle,
+                $fieldName,
+                $entityType,
+                $bundle,
+            ));
+        }
+
+        if ($this->schemaRegistry->getFieldStorage($entityType, $fieldName) === null) {
+            throw new SchemaConflictException(sprintf(
+                'Cannot attach field instance "%s.%s.%s": field storage "%s.%s" does not exist.',
+                $entityType,
+                $bundle,
+                $fieldName,
+                $entityType,
+                $fieldName,
+            ));
+        }
+
+        $existing = $this->schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
+        $before = $existing?->toArray();
+        $after = $definition->toArray();
+        $changed = $before !== $after;
+        $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+        if (!$context->dryRun) {
+            $this->schemaRegistry->saveFieldInstance($definition);
+        }
+
+        return new OperationResult(
+            data: [
+                'entity_type' => $entityType,
+                'bundle' => $bundle,
+                'field_name' => $fieldName,
+                'changed' => $changed,
+                'field_instance' => $after,
+                'diff' => $diff,
+            ],
+            dryRun: $context->dryRun,
+            diff: $diff,
+            target: sprintf('field.instance.%s.%s.%s', $entityType, $bundle, $fieldName),
+            beforeHash: $before !== null ? EntityOperationSchemas::hashArray($before) : null,
+            afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+}

@@ -1,0 +1,160 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Model\EntityRecord;
+use Psr\Clock\ClockInterface;
+
+final readonly class EntityUpdateOperation implements OperationInterface
+{
+    private const string UTC_FORMAT = 'Y-m-d\TH:i:s.u\Z';
+
+    public function __construct(
+        private EntityRepositoryInterface $repository,
+        private PolicyEnforcerInterface $policyEnforcer,
+        private EntityFieldPreviewer $fieldPreviewer,
+        private ClockInterface $clock = new SystemClock(new DateTimeZone('UTC')),
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        return new OperationMetadata(
+            name: 'entity.update',
+            description: 'Update an entity by appending an immutable revision, with dry-run diff support.',
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['id', 'fields'],
+                'properties' => [
+                    'id' => [
+                        'type' => 'string',
+                        'minLength' => 1,
+                        'maxLength' => 64,
+                    ],
+                    'fields' => ['type' => 'object'],
+                    'log_message' => ['type' => 'string'],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['entity', 'diff'],
+                'properties' => [
+                    'entity' => EntityOperationSchemas::entityRecordSchema(),
+                    'diff' => EntityOperationSchemas::diffSchema(),
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: [],
+            mutatesState: true,
+            supportsDryRun: true,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $id = EntityOperationSchemas::requireString($input, 'id');
+        $fields = EntityOperationSchemas::requireObject($input, 'fields');
+        $logMessage = EntityOperationSchemas::optionalString($input, 'log_message');
+
+        $existing = $this->repository->findById($id);
+        if ($existing === null) {
+            throw EntityNotFoundException::forId($id);
+        }
+
+        $permission = sprintf('entity.%s.%s.update', $existing->entityType, $existing->bundle);
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $existing->entityType,
+                'bundle' => $existing->bundle,
+            ],
+        );
+
+        $before = $existing->toArray();
+        $beforeHash = EntityOperationSchemas::hashArray($before);
+
+        if ($context->dryRun) {
+            $actorId = $context->actor->id();
+            if (trim($actorId) === '') {
+                throw new EntityException('Actor ID must be a non-empty string.');
+            }
+
+            $previewFields = $this->fieldPreviewer->previewUpdateFields(
+                $existing->entityType,
+                $existing->bundle,
+                $existing->fields,
+                $fields,
+            );
+
+            $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);
+            $previewRecord = new EntityRecord(
+                id: $existing->id,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                revisionId: 'rev_dry_run_preview',
+                state: $existing->state,
+                fields: $previewFields,
+                createdAt: $existing->createdAt,
+                updatedAt: new DateTimeImmutable($nowFormatted),
+                createdBy: $existing->createdBy,
+                updatedBy: $actorId,
+            );
+
+            $after = $previewRecord->toArray();
+            $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+            return new OperationResult(
+                data: [
+                    'entity' => $after,
+                    'diff' => $diff,
+                ],
+                dryRun: true,
+                diff: $diff,
+                target: $existing->id,
+                beforeHash: $beforeHash,
+                afterHash: EntityOperationSchemas::hashArray($after),
+            );
+        }
+
+        $updated = $this->repository->update(
+            entityId: $id,
+            fields: $fields,
+            actorId: $context->actor->id(),
+            actorType: $context->actor->type(),
+            logMessage: $logMessage,
+        );
+
+        $after = $updated->toArray();
+        $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+        return new OperationResult(
+            data: [
+                'entity' => $after,
+                'diff' => $diff,
+            ],
+            dryRun: false,
+            diff: $diff,
+            target: $updated->id,
+            beforeHash: $beforeHash,
+            afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+}

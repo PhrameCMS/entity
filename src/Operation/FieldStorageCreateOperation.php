@@ -1,0 +1,156 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+
+final readonly class FieldStorageCreateOperation implements OperationInterface
+{
+    public function __construct(
+        private EntitySchemaRegistryInterface $schemaRegistry,
+        private FieldTypeRegistryInterface $fieldTypeRegistry,
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        return new OperationMetadata(
+            name: 'field_storage.create',
+            description: 'Create or update a reusable field storage definition with dry-run diff support.',
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['entity_type', 'name', 'type'],
+                'properties' => [
+                    'entity_type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'name' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    ],
+                    'cardinality' => [
+                        'type' => 'integer',
+                        'minimum' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+                    ],
+                    'settings' => ['type' => 'object'],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['entity_type', 'name', 'changed', 'field_storage', 'diff'],
+                'properties' => [
+                    'entity_type' => ['type' => 'string'],
+                    'name' => ['type' => 'string'],
+                    'changed' => ['type' => 'boolean'],
+                    'field_storage' => ['type' => 'object'],
+                    'diff' => EntityOperationSchemas::diffSchema(),
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: ['schema.modify'],
+            mutatesState: true,
+            supportsDryRun: true,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $entityType = EntityOperationSchemas::requireString($input, 'entity_type');
+        $name = EntityOperationSchemas::requireString($input, 'name');
+        $type = EntityOperationSchemas::requireString($input, 'type');
+
+        $cardinality = 1;
+        if (array_key_exists('cardinality', $input)) {
+            if (!is_int($input['cardinality'])) {
+                throw new EntityException('Input "cardinality" must be an integer.');
+            }
+            $cardinality = $input['cardinality'];
+        }
+
+        $settings = EntityOperationSchemas::optionalObject($input, 'settings');
+
+        $definition = new FieldStorageDefinition(
+            entityType: $entityType,
+            name: $name,
+            type: $type,
+            cardinality: $cardinality,
+            settings: $settings,
+        );
+
+        if ($this->schemaRegistry->getEntityType($entityType) === null) {
+            throw new SchemaConflictException(sprintf(
+                'Cannot save field storage "%s.%s": parent entity type "%s" does not exist.',
+                $entityType,
+                $name,
+                $entityType,
+            ));
+        }
+
+        if (!$this->fieldTypeRegistry->has($type)) {
+            throw UnknownFieldTypeException::forType($type);
+        }
+
+        $existing = $this->schemaRegistry->getFieldStorage($entityType, $name);
+        if ($existing !== null && $existing->type !== $type) {
+            $attachedBundles = [];
+            foreach ($this->schemaRegistry->listBundles($entityType) as $bundleDef) {
+                if ($this->schemaRegistry->getFieldInstance($entityType, $bundleDef->id, $name) !== null) {
+                    $attachedBundles[] = $bundleDef->id;
+                }
+            }
+
+            if ($attachedBundles !== []) {
+                sort($attachedBundles, SORT_STRING);
+
+                throw new SchemaConflictException(sprintf(
+                    'Cannot change field storage "%s.%s" type from "%s" to "%s" while attached to bundles (%s).',
+                    $entityType,
+                    $name,
+                    $existing->type,
+                    $type,
+                    implode(', ', $attachedBundles),
+                ));
+            }
+        }
+
+        $before = $existing?->toArray();
+        $after = $definition->toArray();
+        $changed = $before !== $after;
+        $diff = EntityOperationSchemas::buildDiff($before, $after);
+
+        if (!$context->dryRun) {
+            $this->schemaRegistry->saveFieldStorage($definition);
+        }
+
+        return new OperationResult(
+            data: [
+                'entity_type' => $entityType,
+                'name' => $name,
+                'changed' => $changed,
+                'field_storage' => $after,
+                'diff' => $diff,
+            ],
+            dryRun: $context->dryRun,
+            diff: $diff,
+            target: sprintf('field.storage.%s.%s', $entityType, $name),
+            beforeHash: $before !== null ? EntityOperationSchemas::hashArray($before) : null,
+            afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+}
