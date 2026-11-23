@@ -15,7 +15,7 @@
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
-- PSR-4 namespace: `Phrame\Entity\` -> `src/`, tests: `Phrame\Entity\Tests\` -> `tests/`.
+- PSR-4 namespace: `PhrameCms\Entity\` -> `src/`, tests: `PhrameCms\Entity\Tests\` -> `tests/`.
 - Every `FieldTypeInterface` MUST emit a valid JSON Schema fragment and enforce strict value validation.
 - All state-changing mutations MUST be registered as Core `OperationInterface` implementations supporting `dry_run`.
 
