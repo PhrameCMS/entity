@@ -1,0 +1,303 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Schema;
+
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Schema\MachineNameValidator;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class MachineNameAndDefinitionsTest extends TestCase
+{
+    #[DataProvider('validMachineNamesProvider')]
+    public function testValidMachineNamesAreAccepted(string $name): void
+    {
+        self::assertTrue(MachineNameValidator::isValid($name));
+        MachineNameValidator::assertValid($name, 'test');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function validMachineNamesProvider(): iterable
+    {
+        yield 'single letter' => ['a'];
+        yield 'simple word' => ['node'];
+        yield 'snake case with digits' => ['article_v2_body'];
+        yield 'trailing underscore' => ['field_'];
+    }
+
+    #[DataProvider('invalidMachineNamesProvider')]
+    public function testInvalidMachineNamesAreRejected(string $name): void
+    {
+        self::assertFalse(MachineNameValidator::isValid($name));
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Invalid entity type');
+        MachineNameValidator::assertValid($name, 'entity type');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function invalidMachineNamesProvider(): iterable
+    {
+        yield 'empty' => [''];
+        yield 'uppercase start' => ['Node'];
+        yield 'uppercase middle' => ['myNode'];
+        yield 'leading digit' => ['1node'];
+        yield 'leading underscore' => ['_node'];
+        yield 'hyphen' => ['node-type'];
+        yield 'dot' => ['node.type'];
+        yield 'space' => ['node type'];
+        yield 'trailing newline' => ["node\n"];
+        yield 'path traversal' => ['../etc'];
+    }
+
+    public function testEntityTypeDefinitionSerializationAndValidation(): void
+    {
+        $definition = new EntityTypeDefinition(
+            id: 'content',
+            label: 'Content',
+            description: 'Editorial content items',
+            revisionable: true,
+            translatable: true,
+        );
+
+        $expected = [
+            'id' => 'content',
+            'label' => 'Content',
+            'description' => 'Editorial content items',
+            'revisionable' => true,
+            'translatable' => true,
+        ];
+
+        self::assertSame($expected, $definition->toArray());
+        self::assertSame($expected, $definition->jsonSerialize());
+        self::assertSame(json_encode($expected, JSON_THROW_ON_ERROR), json_encode($definition, JSON_THROW_ON_ERROR));
+
+        $defaults = new EntityTypeDefinition(id: 'media', label: 'Media');
+        self::assertSame('', $defaults->description);
+        self::assertTrue($defaults->revisionable);
+        self::assertFalse($defaults->translatable);
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('entity type');
+        new EntityTypeDefinition(id: 'BadType', label: 'Bad');
+    }
+
+    public function testBundleDefinitionSerializationAndValidation(): void
+    {
+        $bundle = new BundleDefinition(
+            entityType: 'content',
+            id: 'article',
+            label: 'Article',
+            description: 'News article',
+            defaultState: WorkflowState::InReview,
+        );
+
+        $expected = [
+            'entityType' => 'content',
+            'id' => 'article',
+            'label' => 'Article',
+            'description' => 'News article',
+            'defaultState' => 'in_review',
+        ];
+
+        self::assertSame($expected, $bundle->toArray());
+        self::assertSame($expected, $bundle->jsonSerialize());
+
+        $defaults = new BundleDefinition(entityType: 'content', id: 'page', label: 'Page');
+        self::assertSame('', $defaults->description);
+        self::assertSame(WorkflowState::Draft, $defaults->defaultState);
+    }
+
+    public function testBundleDefinitionRejectsInvalidEntityType(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('entity type');
+        new BundleDefinition(entityType: 'Invalid', id: 'article', label: 'Article');
+    }
+
+    public function testBundleDefinitionRejectsInvalidBundleId(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('bundle');
+        new BundleDefinition(entityType: 'content', id: 'bad-bundle', label: 'Article');
+    }
+
+    public function testFieldStorageDefinitionValidCardinalitiesAndSerialization(): void
+    {
+        $single = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'title',
+            type: 'string',
+        );
+        self::assertSame(1, $single->cardinality);
+        self::assertFalse($single->isMultiple());
+        self::assertFalse($single->isUnlimited());
+
+        $bounded = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'tags',
+            type: 'entity_reference',
+            cardinality: 3,
+            settings: ['target_entity_type' => 'taxonomy_term'],
+        );
+        self::assertTrue($bounded->isMultiple());
+        self::assertFalse($bounded->isUnlimited());
+
+        $expected = [
+            'entityType' => 'content',
+            'name' => 'tags',
+            'type' => 'entity_reference',
+            'cardinality' => 3,
+            'settings' => ['target_entity_type' => 'taxonomy_term'],
+        ];
+        self::assertSame($expected, $bounded->toArray());
+        self::assertSame($expected, $bounded->jsonSerialize());
+
+        $unlimited = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'attachments',
+            type: 'json',
+            cardinality: FieldStorageDefinition::UNLIMITED_CARDINALITY,
+        );
+        self::assertSame(-1, $unlimited->cardinality);
+        self::assertTrue($unlimited->isMultiple());
+        self::assertTrue($unlimited->isUnlimited());
+    }
+
+    #[DataProvider('invalidCardinalityProvider')]
+    public function testFieldStorageDefinitionRejectsInvalidCardinality(int $cardinality): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Invalid cardinality');
+        new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'title',
+            type: 'string',
+            cardinality: $cardinality,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function invalidCardinalityProvider(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'minus two' => [-2];
+        yield 'large negative' => [-99];
+    }
+
+    public function testFieldStorageDefinitionRejectsEmptyType(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Field type must be a non-empty string.');
+        new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'title',
+            type: '   ',
+        );
+    }
+
+    public function testFieldStorageDefinitionRejectsInvalidEntityType(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('entity type');
+        new FieldStorageDefinition(entityType: 'Bad', name: 'title', type: 'string');
+    }
+
+    public function testFieldStorageDefinitionRejectsInvalidFieldName(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('field name');
+        new FieldStorageDefinition(entityType: 'content', name: '1title', type: 'string');
+    }
+
+    public function testFieldInstanceDefinitionSerializationAndValidation(): void
+    {
+        $instance = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'title',
+            label: 'Title',
+            description: 'Headline',
+            required: true,
+            defaultValue: 'Untitled',
+            constraints: ['maxLength' => 120],
+            apiVisible: false,
+        );
+
+        $expected = [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'fieldName' => 'title',
+            'label' => 'Title',
+            'description' => 'Headline',
+            'required' => true,
+            'defaultValue' => 'Untitled',
+            'constraints' => ['maxLength' => 120],
+            'apiVisible' => false,
+        ];
+
+        self::assertSame($expected, $instance->toArray());
+        self::assertSame($expected, $instance->jsonSerialize());
+
+        $defaults = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'subtitle',
+            label: 'Subtitle',
+        );
+        self::assertSame('', $defaults->description);
+        self::assertFalse($defaults->required);
+        self::assertNull($defaults->defaultValue);
+        self::assertSame([], $defaults->constraints);
+        self::assertTrue($defaults->apiVisible);
+    }
+
+    public function testFieldInstanceDefinitionRejectsInvalidNames(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('field name');
+        new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'bad-field',
+            label: 'Bad',
+        );
+    }
+
+    public function testFieldInstanceDefinitionRejectsInvalidEntityType(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('entity type');
+        new FieldInstanceDefinition(
+            entityType: 'Bad',
+            bundle: 'article',
+            fieldName: 'title',
+            label: 'Title',
+        );
+    }
+
+    public function testFieldInstanceDefinitionRejectsInvalidBundle(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('bundle');
+        new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'Bad',
+            fieldName: 'title',
+            label: 'Title',
+        );
+    }
+}

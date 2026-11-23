@@ -1,0 +1,268 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Model;
+
+use DateTimeImmutable;
+use DateTimeInterface;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Model\EntityPage;
+use PhrameCms\Entity\Model\EntityQuery;
+use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Model\EntityRevision;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use PHPUnit\Framework\TestCase;
+
+final class ModelSerializationAndInvariantsTest extends TestCase
+{
+    public function testEntityRecordAndEntityPageSerialization(): void
+    {
+        $createdAt = new DateTimeImmutable('2026-11-23T10:00:00+00:00');
+        $updatedAt = new DateTimeImmutable('2026-11-23T11:30:00+00:00');
+
+        $record = new EntityRecord(
+            id: 'ent_01',
+            entityType: 'content',
+            bundle: 'article',
+            revisionId: 'rev_02',
+            state: WorkflowState::Published,
+            fields: [
+                'title' => 'Hello PhrameCMS',
+                'tags' => ['cms', 'ai'],
+            ],
+            createdAt: $createdAt,
+            updatedAt: $updatedAt,
+            createdBy: 'usr_1',
+            updatedBy: 'agt_1',
+        );
+
+        $expectedRecord = [
+            'id' => 'ent_01',
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'revisionId' => 'rev_02',
+            'state' => 'published',
+            'fields' => [
+                'title' => 'Hello PhrameCMS',
+                'tags' => ['cms', 'ai'],
+            ],
+            'createdAt' => $createdAt->format(DateTimeInterface::ATOM),
+            'updatedAt' => $updatedAt->format(DateTimeInterface::ATOM),
+            'createdBy' => 'usr_1',
+            'updatedBy' => 'agt_1',
+        ];
+
+        self::assertSame($expectedRecord, $record->toArray());
+        self::assertSame($expectedRecord, $record->jsonSerialize());
+        self::assertSame(
+            json_encode($expectedRecord, JSON_THROW_ON_ERROR),
+            json_encode($record, JSON_THROW_ON_ERROR),
+        );
+
+        $page = new EntityPage(
+            items: [$record],
+            total: 10,
+            limit: 1,
+            offset: 0,
+        );
+
+        $expectedPage = [
+            'items' => [$expectedRecord],
+            'total' => 10,
+            'limit' => 1,
+            'offset' => 0,
+        ];
+
+        self::assertSame($expectedPage, $page->toArray());
+        self::assertSame($expectedPage, $page->jsonSerialize());
+        self::assertSame(
+            json_encode($expectedPage, JSON_THROW_ON_ERROR),
+            json_encode($page, JSON_THROW_ON_ERROR),
+        );
+    }
+
+    public function testEntityRecordRejectsInvalidEntityTypeAndBundle(): void
+    {
+        $now = new DateTimeImmutable('2026-11-23T10:00:00+00:00');
+
+        try {
+            new EntityRecord('ent_1', 'Invalid', 'article', 'rev_1', WorkflowState::Draft, [], $now, $now, 'u1', 'u1');
+            self::fail('Expected EntityException for invalid entityType.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('entity type', $e->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('bundle');
+        new EntityRecord('ent_1', 'content', 'Bad-Bundle', 'rev_1', WorkflowState::Draft, [], $now, $now, 'u1', 'u1');
+    }
+
+    public function testEntityRevisionSerializationAndValidation(): void
+    {
+        $createdAt = new DateTimeImmutable('2026-11-23T12:00:00+00:00');
+
+        $revision = new EntityRevision(
+            revisionId: 'rev_01',
+            entityId: 'ent_01',
+            entityType: 'content',
+            bundle: 'article',
+            state: WorkflowState::InReview,
+            fields: ['title' => 'Draft v1'],
+            logMessage: 'Submitted for review',
+            actorId: 'agt_1',
+            actorType: ActorType::Agent,
+            createdAt: $createdAt,
+        );
+
+        $expected = [
+            'revisionId' => 'rev_01',
+            'entityId' => 'ent_01',
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'state' => 'in_review',
+            'fields' => ['title' => 'Draft v1'],
+            'logMessage' => 'Submitted for review',
+            'actorId' => 'agt_1',
+            'actorType' => 'agent',
+            'createdAt' => $createdAt->format(DateTimeInterface::ATOM),
+        ];
+
+        self::assertSame($expected, $revision->toArray());
+        self::assertSame($expected, $revision->jsonSerialize());
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('bundle');
+        new EntityRevision(
+            'rev_01',
+            'ent_01',
+            'content',
+            'InvalidBundle',
+            WorkflowState::Draft,
+            [],
+            '',
+            'usr_1',
+            ActorType::Human,
+            $createdAt,
+        );
+    }
+
+    public function testEntityRevisionRejectsInvalidEntityType(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('entity type');
+        new EntityRevision(
+            'rev_01',
+            'ent_01',
+            'InvalidType',
+            'article',
+            WorkflowState::Draft,
+            [],
+            '',
+            'usr_1',
+            ActorType::Human,
+            new DateTimeImmutable('2026-11-23T12:00:00+00:00'),
+        );
+    }
+
+    public function testEntityQuerySerializationAndInvariants(): void
+    {
+        $defaults = new EntityQuery(entityType: 'content', bundle: 'article');
+        self::assertSame([
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'filters' => [],
+            'sort' => [],
+            'limit' => 50,
+            'offset' => 0,
+            'state' => null,
+        ], $defaults->toArray());
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['title' => 'Hello'],
+            sort: [['field' => 'createdAt', 'direction' => 'desc']],
+            limit: 1,
+            offset: 40,
+            state: WorkflowState::Published,
+        );
+
+        $expected = [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'filters' => ['title' => 'Hello'],
+            'sort' => [['field' => 'createdAt', 'direction' => 'desc']],
+            'limit' => 1,
+            'offset' => 40,
+            'state' => 'published',
+        ];
+        self::assertSame($expected, $query->toArray());
+        self::assertSame($expected, $query->jsonSerialize());
+    }
+
+    public function testEntityQueryRejectsInvalidLimitOffsetAndSort(): void
+    {
+        try {
+            new EntityQuery('content', 'article', limit: 0);
+            self::fail('Expected EntityException for limit 0.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Query limit', $e->getMessage());
+        }
+
+        try {
+            new EntityQuery('content', 'article', offset: -1);
+            self::fail('Expected EntityException for negative offset.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Query offset', $e->getMessage());
+        }
+
+        try {
+            new EntityQuery('Bad', 'article');
+            self::fail('Expected EntityException for invalid entityType.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('entity type', $e->getMessage());
+        }
+
+        try {
+            new EntityQuery('content', 'Bad');
+            self::fail('Expected EntityException for invalid bundle.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('bundle', $e->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Sort clause at index 0');
+        new EntityQuery('content', 'article', sort: [['field' => '   ', 'direction' => 'asc']]);
+    }
+
+    public function testEntityPageBoundaryAndInvalidInvariants(): void
+    {
+        $zeroPage = new EntityPage(items: [], total: 0, limit: 1, offset: 0);
+        self::assertSame([
+            'items' => [],
+            'total' => 0,
+            'limit' => 1,
+            'offset' => 0,
+        ], $zeroPage->toArray());
+
+        try {
+            new EntityPage(items: [], total: -1, limit: 10, offset: 0);
+            self::fail('Expected EntityException for negative total.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Total entity count', $e->getMessage());
+        }
+
+        try {
+            new EntityPage(items: [], total: 0, limit: 0, offset: 0);
+            self::fail('Expected EntityException for limit 0.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Page limit', $e->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Page offset');
+        new EntityPage(items: [], total: 0, limit: 10, offset: -1);
+    }
+}
