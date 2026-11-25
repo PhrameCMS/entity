@@ -63,6 +63,7 @@ final readonly class EntityUpdateOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: true,
             supportsDryRun: true,
+            discoveryPermissionPatterns: ['entity.*.*.update'],
         );
     }
 

@@ -87,6 +87,7 @@ final readonly class EntityListOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: false,
             supportsDryRun: false,
+            discoveryPermissionPatterns: ['entity.*.*.read'],
         );
     }
 

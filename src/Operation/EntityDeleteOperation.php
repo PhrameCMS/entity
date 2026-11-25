@@ -59,6 +59,7 @@ final readonly class EntityDeleteOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: true,
             supportsDryRun: true,
+            discoveryPermissionPatterns: ['entity.*.*.delete'],
         );
     }
 

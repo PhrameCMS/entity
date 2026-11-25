@@ -67,6 +67,7 @@ final readonly class EntityTransitionOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: true,
             supportsDryRun: true,
+            discoveryPermissionPatterns: ['entity.*.*.update', 'entity.*.*.publish'],
         );
     }
 

@@ -84,6 +84,7 @@ final readonly class EntityReferencesOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: false,
             supportsDryRun: false,
+            discoveryPermissionPatterns: ['entity.*.*.read'],
         );
     }
 

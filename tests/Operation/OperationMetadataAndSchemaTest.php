@@ -81,19 +81,19 @@ final class OperationMetadataAndSchemaTest extends TestCase
     public function testAllThirteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
     {
         $expected = [
-            'entity.schema' => ['perms' => ['schema.read'], 'mutates' => false, 'dryRun' => false],
-            'entity_type.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
-            'bundle.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
-            'field_storage.create' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
-            'field_instance.attach' => ['perms' => ['schema.modify'], 'mutates' => true, 'dryRun' => true],
-            'entity.list' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
-            'entity.get' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
-            'entity.create' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
-            'entity.update' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
-            'entity.delete' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
-            'entity.references' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
-            'entity.revisions' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
-            'entity.transition' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.schema' => ['perms' => ['schema.read'], 'discovery' => [], 'mutates' => false, 'dryRun' => false],
+            'entity_type.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'bundle.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'field_storage.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'field_instance.attach' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.list' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
+            'entity.get' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
+            'entity.create' => ['perms' => [], 'discovery' => ['entity.*.*.create'], 'mutates' => true, 'dryRun' => true],
+            'entity.update' => ['perms' => [], 'discovery' => ['entity.*.*.update'], 'mutates' => true, 'dryRun' => true],
+            'entity.delete' => ['perms' => [], 'discovery' => ['entity.*.*.delete'], 'mutates' => true, 'dryRun' => true],
+            'entity.references' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
+            'entity.revisions' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
+            'entity.transition' => ['perms' => [], 'discovery' => ['entity.*.*.update', 'entity.*.*.publish'], 'mutates' => true, 'dryRun' => true],
         ];
 
         foreach ($expected as $name => $spec) {
@@ -102,6 +102,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             self::assertSame($name, $meta->name);
             self::assertNotSame('', $meta->description);
             self::assertSame($spec['perms'], $meta->requiredPermissions, $name);
+            self::assertSame($spec['discovery'], $meta->discoveryPermissionPatterns, $name . ' discoveryPermissionPatterns');
             self::assertSame($spec['mutates'], $meta->mutatesState, $name);
             self::assertSame($spec['dryRun'], $meta->supportsDryRun, $name);
             self::assertFalse($meta->inputSchema['additionalProperties'] ?? true, $name . ' inputSchema');

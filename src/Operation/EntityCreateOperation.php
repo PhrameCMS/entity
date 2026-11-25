@@ -77,6 +77,7 @@ final readonly class EntityCreateOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: true,
             supportsDryRun: true,
+            discoveryPermissionPatterns: ['entity.*.*.create'],
         );
     }
 

@@ -47,6 +47,7 @@ final readonly class EntityGetOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: false,
             supportsDryRun: false,
+            discoveryPermissionPatterns: ['entity.*.*.read'],
         );
     }
 
