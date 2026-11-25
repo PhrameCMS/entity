@@ -19,6 +19,11 @@ use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
+use PhrameCms\Entity\Event\EntityPostDeleteEvent;
+use PhrameCms\Entity\Event\EntityPostSaveEvent;
+use PhrameCms\Entity\Event\EntityPreDeleteEvent;
+use PhrameCms\Entity\Event\EntityPreSaveEvent;
+use PhrameCms\Entity\Event\EntityTransitionedEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
@@ -34,6 +39,7 @@ use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
+use Psr\EventDispatcher\EventDispatcherInterface;
 use Throwable;
 
 final class DatabaseEntityRepository implements EntityRepositoryInterface, EntityReferenceIndexInterface
@@ -74,6 +80,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
         string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
         ?DatabaseEntityFieldIndex $fieldIndex = null,
+        private readonly ?EventDispatcherInterface $eventDispatcher = null,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
         $this->schemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
@@ -286,12 +293,29 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             throw EntityNotFoundException::forId($bundle, $entityType);
         }
 
+        $entityId = $id ?? 'ent_' . bin2hex(random_bytes(12));
+        $resolvedState = $state ?? $bundleDefinition->defaultState;
         $resolvedFields = $this->applyDefaultFieldValues($entityType, $bundle, $fields);
+
+        if ($this->eventDispatcher !== null) {
+            $preSaveEvent = new EntityPreSaveEvent(
+                fields: $resolvedFields,
+                isNew: true,
+                entityId: $entityId,
+                entityType: $entityType,
+                bundle: $bundle,
+                state: $resolvedState,
+                actorId: $actorId,
+                actorType: $actorType,
+                previousRecord: null,
+            );
+            $this->eventDispatcher->dispatch($preSaveEvent);
+            $resolvedFields = $preSaveEvent->fields;
+        }
+
         $normalizedFields = $this->validateAndNormalizeFields($entityType, $bundle, $resolvedFields);
 
-        $entityId = $id ?? 'ent_' . bin2hex(random_bytes(12));
         $revisionId = 'rev_' . bin2hex(random_bytes(12));
-        $resolvedState = $state ?? $bundleDefinition->defaultState;
         $now = $this->clock->now()->setTimezone(new DateTimeZone('UTC'));
         $nowFormatted = $now->format(self::UTC_FORMAT);
         $fieldsJson = self::encodeFields($normalizedFields);
@@ -346,7 +370,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $persistedNow = new DateTimeImmutable($nowFormatted);
         $denormalizedFields = $this->decodeAndDenormalizeFields($entityType, $fieldsJson);
 
-        return new EntityRecord(
+        $record = new EntityRecord(
             id: $entityId,
             entityType: $entityType,
             bundle: $bundle,
@@ -366,6 +390,16 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 state: $resolvedState->value,
             ),
         );
+
+        $this->eventDispatcher?->dispatch(new EntityPostSaveEvent(
+            record: $record,
+            isNew: true,
+            previousRecord: null,
+            actorId: $actorId,
+            actorType: $actorType,
+        ));
+
+        return $record;
     }
 
     public function update(
@@ -396,6 +430,22 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             }
 
             $mergedFields[$fieldName] = $value;
+        }
+
+        if ($this->eventDispatcher !== null) {
+            $preSaveEvent = new EntityPreSaveEvent(
+                fields: $mergedFields,
+                isNew: false,
+                entityId: $existing->id,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                state: $existing->state,
+                actorId: $actorId,
+                actorType: $actorType,
+                previousRecord: $existing,
+            );
+            $this->eventDispatcher->dispatch($preSaveEvent);
+            $mergedFields = $preSaveEvent->fields;
         }
 
         $normalizedFields = $this->validateAndNormalizeFields($existing->entityType, $existing->bundle, $mergedFields);
@@ -447,7 +497,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $denormalizedFields = $this->decodeAndDenormalizeFields($existing->entityType, $fieldsJson);
         $labelTemplate = $this->resolveLabelTemplate($existing->entityType, $existing->bundle);
 
-        return new EntityRecord(
+        $updated = new EntityRecord(
             id: $existing->id,
             entityType: $existing->entityType,
             bundle: $existing->bundle,
@@ -467,6 +517,16 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 state: $existing->state->value,
             ),
         );
+
+        $this->eventDispatcher?->dispatch(new EntityPostSaveEvent(
+            record: $updated,
+            isNew: false,
+            previousRecord: $existing,
+            actorId: $actorId,
+            actorType: $actorType,
+        ));
+
+        return $updated;
     }
 
     public function transition(
@@ -535,7 +595,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ]);
         });
 
-        return new EntityRecord(
+        $transitioned = new EntityRecord(
             id: $existing->id,
             entityType: $existing->entityType,
             bundle: $existing->bundle,
@@ -555,15 +615,28 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 state: $target->value,
             ),
         );
+
+        $this->eventDispatcher?->dispatch(new EntityTransitionedEvent(
+            record: $transitioned,
+            fromState: $existing->state,
+            toState: $target,
+            actorId: $actorId,
+            actorType: $actorType,
+        ));
+
+        return $transitioned;
     }
 
     public function delete(string $entityId): void
     {
         $this->schemaInstaller->ensureSchema();
 
-        if ($this->findById($entityId) === null) {
+        $existing = $this->findById($entityId);
+        if ($existing === null) {
             throw EntityNotFoundException::forId($entityId);
         }
+
+        $this->eventDispatcher?->dispatch(new EntityPreDeleteEvent($existing));
 
         $this->runInTransaction(function () use ($entityId): void {
             $this->fieldIndex->deleteEntity($entityId);
@@ -583,6 +656,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->where('id', '=', $entityId)
                 ->delete();
         });
+
+        $this->eventDispatcher?->dispatch(new EntityPostDeleteEvent($existing));
     }
 
     public function findReferencing(string $targetId, int $limit = 50): array

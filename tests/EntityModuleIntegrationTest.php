@@ -10,32 +10,45 @@ use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Config\Exception\ConfigValidationException;
 use PhrameCms\Core\Audit\AuditRecord;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Container\ContainerBuilder;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\AuditLoggerInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\EventSubscriberInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
+use PhrameCms\Core\Event\EventSubscription;
 use PhrameCms\Core\Exception\ContainerException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Event\EntityPostDeleteEvent;
+use PhrameCms\Entity\Event\EntityPostSaveEvent;
+use PhrameCms\Entity\Event\EntityPreDeleteEvent;
+use PhrameCms\Entity\Event\EntityPreSaveEvent;
+use PhrameCms\Entity\Event\EntityTransitionedEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\EntityReferencedException;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Workflow\WorkflowState;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
 use stdClass;
 
@@ -900,6 +913,232 @@ final class EntityModuleIntegrationTest extends TestCase
         self::assertTrue($aiDelete->data['deleted']);
         self::assertFalse($aiDelete->data['forced']);
         self::assertSame(0, $aiDelete->data['referenced_by_count']);
+    }
+
+    public function testEventSubscriberReceivesAllFiveLifecycleEventsEndToEndAndDryRunEmitsNone(): void
+    {
+        $subscriber = new class implements EventSubscriberInterface {
+            /** @var list<object> */
+            private array $events = [];
+
+            /**
+             * @return list<object>
+             */
+            public function events(): array
+            {
+                return $this->events;
+            }
+
+            public function eventAt(int $index): object
+            {
+                return $this->events[$index];
+            }
+
+            public function subscriptions(): array
+            {
+                return [
+                    new EventSubscription(EntityPreSaveEvent::class, 'onPreSave'),
+                    new EventSubscription(EntityPostSaveEvent::class, 'onPostSave'),
+                    new EventSubscription(EntityTransitionedEvent::class, 'onTransitioned'),
+                    new EventSubscription(EntityPreDeleteEvent::class, 'onPreDelete'),
+                    new EventSubscription(EntityPostDeleteEvent::class, 'onPostDelete'),
+                ];
+            }
+
+            public function onPreSave(EntityPreSaveEvent $event): void
+            {
+                $this->events[] = $event;
+
+                if ($event->isNew && !isset($event->fields['slug']) && is_string($event->fields['title'] ?? null)) {
+                    $slug = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '-', trim($event->fields['title'])) ?? '');
+                    $event->setField('slug', trim($slug, '-'));
+                }
+            }
+
+            public function onPostSave(EntityPostSaveEvent $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            public function onTransitioned(EntityTransitionedEvent $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            public function onPreDelete(EntityPreDeleteEvent $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            public function onPostDelete(EntityPostDeleteEvent $event): void
+            {
+                $this->events[] = $event;
+            }
+        };
+
+        $subscriberModule = new class ($subscriber) implements ModuleInterface {
+            public function __construct(private EventSubscriberInterface $subscriber) {}
+
+            public function name(): string
+            {
+                return 'test.entity_lifecycle_subscriber';
+            }
+
+            public function dependencies(): array
+            {
+                return [EntityModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(
+                    'test.entity_lifecycle_subscriber.listener',
+                    fn(): EventSubscriberInterface => $this->subscriber,
+                    [EventSubscriberInterface::SERVICE_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+            $subscriberModule,
+        ]);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $actor = $this->createActor('agent_events', ActorType::Agent);
+
+        // Setup node.article schema with required title + required slug
+        $bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($actor, 'ev-1')));
+        $bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($actor, 'ev-2')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($actor, 'ev-3')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'slug', 'type' => 'slug'], new ExecutionContext($actor, 'ev-4')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($actor, 'ev-5')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'slug', 'label' => 'Slug', 'required' => true], new ExecutionContext($actor, 'ev-6')));
+
+        // 1. Dry-run create MUST NOT emit any lifecycle events
+        $dryCreate = $bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Dry Run', 'slug' => 'dry-run']],
+            new ExecutionContext($actor, 'ev-7', dryRun: true),
+        ));
+        self::assertTrue($dryCreate->dryRun);
+        self::assertCount(0, $subscriber->events());
+
+        // 2. Live create (slug omitted -> auto-generated by EntityPreSaveEvent subscriber!)
+        $created = $bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_ev_1', 'fields' => ['title' => 'Event Bus Launch']],
+            new ExecutionContext($actor, 'ev-8'),
+        ));
+        self::assertSame('event-bus-launch', self::requireMap(self::requireMap($created->data['entity'])['fields'])['slug']);
+        self::assertCount(2, $subscriber->events());
+        $e0 = $subscriber->eventAt(0);
+        self::assertInstanceOf(EntityPreSaveEvent::class, $e0);
+        self::assertTrue($e0->isNew);
+        $e1 = $subscriber->eventAt(1);
+        self::assertInstanceOf(EntityPostSaveEvent::class, $e1);
+        self::assertTrue($e1->isNew);
+        self::assertNull($e1->previousRecord);
+
+        // 3. Dry-run update MUST NOT emit any lifecycle events
+        $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_ev_1', 'fields' => ['title' => 'Dry Update']],
+            new ExecutionContext($actor, 'ev-9', dryRun: true),
+        ));
+        self::assertCount(2, $subscriber->events());
+
+        // 4. Live update -> PreSave + PostSave with isNew=false and previousRecord
+        $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_ev_1', 'fields' => ['title' => 'Live Update']],
+            new ExecutionContext($actor, 'ev-10'),
+        ));
+        self::assertCount(4, $subscriber->events());
+        $e2 = $subscriber->eventAt(2);
+        self::assertInstanceOf(EntityPreSaveEvent::class, $e2);
+        self::assertFalse($e2->isNew);
+        self::assertNotNull($e2->previousRecord);
+        $e3 = $subscriber->eventAt(3);
+        self::assertInstanceOf(EntityPostSaveEvent::class, $e3);
+        self::assertFalse($e3->isNew);
+        self::assertNotNull($e3->previousRecord);
+
+        // 5. Dry-run transition MUST NOT emit EntityTransitionedEvent
+        $bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => 'art_ev_1', 'state' => 'published'],
+            new ExecutionContext($actor, 'ev-11', dryRun: true),
+        ));
+        self::assertCount(4, $subscriber->events());
+
+        // 6. Live transition -> EntityTransitionedEvent
+        $bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => 'art_ev_1', 'state' => 'published'],
+            new ExecutionContext($actor, 'ev-12'),
+        ));
+        self::assertCount(5, $subscriber->events());
+        $e4 = $subscriber->eventAt(4);
+        self::assertInstanceOf(EntityTransitionedEvent::class, $e4);
+        self::assertSame(WorkflowState::Draft, $e4->fromState);
+        self::assertSame(WorkflowState::Published, $e4->toState);
+        self::assertSame('agent_events', $e4->actorId);
+        self::assertSame(ActorType::Agent, $e4->actorType);
+
+        // 7. Dry-run delete MUST NOT emit PreDelete or PostDelete
+        $bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'art_ev_1'],
+            new ExecutionContext($actor, 'ev-13', dryRun: true),
+        ));
+        self::assertCount(5, $subscriber->events());
+
+        // 8. Live delete -> PreDelete + PostDelete
+        $bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'art_ev_1'],
+            new ExecutionContext($actor, 'ev-14'),
+        ));
+        self::assertCount(7, $subscriber->events());
+        $e5 = $subscriber->eventAt(5);
+        self::assertInstanceOf(EntityPreDeleteEvent::class, $e5);
+        self::assertSame('art_ev_1', $e5->record->id);
+        $e6 = $subscriber->eventAt(6);
+        self::assertInstanceOf(EntityPostDeleteEvent::class, $e6);
+        self::assertSame('art_ev_1', $e6->record->id);
+    }
+
+    public function testEntityModuleWiresRepositoryCleanlyWhenEventDispatcherIsAbsent(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->singleton(SystemClock::class, SystemClock::class);
+        $builder->alias(ClockInterface::class, SystemClock::class);
+        $builder->singleton(JsonSchemaValidator::class, JsonSchemaValidator::class);
+        $builder->alias(SchemaValidatorInterface::class, JsonSchemaValidator::class);
+
+        $dbModule = new DatabaseModule('memory');
+        $configModule = new ConfigModule();
+        $entityModule = new EntityModule();
+
+        $dbModule->register($builder);
+        $configModule->register($builder);
+        $entityModule->register($builder);
+
+        $container = $builder->build();
+        $dbModule->boot($container);
+        $configModule->boot($container);
+        $entityModule->boot($container);
+
+        $repository = $container->get(EntityRepositoryInterface::class);
+        self::assertInstanceOf(EntityRepositoryInterface::class, $repository);
+        self::assertNull($repository->findById('missing'));
     }
 
     /**

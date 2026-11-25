@@ -1,0 +1,633 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Event;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Event\AlterEvent;
+use PhrameCms\Core\Event\EventDispatcher;
+use PhrameCms\Core\Event\ListenerProvider;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Driver\InMemoryConnection;
+use PhrameCms\Database\Exception\TransactionException;
+use PhrameCms\Entity\Event\EntityPostDeleteEvent;
+use PhrameCms\Entity\Event\EntityPostSaveEvent;
+use PhrameCms\Entity\Event\EntityPreDeleteEvent;
+use PhrameCms\Entity\Event\EntityPreSaveEvent;
+use PhrameCms\Entity\Event\EntityTransitionedEvent;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use Throwable;
+
+final class EntityLifecycleEventsTest extends TestCase
+{
+    public function testLifecycleEventDtosExposeExpectedPropertiesAndMutationHelpers(): void
+    {
+        $now = new DateTimeImmutable('2026-11-25T12:00:00Z', new DateTimeZone('UTC'));
+        $record = new EntityRecord(
+            id: 'ent_1',
+            entityType: 'content',
+            bundle: 'article',
+            revisionId: 'rev_1',
+            state: WorkflowState::Draft,
+            fields: ['title' => 'Hello'],
+            createdAt: $now,
+            updatedAt: $now,
+            createdBy: 'usr_1',
+            updatedBy: 'usr_1',
+        );
+
+        $preSave = new EntityPreSaveEvent(
+            fields: ['title' => 'Hello'],
+            isNew: true,
+            entityId: 'ent_1',
+            entityType: 'content',
+            bundle: 'article',
+            state: WorkflowState::Draft,
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+
+        self::assertInstanceOf(AlterEvent::class, $preSave);
+        self::assertSame(['title' => 'Hello'], $preSave->fields());
+        self::assertTrue($preSave->isNew);
+        self::assertSame('ent_1', $preSave->entityId);
+        self::assertSame('content', $preSave->entityType);
+        self::assertSame('article', $preSave->bundle);
+        self::assertSame(WorkflowState::Draft, $preSave->state);
+        self::assertSame('usr_1', $preSave->actorId);
+        self::assertSame(ActorType::Human, $preSave->actorType);
+        self::assertNull($preSave->previousRecord);
+        self::assertFalse($preSave->isPropagationStopped());
+
+        $preSave->setField('slug', 'hello');
+        self::assertSame(['title' => 'Hello', 'slug' => 'hello'], $preSave->fields());
+
+        $preSave->removeField('slug');
+        self::assertSame(['title' => 'Hello'], $preSave->fields());
+
+        $preSave->setFields(['title' => 'Replaced', 'slug' => 'replaced']);
+        self::assertSame(['title' => 'Replaced', 'slug' => 'replaced'], $preSave->fields);
+
+        $preSave->stopPropagation();
+        self::assertTrue($preSave->isPropagationStopped());
+
+        $preSaveUpdate = new EntityPreSaveEvent(
+            fields: ['title' => 'Updated'],
+            isNew: false,
+            entityId: 'ent_1',
+            entityType: 'content',
+            bundle: 'article',
+            state: WorkflowState::Draft,
+            actorId: 'agt_1',
+            actorType: ActorType::Agent,
+            previousRecord: $record,
+        );
+        self::assertFalse($preSaveUpdate->isNew);
+        self::assertSame($record, $preSaveUpdate->previousRecord);
+
+        $postSave = new EntityPostSaveEvent(
+            record: $record,
+            isNew: true,
+            previousRecord: null,
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame($record, $postSave->record);
+        self::assertTrue($postSave->isNew);
+        self::assertNull($postSave->previousRecord);
+        self::assertSame('usr_1', $postSave->actorId);
+        self::assertSame(ActorType::Human, $postSave->actorType);
+
+        $preDelete = new EntityPreDeleteEvent($record);
+        self::assertSame($record, $preDelete->record);
+
+        $postDelete = new EntityPostDeleteEvent($record);
+        self::assertSame($record, $postDelete->record);
+
+        $transitioned = new EntityTransitionedEvent(
+            record: $record,
+            fromState: WorkflowState::Draft,
+            toState: WorkflowState::Published,
+            actorId: 'usr_editor',
+            actorType: ActorType::Human,
+        );
+        self::assertSame($record, $transitioned->record);
+        self::assertSame(WorkflowState::Draft, $transitioned->fromState);
+        self::assertSame(WorkflowState::Published, $transitioned->toState);
+        self::assertSame('usr_editor', $transitioned->actorId);
+        self::assertSame(ActorType::Human, $transitioned->actorType);
+    }
+
+    public function testCreateUpdateTransitionDeleteDispatchAllFiveEventsPostCommit(): void
+    {
+        $connection = new InMemoryConnection();
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        /** @var list<object> $dispatched */
+        $dispatched = [];
+        /** @var list<bool> $inTransactionOnPostEvents */
+        $inTransactionOnPostEvents = [];
+        /** @var list<bool> $existsDuringDeleteEvents */
+        $existsDuringDeleteEvents = [];
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use (&$dispatched): void {
+            $dispatched[] = $event;
+
+            if (!isset($event->fields['slug']) && is_string($event->fields['title'] ?? null)) {
+                $slug = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '-', trim($event->fields['title'])) ?? '');
+                $event->setField('slug', trim($slug, '-'));
+            }
+
+            if (!$event->isNew && $event->previousRecord !== null && ($event->fields['title'] ?? null) !== ($event->previousRecord->fields['title'] ?? null)) {
+                $event->setField('status_note', 'Title changed');
+            }
+        });
+
+        $provider->addListener(EntityPostSaveEvent::class, static function (EntityPostSaveEvent $event) use (&$dispatched, &$inTransactionOnPostEvents, $connection, $repository): void {
+            $dispatched[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+            self::assertNotNull($repository->findById($event->record->id));
+        });
+
+        $provider->addListener(EntityTransitionedEvent::class, static function (EntityTransitionedEvent $event) use (&$dispatched, &$inTransactionOnPostEvents, $connection, $repository): void {
+            $dispatched[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+            self::assertSame($event->toState, $repository->findById($event->record->id)?->state);
+        });
+
+        $provider->addListener(EntityPreDeleteEvent::class, static function (EntityPreDeleteEvent $event) use (&$dispatched, &$existsDuringDeleteEvents, $repository): void {
+            $dispatched[] = $event;
+            $existsDuringDeleteEvents[] = $repository->findById($event->record->id) !== null;
+        });
+
+        $provider->addListener(EntityPostDeleteEvent::class, static function (EntityPostDeleteEvent $event) use (&$dispatched, &$inTransactionOnPostEvents, &$existsDuringDeleteEvents, $connection, $repository): void {
+            $dispatched[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+            $existsDuringDeleteEvents[] = $repository->findById($event->record->id) !== null;
+        });
+
+        // 1. Create without explicit slug — EntityPreSaveEvent auto-generates required slug before schema validation
+        $created = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Hello PhrameCMS'],
+            actorId: 'usr_author',
+            actorType: ActorType::Human,
+            id: 'ent_evt_1',
+        );
+
+        self::assertSame('hello-phramecms', $created->fields['slug']);
+        self::assertSame('Pending review', $created->fields['status_note']);
+
+        // 2. Update title — EntityPreSaveEvent inspects previousRecord and enriches status_note
+        $updated = $repository->update(
+            entityId: 'ent_evt_1',
+            fields: ['title' => 'Updated Heading'],
+            actorId: 'agt_editor',
+            actorType: ActorType::Agent,
+        );
+
+        self::assertSame('Title changed', $updated->fields['status_note']);
+
+        // 3. Transition draft -> published
+        $published = $repository->transition(
+            entityId: 'ent_evt_1',
+            target: WorkflowState::Published,
+            actorId: 'usr_publisher',
+            actorType: ActorType::Human,
+        );
+
+        // 4. Delete
+        $repository->delete('ent_evt_1');
+
+        // Verify exact sequence of all 7 dispatched events across the 5 lifecycle types
+        self::assertCount(7, $dispatched);
+        self::assertSame([false, false, false, false], $inTransactionOnPostEvents);
+        self::assertSame([true, false], $existsDuringDeleteEvents);
+
+        self::assertInstanceOf(EntityPreSaveEvent::class, $dispatched[0]);
+        self::assertTrue($dispatched[0]->isNew);
+        self::assertSame('ent_evt_1', $dispatched[0]->entityId);
+        self::assertSame('content', $dispatched[0]->entityType);
+        self::assertSame('article', $dispatched[0]->bundle);
+        self::assertSame(WorkflowState::Draft, $dispatched[0]->state);
+        self::assertSame('usr_author', $dispatched[0]->actorId);
+        self::assertSame(ActorType::Human, $dispatched[0]->actorType);
+        self::assertNull($dispatched[0]->previousRecord);
+
+        self::assertInstanceOf(EntityPostSaveEvent::class, $dispatched[1]);
+        self::assertSame($created->toArray(), $dispatched[1]->record->toArray());
+        self::assertTrue($dispatched[1]->isNew);
+        self::assertNull($dispatched[1]->previousRecord);
+        self::assertSame('usr_author', $dispatched[1]->actorId);
+        self::assertSame(ActorType::Human, $dispatched[1]->actorType);
+
+        self::assertInstanceOf(EntityPreSaveEvent::class, $dispatched[2]);
+        self::assertFalse($dispatched[2]->isNew);
+        self::assertSame('ent_evt_1', $dispatched[2]->entityId);
+        self::assertSame('content', $dispatched[2]->entityType);
+        self::assertSame('article', $dispatched[2]->bundle);
+        self::assertSame(WorkflowState::Draft, $dispatched[2]->state);
+        self::assertSame('agt_editor', $dispatched[2]->actorId);
+        self::assertSame(ActorType::Agent, $dispatched[2]->actorType);
+        self::assertSame($created->toArray(), $dispatched[2]->previousRecord?->toArray());
+
+        self::assertInstanceOf(EntityPostSaveEvent::class, $dispatched[3]);
+        self::assertSame($updated->toArray(), $dispatched[3]->record->toArray());
+        self::assertFalse($dispatched[3]->isNew);
+        self::assertSame($created->toArray(), $dispatched[3]->previousRecord?->toArray());
+        self::assertSame('agt_editor', $dispatched[3]->actorId);
+        self::assertSame(ActorType::Agent, $dispatched[3]->actorType);
+
+        self::assertInstanceOf(EntityTransitionedEvent::class, $dispatched[4]);
+        self::assertSame($published->toArray(), $dispatched[4]->record->toArray());
+        self::assertSame(WorkflowState::Draft, $dispatched[4]->fromState);
+        self::assertSame(WorkflowState::Published, $dispatched[4]->toState);
+        self::assertSame('usr_publisher', $dispatched[4]->actorId);
+        self::assertSame(ActorType::Human, $dispatched[4]->actorType);
+
+        self::assertInstanceOf(EntityPreDeleteEvent::class, $dispatched[5]);
+        self::assertSame($published->toArray(), $dispatched[5]->record->toArray());
+
+        self::assertInstanceOf(EntityPostDeleteEvent::class, $dispatched[6]);
+        self::assertSame($published->toArray(), $dispatched[6]->record->toArray());
+    }
+
+    public function testPreSaveEnrichmentIsValidatedAgainstBundleJsonSchemaBeforePersisting(): void
+    {
+        $connection = new InMemoryConnection();
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        $postSaveCount = 0;
+        $state = new class {
+            public bool $injectBadSlug = true;
+        };
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use ($state): void {
+            if ($state->injectBadSlug) {
+                $event->setField('slug', 'INVALID SLUG WITH SPACES!');
+            }
+        });
+        $provider->addListener(EntityPostSaveEvent::class, static function () use (&$postSaveCount): void {
+            $postSaveCount++;
+        });
+
+        try {
+            $repository->create('content', 'article', ['title' => 'Bad Enriched', 'slug' => 'valid-slug'], 'usr_1', ActorType::Human, id: 'ent_bad_create');
+            self::fail('Expected EntityException when PreSave enrichment violates bundle JSON Schema.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('validation failed', $e->getMessage());
+        }
+
+        self::assertNull($repository->findById('ent_bad_create'));
+        self::assertSame(0, $postSaveCount);
+
+        // Now create a valid entity, then re-enable bad enrichment on update
+        $state->injectBadSlug = false;
+        $created = $repository->create('content', 'article', ['title' => 'Valid', 'slug' => 'valid-slug'], 'usr_1', ActorType::Human, id: 'ent_valid');
+        self::assertSame(1, $postSaveCount);
+
+        $state->injectBadSlug = true;
+        try {
+            $repository->update('ent_valid', ['title' => 'Attempted Update'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException when PreSave update enrichment violates bundle JSON Schema.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('validation failed', $e->getMessage());
+        }
+
+        self::assertSame(1, $postSaveCount);
+        self::assertSame($created->toArray(), $repository->findById('ent_valid')?->toArray());
+    }
+
+    public function testPreSavePropagationStoppingHaltsLowerPriorityListeners(): void
+    {
+        $connection = new InMemoryConnection();
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        $lowPriorityCalled = false;
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event): void {
+            $event->setField('slug', 'from-high-priority');
+            $event->stopPropagation();
+        }, priority: 100);
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use (&$lowPriorityCalled): void {
+            $lowPriorityCalled = true;
+            $event->setField('slug', 'from-low-priority');
+        }, priority: 10);
+
+        $created = $repository->create('content', 'article', ['title' => 'Priority Test'], 'usr_1', ActorType::Human);
+
+        self::assertFalse($lowPriorityCalled);
+        self::assertSame('from-high-priority', $created->fields['slug']);
+    }
+
+    public function testPreSaveAndPreDeleteVetoExceptionsAbortCleanlyWithZeroSideEffects(): void
+    {
+        $connection = new InMemoryConnection();
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        $veto = new class {
+            public bool $create = true;
+
+            public bool $update = false;
+
+            public bool $delete = false;
+        };
+        $postSaveCount = 0;
+        $postDeleteCount = 0;
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use ($veto): void {
+            if ($event->isNew && $veto->create) {
+                throw ValidationException::fromResult(ValidationResult::invalid([
+                    new ValidationError('/title', 'Title is forbidden by policy.'),
+                ]));
+            }
+
+            if (!$event->isNew && $veto->update) {
+                throw new EntityException('Updates are locked.');
+            }
+        });
+        $provider->addListener(EntityPostSaveEvent::class, static function () use (&$postSaveCount): void {
+            $postSaveCount++;
+        });
+        $provider->addListener(EntityPreDeleteEvent::class, static function () use ($veto): void {
+            if ($veto->delete) {
+                throw new EntityException('Entity deletion vetoed.');
+            }
+        });
+        $provider->addListener(EntityPostDeleteEvent::class, static function () use (&$postDeleteCount): void {
+            $postDeleteCount++;
+        });
+
+        // 1. Veto create via ValidationException (must propagate as ValidationException, not wrapped)
+        $caughtValidation = null;
+        try {
+            $repository->create('content', 'article', ['title' => 'Blocked', 'slug' => 'blocked'], 'usr_1', ActorType::Human, id: 'ent_veto_create');
+            self::fail('Expected ValidationException from PreSave veto.');
+        } catch (Throwable $e) {
+            $caughtValidation = $e;
+        }
+        self::assertInstanceOf(ValidationException::class, $caughtValidation);
+        self::assertCount(1, $caughtValidation->errors());
+        self::assertSame('Title is forbidden by policy.', $caughtValidation->errors()[0]->message);
+
+        self::assertNull($repository->findById('ent_veto_create'));
+        self::assertSame(0, $postSaveCount);
+
+        // 2. Allow create, then veto update
+        $veto->create = false;
+        $created = $repository->create('content', 'article', ['title' => 'Allowed', 'slug' => 'allowed'], 'usr_1', ActorType::Human, id: 'ent_veto_1');
+        self::assertSame(1, $postSaveCount);
+
+        $veto->update = true;
+        try {
+            $repository->update('ent_veto_1', ['title' => 'Locked Change'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException from PreSave update veto.');
+        } catch (EntityException $e) {
+            self::assertSame('Updates are locked.', $e->getMessage());
+        }
+
+        self::assertSame(1, $postSaveCount);
+        self::assertCount(1, $repository->revisions('ent_veto_1'));
+        $reloadedAfterVetoUpdate = $repository->findById('ent_veto_1');
+        self::assertNotNull($reloadedAfterVetoUpdate);
+        self::assertSame($created->toArray(), $reloadedAfterVetoUpdate->toArray());
+
+        // 3. Veto delete
+        $veto->delete = true;
+        try {
+            $repository->delete('ent_veto_1');
+            self::fail('Expected EntityException from PreDelete veto.');
+        } catch (EntityException $e) {
+            self::assertSame('Entity deletion vetoed.', $e->getMessage());
+        }
+
+        self::assertSame(0, $postDeleteCount);
+        self::assertNotNull($repository->findById('ent_veto_1'));
+        self::assertCount(1, $repository->revisions('ent_veto_1'));
+    }
+
+    public function testRolledBackTransactionsNeverEmitPostOrTransitionedEvents(): void
+    {
+        $inner = new InMemoryConnection();
+        $connection = new class ($inner) implements ConnectionInterface {
+            public bool $failNextCommit = false;
+
+            public function __construct(private readonly InMemoryConnection $inner) {}
+
+            public function driverName(): string
+            {
+                return $this->inner->driverName();
+            }
+
+            public function select(string $sql, array $params = []): array
+            {
+                return $this->inner->select($sql, $params);
+            }
+
+            public function execute(string $sql, array $params = []): int
+            {
+                return $this->inner->execute($sql, $params);
+            }
+
+            public function lastInsertId(?string $name = null): string
+            {
+                return $this->inner->lastInsertId($name);
+            }
+
+            public function beginTransaction(): void
+            {
+                $this->inner->beginTransaction();
+            }
+
+            public function commit(): void
+            {
+                if ($this->failNextCommit) {
+                    $this->failNextCommit = false;
+
+                    throw new TransactionException('Simulated DB commit failure.');
+                }
+
+                $this->inner->commit();
+            }
+
+            public function rollback(): void
+            {
+                $this->inner->rollback();
+            }
+
+            public function inTransaction(): bool
+            {
+                return $this->inner->inTransaction();
+            }
+
+            public function transactional(callable $callback): mixed
+            {
+                $this->beginTransaction();
+
+                try {
+                    $result = $callback($this);
+                    $this->commit();
+
+                    return $result;
+                } catch (Throwable $e) {
+                    if ($this->inTransaction()) {
+                        $this->rollback();
+                    }
+
+                    throw $e;
+                }
+            }
+
+            public function query(): QueryBuilderInterface
+            {
+                return $this->inner->query();
+            }
+
+            public function schema(): SchemaBuilderInterface
+            {
+                return $this->inner->schema();
+            }
+        };
+
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        /** @var list<class-string> $postEvents */
+        $postEvents = [];
+        $provider->addListener(EntityPostSaveEvent::class, static function () use (&$postEvents): void {
+            $postEvents[] = EntityPostSaveEvent::class;
+        });
+        $provider->addListener(EntityTransitionedEvent::class, static function () use (&$postEvents): void {
+            $postEvents[] = EntityTransitionedEvent::class;
+        });
+        $provider->addListener(EntityPostDeleteEvent::class, static function () use (&$postEvents): void {
+            $postEvents[] = EntityPostDeleteEvent::class;
+        });
+
+        // 1. Rollback on create
+        $connection->failNextCommit = true;
+        try {
+            $repository->create('content', 'article', ['title' => 'Rolled Back', 'slug' => 'rolled-back'], 'usr_1', ActorType::Human, id: 'ent_rb_create');
+            self::fail('Expected EntityException on commit failure during create.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Simulated DB commit failure', $e->getMessage());
+        }
+        self::assertNull($repository->findById('ent_rb_create'));
+        self::assertSame([], $postEvents);
+
+        // Create succeeds normally -> emits 1 EntityPostSaveEvent
+        $created = $repository->create('content', 'article', ['title' => 'Committed', 'slug' => 'committed'], 'usr_1', ActorType::Human, id: 'ent_rb_1');
+        self::assertSame([EntityPostSaveEvent::class], $postEvents);
+
+        // 2. Rollback on update
+        $connection->failNextCommit = true;
+        try {
+            $repository->update('ent_rb_1', ['title' => 'Should Roll Back'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException on commit failure during update.');
+        } catch (EntityException) {
+        }
+        $afterUpdateRollback = $repository->findById('ent_rb_1');
+        self::assertNotNull($afterUpdateRollback);
+        self::assertSame($created->toArray(), $afterUpdateRollback->toArray());
+        self::assertSame([EntityPostSaveEvent::class], $postEvents);
+
+        // 3. Rollback on transition
+        $connection->failNextCommit = true;
+        try {
+            $repository->transition('ent_rb_1', WorkflowState::Published, 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException on commit failure during transition.');
+        } catch (EntityException) {
+        }
+        $afterTransitionRollback = $repository->findById('ent_rb_1');
+        self::assertNotNull($afterTransitionRollback);
+        self::assertSame(WorkflowState::Draft, $afterTransitionRollback->state);
+        self::assertSame([EntityPostSaveEvent::class], $postEvents);
+
+        // 4. Rollback on delete
+        $connection->failNextCommit = true;
+        try {
+            $repository->delete('ent_rb_1');
+            self::fail('Expected EntityException on commit failure during delete.');
+        } catch (EntityException) {
+        }
+        self::assertNotNull($repository->findById('ent_rb_1'));
+        self::assertSame([EntityPostSaveEvent::class], $postEvents);
+    }
+
+    public function testRepositoryRemainsBackwardCompatibleWhenEventDispatcherIsNull(): void
+    {
+        $connection = new InMemoryConnection();
+        $repository = $this->createArticleRepository($connection, null);
+
+        $created = $repository->create('content', 'article', ['title' => 'No Events', 'slug' => 'no-events'], 'usr_1', ActorType::Human, id: 'ent_null_1');
+        $updated = $repository->update($created->id, ['title' => 'Still No Events'], 'usr_1', ActorType::Human);
+        $published = $repository->transition($updated->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+        $repository->delete($published->id);
+
+        self::assertNull($repository->findById('ent_null_1'));
+    }
+
+    private function createArticleRepository(
+        ConnectionInterface $connection,
+        ?EventDispatcher $eventDispatcher,
+    ): DatabaseEntityRepository {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article', defaultState: WorkflowState::Draft));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'status_note', 'string'));
+
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'status_note', 'Status Note', defaultValue: 'Pending review'));
+
+        return new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+            eventDispatcher: $eventDispatcher,
+        );
+    }
+}

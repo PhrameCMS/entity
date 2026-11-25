@@ -203,20 +203,32 @@ final class EntityModule implements ModuleInterface
 
         $builder->singleton(
             DatabaseEntityRepository::class,
-            static fn(ContainerInterface $container): DatabaseEntityRepository => new DatabaseEntityRepository(
-                connection: self::resolveTyped($container, ConnectionInterface::class),
-                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
-                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
-                clock: self::resolveTyped($container, ClockInterface::class),
-                schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
-                schemaValidator: self::resolveTyped($container, SchemaValidatorInterface::class),
-                schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
-                entitiesTable: $entitiesTable,
-                revisionsTable: $revisionsTable,
-                referencesTable: $referencesTable,
-                fieldIndexTable: $fieldIndexTable,
-                fieldIndex: self::resolveTyped($container, DatabaseEntityFieldIndex::class),
-            ),
+            static function (ContainerInterface $container) use (
+                $entitiesTable,
+                $revisionsTable,
+                $referencesTable,
+                $fieldIndexTable,
+            ): DatabaseEntityRepository {
+                $eventDispatcher = $container->has(EventDispatcherInterface::class)
+                    ? self::resolveTyped($container, EventDispatcherInterface::class)
+                    : null;
+
+                return new DatabaseEntityRepository(
+                    connection: self::resolveTyped($container, ConnectionInterface::class),
+                    schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                    fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                    clock: self::resolveTyped($container, ClockInterface::class),
+                    schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
+                    schemaValidator: self::resolveTyped($container, SchemaValidatorInterface::class),
+                    schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
+                    entitiesTable: $entitiesTable,
+                    revisionsTable: $revisionsTable,
+                    referencesTable: $referencesTable,
+                    fieldIndexTable: $fieldIndexTable,
+                    fieldIndex: self::resolveTyped($container, DatabaseEntityFieldIndex::class),
+                    eventDispatcher: $eventDispatcher,
+                );
+            },
         );
         $builder->alias(EntityRepositoryInterface::class, DatabaseEntityRepository::class);
         $builder->alias(EntityReferenceIndexInterface::class, DatabaseEntityRepository::class);
