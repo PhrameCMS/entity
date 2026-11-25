@@ -6,9 +6,12 @@ namespace PhrameCms\Entity\Tests\Storage;
 
 use PHPUnit\Framework\TestCase;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Database\Schema\TableBlueprint;
+use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 
@@ -19,6 +22,17 @@ final class EntitySchemaInstallerTest extends TestCase
         $connection = new InMemoryConnection();
         $installer = new EntitySchemaInstaller($connection);
 
+        self::assertInstanceOf(SchemaInstallerInterface::class, $installer);
+        self::assertSame(EntityModule::NAME, $installer->name());
+        self::assertSame(
+            [
+                'phrame_entities',
+                'phrame_entity_revisions',
+                'phrame_entity_references',
+                'phrame_entity_field_index',
+            ],
+            $installer->tables(),
+        );
         self::assertSame('phrame_entities', $installer->entitiesTable());
         self::assertSame('phrame_entity_revisions', $installer->revisionsTable());
         self::assertSame('phrame_entity_references', $installer->referencesTable());
@@ -181,6 +195,15 @@ final class EntitySchemaInstallerTest extends TestCase
         self::assertTrue($connection->schema()->hasTable('custom_field_index'));
         self::assertSame('custom_references', $installer->referencesTable());
         self::assertSame('custom_field_index', $installer->fieldIndexTable());
+        self::assertSame(
+            [
+                'custom_entities',
+                'custom_revisions',
+                'custom_references',
+                'custom_field_index',
+            ],
+            $installer->tables(),
+        );
 
         foreach ([
             ['same_table', 'same_table', 'distinct_refs', 'distinct_idx'],
@@ -214,5 +237,60 @@ final class EntitySchemaInstallerTest extends TestCase
 
         $this->expectException(EntityException::class);
         new EntitySchemaInstaller($connection, null, 'invalid-table', 'valid_revisions');
+    }
+
+    public function testSchemaInstallRunnerRunsEntitySchemaInstallerIdempotentlyAndReportsStatus(): void
+    {
+        $connection = new InMemoryConnection();
+        $installer = new EntitySchemaInstaller($connection);
+        $runner = new SchemaInstallRunner([$installer]);
+
+        $expectedTables = [
+            'phrame_entities',
+            'phrame_entity_revisions',
+            'phrame_entity_references',
+            'phrame_entity_field_index',
+        ];
+
+        self::assertSame(
+            [
+                'phrame.entity' => [
+                    'name' => 'phrame.entity',
+                    'installed' => false,
+                    'tables' => $expectedTables,
+                ],
+            ],
+            $runner->status(),
+        );
+
+        $firstReport = $runner->installAll();
+        self::assertSame(['phrame.entity'], $firstReport->installers);
+        self::assertSame($expectedTables, $firstReport->tables);
+        self::assertSame(['phrame.entity' => $expectedTables], $firstReport->tablesByInstaller);
+
+        self::assertSame(
+            [
+                'phrame.entity' => [
+                    'name' => 'phrame.entity',
+                    'installed' => true,
+                    'tables' => $expectedTables,
+                ],
+            ],
+            $runner->status(),
+        );
+
+        // Idempotent second run succeeds with identical report
+        $secondReport = $runner->installAll();
+        self::assertSame($firstReport->toArray(), $secondReport->toArray());
+        self::assertSame(
+            [
+                'phrame.entity' => [
+                    'name' => 'phrame.entity',
+                    'installed' => true,
+                    'tables' => $expectedTables,
+                ],
+            ],
+            $runner->status(),
+        );
     }
 }

@@ -28,7 +28,9 @@ use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
@@ -1139,6 +1141,79 @@ final class EntityModuleIntegrationTest extends TestCase
         $repository = $container->get(EntityRepositoryInterface::class);
         self::assertInstanceOf(EntityRepositoryInterface::class, $repository);
         self::assertNull($repository->findById('missing'));
+    }
+
+    public function testSchemaInstallRunnerAutoDiscoversTaggedEntitySchemaInstaller(): void
+    {
+        // 1. Pre-boot container discovery verifies status() transitions from false -> installAll() -> true
+        $builder = new ContainerBuilder();
+        $dbModule = new DatabaseModule('memory');
+        $entityModule = new EntityModule(
+            entitiesTable: 'custom_entities',
+            revisionsTable: 'custom_revisions',
+            referencesTable: 'custom_references',
+            fieldIndexTable: 'custom_field_index',
+        );
+        $dbModule->register($builder);
+        $entityModule->register($builder);
+        $container = $builder->build();
+
+        $taggedInstallers = $container->tagged(SchemaInstallerInterface::SERVICE_TAG);
+        self::assertCount(1, $taggedInstallers);
+        self::assertInstanceOf(EntitySchemaInstaller::class, $taggedInstallers[0]);
+
+        $runner = $container->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $runner);
+
+        $expectedCustomTables = [
+            'custom_entities',
+            'custom_revisions',
+            'custom_references',
+            'custom_field_index',
+        ];
+
+        $beforeStatus = $runner->status();
+        self::assertArrayHasKey(EntityModule::NAME, $beforeStatus);
+        self::assertFalse($beforeStatus[EntityModule::NAME]['installed']);
+        self::assertSame($expectedCustomTables, $beforeStatus[EntityModule::NAME]['tables']);
+
+        $report = $runner->installAll();
+        self::assertContains(EntityModule::NAME, $report->installers);
+        self::assertSame($expectedCustomTables, $report->tablesByInstaller[EntityModule::NAME]);
+
+        $afterStatus = $runner->status();
+        self::assertTrue($afterStatus[EntityModule::NAME]['installed']);
+
+        // Idempotent re-run via SchemaInstallRunner
+        $secondReport = $runner->installAll();
+        self::assertSame($report->toArray(), $secondReport->toArray());
+
+        // 2. Full Kernel boot discovers EntitySchemaInstaller and reports installed status
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+        ]);
+        $kernel->boot();
+
+        $kernelRunner = $kernel->container()->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $kernelRunner);
+
+        $kernelStatus = $kernelRunner->status();
+        self::assertArrayHasKey(EntityModule::NAME, $kernelStatus);
+        self::assertTrue($kernelStatus[EntityModule::NAME]['installed']);
+        self::assertSame(
+            [
+                EntitySchemaInstaller::ENTITIES_TABLE,
+                EntitySchemaInstaller::REVISIONS_TABLE,
+                EntitySchemaInstaller::REFERENCES_TABLE,
+                EntitySchemaInstaller::FIELD_INDEX_TABLE,
+            ],
+            $kernelStatus[EntityModule::NAME]['tables'],
+        );
+
+        $kernelReport = $kernelRunner->installAll();
+        self::assertContains(EntityModule::NAME, $kernelReport->installers);
     }
 
     /**

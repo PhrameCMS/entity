@@ -6,13 +6,15 @@ namespace PhrameCms\Entity\Storage;
 
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\IdentifierValidator;
 use PhrameCms\Database\Schema\TableBlueprint;
+use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityException;
 
-final class EntitySchemaInstaller
+final class EntitySchemaInstaller implements SchemaInstallerInterface
 {
     public const string ENTITIES_TABLE = 'phrame_entities';
 
@@ -64,6 +66,24 @@ final class EntitySchemaInstaller
         }
 
         $this->schema = $schema ?? $connection->schema();
+    }
+
+    public function name(): string
+    {
+        return EntityModule::NAME;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function tables(): array
+    {
+        return [
+            $this->entitiesTable,
+            $this->revisionsTable,
+            $this->referencesTable,
+            $this->fieldIndexTable,
+        ];
     }
 
     public function entitiesTable(): string

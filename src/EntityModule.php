@@ -14,6 +14,7 @@ use PhrameCms\Core\Contract\SchemaValidatorInterface;
 use PhrameCms\Core\Contract\TaggedContainerInterface;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
@@ -188,6 +189,7 @@ final class EntityModule implements ModuleInterface
                 referencesTable: $referencesTable,
                 fieldIndexTable: $fieldIndexTable,
             ),
+            [SchemaInstallerInterface::SERVICE_TAG],
         );
 
         $builder->singleton(
