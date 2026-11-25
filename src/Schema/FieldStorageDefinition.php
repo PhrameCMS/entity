@@ -38,6 +38,15 @@ final readonly class FieldStorageDefinition implements JsonSerializable
                 $name,
             ));
         }
+
+        if (array_key_exists('indexed', $settings) && !is_bool($settings['indexed'])) {
+            throw new EntityException(sprintf(
+                'Setting "indexed" for field "%s.%s" must be a boolean, got %s.',
+                $entityType,
+                $name,
+                get_debug_type($settings['indexed']),
+            ));
+        }
     }
 
     public function isMultiple(): bool
@@ -48,6 +57,11 @@ final readonly class FieldStorageDefinition implements JsonSerializable
     public function isUnlimited(): bool
     {
         return $this->cardinality === self::UNLIMITED_CARDINALITY;
+    }
+
+    public function isIndexed(): bool
+    {
+        return ($this->settings['indexed'] ?? false) === true;
     }
 
     /**

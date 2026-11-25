@@ -14,6 +14,7 @@ use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
+use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
@@ -53,6 +54,10 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
     private readonly string $referencesTable;
 
+    private readonly string $fieldIndexTable;
+
+    private readonly DatabaseEntityFieldIndex $fieldIndex;
+
     /**
      * @throws EntityException
      */
@@ -67,6 +72,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         string $entitiesTable = EntitySchemaInstaller::ENTITIES_TABLE,
         string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
         string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
+        string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
+        ?DatabaseEntityFieldIndex $fieldIndex = null,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
         $this->schemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
@@ -77,10 +84,33 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $entitiesTable,
             $revisionsTable,
             $referencesTable,
+            $fieldIndexTable,
         );
         $this->entitiesTable = $this->schemaInstaller->entitiesTable();
         $this->revisionsTable = $this->schemaInstaller->revisionsTable();
         $this->referencesTable = $this->schemaInstaller->referencesTable();
+        $this->fieldIndexTable = $this->schemaInstaller->fieldIndexTable();
+        $this->fieldIndex = $fieldIndex ?? new DatabaseEntityFieldIndex(
+            connection: $connection,
+            schemaRegistry: $schemaRegistry,
+            fieldTypeRegistry: $fieldTypeRegistry,
+            schemaInstaller: $this->schemaInstaller,
+        );
+    }
+
+    public function fieldIndex(): EntityFieldIndexInterface
+    {
+        return $this->fieldIndex;
+    }
+
+    /**
+     * Rebuilds the materialized field index for all or selected entity types/fields.
+     *
+     * @throws EntityException
+     */
+    public function rebuildFieldIndex(?string $entityType = null, ?string $fieldName = null): int
+    {
+        return $this->fieldIndex->rebuild($entityType, $fieldName);
     }
 
     public function findById(string $id): ?EntityRecord
@@ -102,6 +132,13 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     public function list(EntityQuery $query): EntityPage
     {
         $this->schemaInstaller->ensureSchema();
+
+        if ($this->connection->driverName() !== 'memory') {
+            $plan = $this->tryPlanIndexedSqlQuery($query);
+            if ($plan !== null) {
+                return $this->executeIndexedSqlQuery($query, $plan);
+            }
+        }
 
         try {
             $qb = $this->connection->query()
@@ -303,6 +340,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ]);
 
             $this->insertEntityReferences($entityId, $entityType, $bundle, $normalizedFields);
+            $this->fieldIndex->indexEntity($entityId, $entityType, $bundle, $normalizedFields);
         });
 
         $persistedNow = new DateTimeImmutable($nowFormatted);
@@ -403,6 +441,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ]);
 
             $this->syncEntityReferences($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
+            $this->fieldIndex->syncEntity($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
         });
 
         $denormalizedFields = $this->decodeAndDenormalizeFields($existing->entityType, $fieldsJson);
@@ -527,6 +566,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         }
 
         $this->runInTransaction(function () use ($entityId): void {
+            $this->fieldIndex->deleteEntity($entityId);
+
             $this->connection->query()
                 ->table($this->referencesTable)
                 ->where('source_id', '=', $entityId)
@@ -688,6 +729,79 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         });
 
         return $indexedCount;
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private function tryPlanIndexedSqlQuery(EntityQuery $query): ?SqlEntityQueryPlan
+    {
+        /** @var array<string, FieldStorageDefinition> $attachedStorages */
+        $attachedStorages = [];
+
+        if ($query->filters !== [] || $query->sort !== []) {
+            foreach ($this->schemaRegistry->listFieldInstances($query->entityType, $query->bundle) as $instance) {
+                $storage = $this->schemaRegistry->getFieldStorage($query->entityType, $instance->fieldName);
+                if ($storage !== null) {
+                    $attachedStorages[$instance->fieldName] = $storage;
+                }
+            }
+        }
+
+        return SqlEntityQueryPlanner::plan(
+            query: $query,
+            entitiesTable: $this->entitiesTable,
+            fieldIndexTable: $this->fieldIndexTable,
+            driverName: $this->connection->driverName(),
+            attachedStorages: $attachedStorages,
+        );
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private function executeIndexedSqlQuery(EntityQuery $query, SqlEntityQueryPlan $plan): EntityPage
+    {
+        try {
+            $countRows = $this->connection->select($plan->countSql, $plan->countParams);
+            $rawTotal = $countRows[0]['aggregate_count'] ?? 0;
+            if (!is_int($rawTotal) && !is_numeric($rawTotal)) {
+                throw new EntityException(sprintf(
+                    'Unexpected COUNT(*) result of type "%s".',
+                    get_debug_type($rawTotal),
+                ));
+            }
+
+            $total = (int) $rawTotal;
+            if ($total === 0 || $query->offset >= $total) {
+                return new EntityPage(
+                    items: [],
+                    total: $total,
+                    limit: $query->limit,
+                    offset: $query->offset,
+                );
+            }
+
+            $rows = $this->connection->select($plan->selectSql, $plan->selectParams);
+        } catch (DatabaseException $e) {
+            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        $labelTemplate = $rows !== []
+            ? $this->resolveLabelTemplate($query->entityType, $query->bundle)
+            : null;
+
+        $items = [];
+        foreach ($rows as $row) {
+            $items[] = $this->hydrateEntityRow($row, $labelTemplate);
+        }
+
+        return new EntityPage(
+            items: $items,
+            total: $total,
+            limit: $query->limit,
+            offset: $query->offset,
+        );
     }
 
     /**
@@ -1381,7 +1495,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         }
 
         if (is_string($actual) && is_string($expected)) {
-            return strcmp($actual, $expected);
+            return strcmp($actual, $expected) <=> 0;
         }
 
         return null;

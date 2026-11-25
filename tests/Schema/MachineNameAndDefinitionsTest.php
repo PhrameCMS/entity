@@ -222,6 +222,23 @@ final class MachineNameAndDefinitionsTest extends TestCase
         self::assertSame(1, $single->cardinality);
         self::assertFalse($single->isMultiple());
         self::assertFalse($single->isUnlimited());
+        self::assertFalse($single->isIndexed());
+
+        $indexed = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'views',
+            type: 'integer',
+            settings: ['indexed' => true],
+        );
+        self::assertTrue($indexed->isIndexed());
+
+        $explicitlyUnindexed = new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'summary',
+            type: 'string',
+            settings: ['indexed' => false],
+        );
+        self::assertFalse($explicitlyUnindexed->isIndexed());
 
         $bounded = new FieldStorageDefinition(
             entityType: 'content',
@@ -300,6 +317,18 @@ final class MachineNameAndDefinitionsTest extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('field name');
         new FieldStorageDefinition(entityType: 'content', name: '1title', type: 'string');
+    }
+
+    public function testFieldStorageDefinitionRejectsNonBooleanIndexedSetting(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Setting "indexed"');
+        new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'title',
+            type: 'string',
+            settings: ['indexed' => 'yes'],
+        );
     }
 
     public function testFieldInstanceDefinitionSerializationAndValidation(): void

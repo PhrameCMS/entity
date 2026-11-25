@@ -24,6 +24,7 @@ use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
@@ -89,6 +90,9 @@ final class EntityModuleIntegrationTest extends TestCase
 
         $referenceIndex = $container->get(EntityReferenceIndexInterface::class);
         self::assertInstanceOf(EntityReferenceIndexInterface::class, $referenceIndex);
+
+        $fieldIndex = $container->get(EntityFieldIndexInterface::class);
+        self::assertInstanceOf(EntityFieldIndexInterface::class, $fieldIndex);
 
         $installer = $container->get(EntitySchemaInstaller::class);
         self::assertInstanceOf(EntitySchemaInstaller::class, $installer);

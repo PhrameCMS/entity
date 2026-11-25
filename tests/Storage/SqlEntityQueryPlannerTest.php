@@ -1,0 +1,511 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Storage;
+
+use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Driver\InMemoryConnection;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Model\EntityQuery;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Storage\DatabaseEntityFieldIndex;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
+use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Storage\SqlEntityQueryPlanner;
+use PhrameCms\Entity\Workflow\WorkflowState;
+
+final class SqlEntityQueryPlannerTest extends TestCase
+{
+    public function testValueColumnForTypeMapsAllSupportedTypesAndRejectsUnsupported(): void
+    {
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('string'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('slug'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('datetime'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('entity_reference'));
+        self::assertSame('value_int', DatabaseEntityFieldIndex::valueColumnForType('integer'));
+        self::assertSame('value_float', DatabaseEntityFieldIndex::valueColumnForType('float'));
+        self::assertSame('value_bool', DatabaseEntityFieldIndex::valueColumnForType('boolean'));
+        self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('text'));
+        self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('json'));
+        self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('custom'));
+    }
+
+    public function testPlansPortableSqlAcrossSqlitePgsqlAndMysqlDrivers(): void
+    {
+        $storages = [
+            'title' => new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]),
+            'views' => new FieldStorageDefinition('content', 'views', 'integer', settings: ['indexed' => true]),
+            'rating' => new FieldStorageDefinition('content', 'rating', 'float', settings: ['indexed' => true]),
+            'featured' => new FieldStorageDefinition('content', 'featured', 'boolean', settings: ['indexed' => true]),
+            'tags' => new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1, settings: ['indexed' => true]),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'featured' => true,
+                'views' => ['>=' => 10, '<' => 100],
+                'tags' => ['in' => ['php', 'cms']],
+                'createdBy' => ['!=' => 'bot'],
+            ],
+            sort: [
+                ['field' => 'views', 'direction' => 'desc'],
+                ['field' => 'views', 'direction' => 'asc'], // duplicate join reuse
+                ['field' => 'rating', 'direction' => 'asc'],
+                ['field' => 'createdAt', 'direction' => 'desc'],
+            ],
+            limit: 15,
+            offset: 30,
+            state: WorkflowState::Published,
+        );
+
+        $pgPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'pgsql', $storages);
+        self::assertNotNull($pgPlan);
+        self::assertStringContainsString('FROM "phrame_entities" AS e', $pgPlan->countSql);
+        self::assertStringContainsString('EXISTS (SELECT 1 FROM "phrame_entity_field_index" AS f0', $pgPlan->countSql);
+        self::assertStringContainsString('LEFT JOIN "phrame_entity_field_index" AS s0', $pgPlan->selectSql);
+        self::assertStringContainsString('LEFT JOIN "phrame_entity_field_index" AS s1', $pgPlan->selectSql);
+        self::assertStringNotContainsString('AS s2', $pgPlan->selectSql);
+        self::assertStringContainsString('CASE WHEN s0."value_int" IS NULL THEN 1 ELSE 0 END ASC, s0."value_int" DESC', $pgPlan->selectSql);
+        self::assertStringContainsString('CASE WHEN s1."value_float" IS NULL THEN 0 ELSE 1 END ASC, s1."value_float" ASC', $pgPlan->selectSql);
+        self::assertStringContainsString('e."created_at" DESC, e."id" ASC LIMIT ? OFFSET ?', $pgPlan->selectSql);
+        self::assertSame(
+            [
+                'content', 'article', 'published',
+                'content', 'article', 'featured', true,
+                'content', 'article', 'views', 10,
+                'content', 'article', 'views', 100,
+                'content', 'article', 'tags', 'php', 'cms',
+                'bot',
+            ],
+            $pgPlan->countParams,
+        );
+        self::assertSame(
+            [
+                'content', 'article', 'views',
+                'content', 'article', 'rating',
+                ...$pgPlan->countParams,
+                15,
+                30,
+            ],
+            $pgPlan->selectParams,
+        );
+
+        // MySQL/MariaDB uses backtick identifier quoting
+        $mysqlPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'mysql', $storages);
+        self::assertNotNull($mysqlPlan);
+        self::assertStringContainsString('FROM `phrame_entities` AS e', $mysqlPlan->countSql);
+        self::assertStringContainsString('FROM `phrame_entity_field_index` AS f0', $mysqlPlan->countSql);
+        self::assertStringContainsString('s0.`value_int` DESC', $mysqlPlan->selectSql);
+    }
+
+    public function testReturnsNullForNonIndexedMixedMultiValueSortOrNonAsciiContains(): void
+    {
+        $storages = [
+            'title' => new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]),
+            'summary' => new FieldStorageDefinition('content', 'summary', 'string'),
+            'body' => new FieldStorageDefinition('content', 'body', 'text', settings: ['indexed' => true]),
+            'tags' => new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1, settings: ['indexed' => true]),
+        ];
+
+        // Non-indexed filter
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['title' => 'A', 'summary' => 'B']),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Non-indexable type filter (text even when indexed: true)
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['body' => 'hello']),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Unknown filter field
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['unknown_field' => 'x']),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Non-indexed sort
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', sort: [['field' => 'summary', 'direction' => 'asc']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Unknown sort field
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', sort: [['field' => 'missing', 'direction' => 'asc']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Multi-value sort falls back to preserve PHP JSON array sort parity
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', sort: [['field' => 'tags', 'direction' => 'asc']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Multi-value null equality / inequality / IN-with-null / array equality fall back
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['tags' => null]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['tags' => ['!=' => null]]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['tags' => ['in' => ['a', null]]]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['tags' => ['=' => ['a', 'b']]]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['tags' => ['!=' => ['a', 'b']]]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+
+        // Non-ASCII contains falls back for UTF-8 case-folding parity
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'café']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+        self::assertNull(SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['created_by' => ['contains' => 'ø']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        ));
+    }
+
+    public function testPlansEdgeCasePredicatesAndTypeCoercions(): void
+    {
+        $storages = [
+            'title' => new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]),
+            'views' => new FieldStorageDefinition('content', 'views', 'integer', settings: ['indexed' => true]),
+            'rating' => new FieldStorageDefinition('content', 'rating', 'float', settings: ['indexed' => true]),
+            'featured' => new FieldStorageDefinition('content', 'featured', 'boolean', settings: ['indexed' => true]),
+            'tags' => new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1, settings: ['indexed' => true]),
+        ];
+
+        // Type mismatches & special edge cases produce exact predicates
+        $plan1 = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: [
+                'id' => 123, // non-string on base column => 1 = 0
+                'state' => ['!=' => 123, 'contains' => ''], // 1 = 1
+                'created_by' => ['<' => 10, 'in' => [1, 2]], // 1 = 0
+                'updated_by' => ['contains' => 'A!%_b'], // escaped LIKE
+            ]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($plan1);
+        self::assertStringContainsString('1 = 0', $plan1->countSql);
+        self::assertStringContainsString('1 = 1', $plan1->countSql);
+        self::assertStringContainsString("LOWER(e.\"updated_by\") LIKE ? ESCAPE '!'", $plan1->countSql);
+        self::assertContains('%a!!!%!_b%', $plan1->countParams);
+
+        // Integer/float/bool/null edge cases
+        $plan2 = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: [
+                'views' => ['=' => 10.0, '!=' => 'ten', '<' => 20.5, '>' => 5.2, 'contains' => '1'],
+                'rating' => ['=' => 4, '<=' => 4.5, 'in' => [null]],
+                'featured' => ['<' => true, '!=' => 'not-bool'],
+                'title' => ['=' => null, '!=' => null, 'in' => ['a', null], 'contains' => ''],
+                'tags' => ['>' => 'a'], // comparison on multi-value => 1 = 0
+            ]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($plan2);
+        self::assertContains(10, $plan2->countParams);
+        self::assertContains(20, $plan2->countParams);
+        self::assertContains(6, $plan2->countParams);
+        self::assertContains(4.0, $plan2->countParams);
+        self::assertContains(4.5, $plan2->countParams);
+        self::assertStringContainsString('OR NOT EXISTS', $plan2->countSql);
+
+        // Out-of-int-range float comparison (including exact (float) PHP_INT_MAX = 2^63) on integer field
+        $plan3 = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: [
+                'views' => ['>' => -1e30, '<' => 1e30, '=' => (float) PHP_INT_MAX, '<=' => (float) PHP_INT_MAX, '>=' => (float) PHP_INT_MAX],
+            ]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($plan3);
+        self::assertStringContainsString('EXISTS (SELECT 1 FROM "phrame_entity_field_index"', $plan3->countSql);
+        self::assertStringContainsString('1 = 0', $plan3->countSql);
+
+        // Invalid table identifiers rejected directly by planner
+        try {
+            SqlEntityQueryPlanner::plan(
+                new EntityQuery('content', 'article'),
+                'bad-table',
+                'phrame_entity_field_index',
+                'sqlite',
+                $storages,
+            );
+            self::fail('Expected EntityException for invalid entities table name.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            SqlEntityQueryPlanner::plan(
+                new EntityQuery('content', 'article'),
+                'phrame_entities',
+                'bad-index',
+                'sqlite',
+                $storages,
+            );
+            self::fail('Expected EntityException for invalid field index table name.');
+        } catch (EntityException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Invalid filter operators/operands throw EntityException
+        foreach ([
+            ['title' => ['regex' => '.*']],
+            ['title' => ['contains' => 123]],
+            ['title' => ['in' => 'not-an-array']],
+        ] as $badFilter) {
+            try {
+                SqlEntityQueryPlanner::plan(
+                    new EntityQuery('content', 'article', filters: $badFilter),
+                    'phrame_entities',
+                    'phrame_entity_field_index',
+                    'sqlite',
+                    $storages,
+                );
+                self::fail('Expected EntityException for invalid filter.');
+            } catch (EntityException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testRepositoryExecutesSqlPushdownPathAndShortCircuitsOnSqlDriver(): void
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'views', 'integer', settings: ['indexed' => true]));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'views', 'Views'));
+
+        $memory = new InMemoryConnection();
+        $installer = new EntitySchemaInstaller($memory);
+        $installer->install();
+
+        $fakeSqlConnection = new class ($memory) implements ConnectionInterface {
+            /** @var list<array{sql: string, params: array<int|string, mixed>}> */
+            public array $calls = [];
+
+            /** @var list<list<array<string, mixed>>> */
+            public array $responses = [];
+
+            public ?QueryException $throwOnSelect = null;
+
+            public function __construct(private readonly InMemoryConnection $memory) {}
+
+            public function driverName(): string
+            {
+                return 'sqlite';
+            }
+
+            public function select(string $sql, array $params = []): array
+            {
+                $this->calls[] = ['sql' => $sql, 'params' => $params];
+
+                if ($this->throwOnSelect !== null) {
+                    throw $this->throwOnSelect;
+                }
+
+                return array_shift($this->responses) ?? [];
+            }
+
+            public function execute(string $sql, array $params = []): int
+            {
+                return 0;
+            }
+
+            public function lastInsertId(?string $name = null): string
+            {
+                return '0';
+            }
+
+            public function beginTransaction(): void
+            {
+                $this->memory->beginTransaction();
+            }
+
+            public function commit(): void
+            {
+                $this->memory->commit();
+            }
+
+            public function rollback(): void
+            {
+                $this->memory->rollback();
+            }
+
+            public function inTransaction(): bool
+            {
+                return $this->memory->inTransaction();
+            }
+
+            public function transactional(callable $callback): mixed
+            {
+                return $this->memory->transactional($callback);
+            }
+
+            public function query(): QueryBuilderInterface
+            {
+                return $this->memory->query();
+            }
+
+            public function schema(): SchemaBuilderInterface
+            {
+                return $this->memory->schema();
+            }
+        };
+
+        $repository = new DatabaseEntityRepository(
+            connection: $fakeSqlConnection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+            schemaInstaller: $installer,
+        );
+
+        // 1. SQL pushdown executes COUNT(*) then paginated SELECT and hydrates only returned page
+        $fakeSqlConnection->responses = [
+            [['aggregate_count' => 10]],
+            [[
+                'id' => 'ent_7',
+                'entity_type' => 'content',
+                'bundle' => 'article',
+                'revision_id' => 'rev_7',
+                'state' => 'published',
+                'fields' => '{"views":70}',
+                'created_at' => '2026-11-23T10:00:00.000000Z',
+                'updated_at' => '2026-11-23T10:00:00.000000Z',
+                'created_by' => 'usr_1',
+                'updated_by' => 'usr_1',
+            ]],
+        ];
+
+        $page = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['views' => ['>=' => 50]],
+            sort: [['field' => 'views', 'direction' => 'desc']],
+            limit: 1,
+            offset: 2,
+        ));
+
+        self::assertSame(10, $page->total);
+        self::assertCount(1, $page->items);
+        self::assertSame('ent_7', $page->items[0]->id);
+        self::assertSame(70, $page->items[0]->fields['views']);
+        self::assertCount(2, $fakeSqlConnection->calls);
+        self::assertStringContainsString('COUNT(*)', $fakeSqlConnection->calls[0]['sql']);
+        self::assertStringContainsString('LIMIT ? OFFSET ?', $fakeSqlConnection->calls[1]['sql']);
+
+        // 2. Short-circuit when total === 0 (only COUNT(*) runs)
+        $fakeSqlConnection->calls = [];
+        $fakeSqlConnection->responses = [[['aggregate_count' => 0]]];
+        $empty = $repository->list(new EntityQuery('content', 'article', filters: ['views' => 999]));
+        self::assertSame(0, $empty->total);
+        self::assertSame([], $empty->items);
+        self::assertCount(1, $fakeSqlConnection->calls);
+
+        // 3. Short-circuit when offset >= total (only COUNT(*) runs)
+        $fakeSqlConnection->calls = [];
+        $fakeSqlConnection->responses = [[['aggregate_count' => 3]]];
+        $beyond = $repository->list(new EntityQuery('content', 'article', limit: 5, offset: 3));
+        self::assertSame(3, $beyond->total);
+        self::assertSame([], $beyond->items);
+        self::assertCount(1, $fakeSqlConnection->calls);
+
+        // 4. Invalid COUNT(*) payload throws EntityException
+        $fakeSqlConnection->responses = [[['aggregate_count' => 'not-numeric']]];
+        try {
+            $repository->list(new EntityQuery('content', 'article'));
+            self::fail('Expected EntityException for non-numeric COUNT(*).');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Unexpected COUNT(*)', $e->getMessage());
+        }
+
+        // 5. DatabaseException from select() is wrapped into EntityException
+        $fakeSqlConnection->throwOnSelect = new QueryException('SQL failed');
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('SQL failed');
+        $repository->list(new EntityQuery('content', 'article'));
+    }
+}

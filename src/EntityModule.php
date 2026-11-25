@@ -16,6 +16,7 @@ use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
+use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
@@ -52,6 +53,7 @@ use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\FieldInstanceConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\FieldStorageConfigSchemaProvider;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Storage\DatabaseEntityFieldIndex;
 use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 use Psr\Clock\ClockInterface;
@@ -66,6 +68,7 @@ final class EntityModule implements ModuleInterface
         private readonly string $entitiesTable = EntitySchemaInstaller::ENTITIES_TABLE,
         private readonly string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
         private readonly string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
+        private readonly string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
     ) {}
 
     public function name(): string
@@ -174,6 +177,7 @@ final class EntityModule implements ModuleInterface
         $entitiesTable = $this->entitiesTable;
         $revisionsTable = $this->revisionsTable;
         $referencesTable = $this->referencesTable;
+        $fieldIndexTable = $this->fieldIndexTable;
 
         $builder->singleton(
             EntitySchemaInstaller::class,
@@ -182,8 +186,20 @@ final class EntityModule implements ModuleInterface
                 entitiesTable: $entitiesTable,
                 revisionsTable: $revisionsTable,
                 referencesTable: $referencesTable,
+                fieldIndexTable: $fieldIndexTable,
             ),
         );
+
+        $builder->singleton(
+            DatabaseEntityFieldIndex::class,
+            static fn(ContainerInterface $container): DatabaseEntityFieldIndex => new DatabaseEntityFieldIndex(
+                connection: self::resolveTyped($container, ConnectionInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
+            ),
+        );
+        $builder->alias(EntityFieldIndexInterface::class, DatabaseEntityFieldIndex::class);
 
         $builder->singleton(
             DatabaseEntityRepository::class,
@@ -198,6 +214,8 @@ final class EntityModule implements ModuleInterface
                 entitiesTable: $entitiesTable,
                 revisionsTable: $revisionsTable,
                 referencesTable: $referencesTable,
+                fieldIndexTable: $fieldIndexTable,
+                fieldIndex: self::resolveTyped($container, DatabaseEntityFieldIndex::class),
             ),
         );
         $builder->alias(EntityRepositoryInterface::class, DatabaseEntityRepository::class);

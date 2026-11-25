@@ -20,6 +20,8 @@ final class EntitySchemaInstaller
 
     public const string REFERENCES_TABLE = 'phrame_entity_references';
 
+    public const string FIELD_INDEX_TABLE = 'phrame_entity_field_index';
+
     private readonly SchemaBuilderInterface $schema;
 
     private bool $schemaEnsured = false;
@@ -33,25 +35,31 @@ final class EntitySchemaInstaller
         private readonly string $entitiesTable = self::ENTITIES_TABLE,
         private readonly string $revisionsTable = self::REVISIONS_TABLE,
         private readonly string $referencesTable = self::REFERENCES_TABLE,
+        private readonly string $fieldIndexTable = self::FIELD_INDEX_TABLE,
     ) {
         try {
             IdentifierValidator::assertValid($this->entitiesTable, 'table');
             IdentifierValidator::assertValid($this->revisionsTable, 'table');
             IdentifierValidator::assertValid($this->referencesTable, 'table');
+            IdentifierValidator::assertValid($this->fieldIndexTable, 'table');
         } catch (SchemaException $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
-        if (
-            $this->entitiesTable === $this->revisionsTable
-            || $this->entitiesTable === $this->referencesTable
-            || $this->revisionsTable === $this->referencesTable
-        ) {
+        $tableNames = [
+            $this->entitiesTable,
+            $this->revisionsTable,
+            $this->referencesTable,
+            $this->fieldIndexTable,
+        ];
+
+        if (count(array_unique($tableNames)) !== count($tableNames)) {
             throw new EntityException(sprintf(
-                'Entities, revisions, and references tables must have distinct names, got "%s", "%s", "%s".',
+                'Entities, revisions, references, and field index tables must have distinct names, got "%s", "%s", "%s", "%s".',
                 $this->entitiesTable,
                 $this->revisionsTable,
                 $this->referencesTable,
+                $this->fieldIndexTable,
             ));
         }
 
@@ -73,6 +81,11 @@ final class EntitySchemaInstaller
         return $this->referencesTable;
     }
 
+    public function fieldIndexTable(): string
+    {
+        return $this->fieldIndexTable;
+    }
+
     /**
      * @throws EntityException
      */
@@ -81,14 +94,15 @@ final class EntitySchemaInstaller
         try {
             return $this->schema->hasTable($this->entitiesTable)
                 && $this->schema->hasTable($this->revisionsTable)
-                && $this->schema->hasTable($this->referencesTable);
+                && $this->schema->hasTable($this->referencesTable)
+                && $this->schema->hasTable($this->fieldIndexTable);
         } catch (SchemaException $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
     }
 
     /**
-     * Idempotently creates the entity, revision, and reference index tables via SchemaBuilderInterface.
+     * Idempotently creates the entity, revision, reference index, and field index tables via SchemaBuilderInterface.
      *
      * @throws EntityException
      */
@@ -148,6 +162,28 @@ final class EntitySchemaInstaller
                     $table->index(['target_id']);
                     $table->index(['source_id']);
                     $table->foreignKey(['source_id'], $entitiesTable, ['id'], onDelete: 'CASCADE', onUpdate: 'CASCADE');
+                });
+            }
+
+            if (!$this->schema->hasTable($this->fieldIndexTable)) {
+                $entitiesTable = $this->entitiesTable;
+                $this->schema->createTable($this->fieldIndexTable, static function (TableBlueprint $table) use ($entitiesTable): void {
+                    $table->column('entity_id', ColumnType::String, length: 64);
+                    $table->column('entity_type', ColumnType::String, length: 128);
+                    $table->column('bundle', ColumnType::String, length: 128);
+                    $table->column('field_name', ColumnType::String, length: 128);
+                    $table->column('delta', ColumnType::Integer, unsigned: true);
+                    $table->column('value_string', ColumnType::String, nullable: true, length: 255);
+                    $table->column('value_int', ColumnType::BigInt, nullable: true);
+                    $table->column('value_float', ColumnType::Float, nullable: true);
+                    $table->column('value_bool', ColumnType::Boolean, nullable: true);
+                    $table->primaryKey('entity_id', 'field_name', 'delta');
+                    $table->index(['entity_type', 'bundle', 'field_name', 'value_string']);
+                    $table->index(['entity_type', 'bundle', 'field_name', 'value_int']);
+                    $table->index(['entity_type', 'bundle', 'field_name', 'value_float']);
+                    $table->index(['entity_type', 'bundle', 'field_name', 'value_bool']);
+                    $table->index(['entity_id']);
+                    $table->foreignKey(['entity_id'], $entitiesTable, ['id'], onDelete: 'CASCADE', onUpdate: 'CASCADE');
                 });
             }
 

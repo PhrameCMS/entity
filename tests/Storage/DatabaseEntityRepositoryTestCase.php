@@ -15,6 +15,7 @@ use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
@@ -1176,6 +1177,471 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('Reference lookup limit');
         $repository->findReferencing($phpTopic->id, limit: 0);
+    }
+
+    public function testFieldIndexMaintenanceOnCreateUpdateDeleteAndNonIndexableTypes(): void
+    {
+        [$repository, $registry, $connection] = $this->createIndexedShowcaseRepository(indexed: true);
+        self::assertInstanceOf(EntityFieldIndexInterface::class, $repository->fieldIndex());
+
+        $cat = $repository->create('taxonomy_term', 'category', ['name' => 'Tech'], 'usr_1', ActorType::Human, id: 'cat_tech');
+        $cat2 = $repository->create('taxonomy_term', 'category', ['name' => 'Science'], 'usr_1', ActorType::Human, id: 'cat_sci');
+
+        // Create populates indexed scalar & multi-value rows, while skipping non-indexed & non-indexable (text/json) fields
+        $created = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'Indexed Article',
+                'slug' => 'indexed-article',
+                'published_at' => '2026-11-23T12:00:00+02:00',
+                'views' => 42,
+                'rating' => 4.5,
+                'featured' => true,
+                'category' => $cat->id,
+                'tags' => ['php', 'cms'],
+                'summary' => 'Not indexed string',
+                'body' => 'Text field ignored even with indexed=true',
+                'meta' => ['k' => 'v'],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_idx_1',
+        );
+
+        $rows = $connection->query()
+            ->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)
+            ->where('entity_id', '=', $created->id)
+            ->orderBy('field_name', 'ASC')
+            ->orderBy('delta', 'ASC')
+            ->get();
+
+        // Expected indexed fields: category, featured, published_at, rating, slug, tags[0], tags[1], title, views (9 rows)
+        self::assertCount(9, $rows);
+
+        $byFieldDelta = [];
+        foreach ($rows as $row) {
+            $fieldName = is_string($row['field_name'] ?? null) ? $row['field_name'] : '';
+            $delta = self::requireRowInt($row['delta'] ?? null);
+            $byFieldDelta[$fieldName . ':' . $delta] = $row;
+        }
+
+        self::assertSame('cat_tech', $byFieldDelta['category:0']['value_string'] ?? null);
+        self::assertNull($byFieldDelta['category:0']['value_int'] ?? null);
+        self::assertSame(true, (bool) ($byFieldDelta['featured:0']['value_bool'] ?? false));
+        self::assertSame('2026-11-23T10:00:00Z', $byFieldDelta['published_at:0']['value_string'] ?? null);
+        $rawRating = $byFieldDelta['rating:0']['value_float'] ?? null;
+        self::assertTrue(is_float($rawRating) || is_int($rawRating) || is_numeric($rawRating));
+        self::assertEqualsWithDelta(4.5, (float) $rawRating, 0.0001);
+        self::assertSame('indexed-article', $byFieldDelta['slug:0']['value_string'] ?? null);
+        self::assertSame('php', $byFieldDelta['tags:0']['value_string'] ?? null);
+        self::assertSame('cms', $byFieldDelta['tags:1']['value_string'] ?? null);
+        self::assertSame('Indexed Article', $byFieldDelta['title:0']['value_string'] ?? null);
+        self::assertSame(42, self::requireRowInt($byFieldDelta['views:0']['value_int'] ?? null));
+        self::assertArrayNotHasKey('summary:0', $byFieldDelta);
+        self::assertArrayNotHasKey('body:0', $byFieldDelta);
+        self::assertArrayNotHasKey('meta:0', $byFieldDelta);
+
+        // Update: modify values, clear optional fields to null, shrink multi-value list
+        $repository->update(
+            entityId: $created->id,
+            fields: [
+                'views' => 99,
+                'rating' => null,
+                'featured' => false,
+                'category' => $cat2->id,
+                'tags' => ['sql'],
+                'published_at' => null,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+
+        $updatedRows = $connection->query()
+            ->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)
+            ->where('entity_id', '=', $created->id)
+            ->orderBy('field_name', 'ASC')
+            ->orderBy('delta', 'ASC')
+            ->get();
+
+        // Remaining: category, featured, slug, tags[0], title, views (6 rows; rating, published_at, tags[1] removed)
+        self::assertCount(6, $updatedRows);
+        $updatedMap = [];
+        foreach ($updatedRows as $row) {
+            $fieldName = is_string($row['field_name'] ?? null) ? $row['field_name'] : '';
+            $delta = self::requireRowInt($row['delta'] ?? null);
+            $updatedMap[$fieldName . ':' . $delta] = $row;
+        }
+        self::assertSame(99, self::requireRowInt($updatedMap['views:0']['value_int'] ?? null));
+        self::assertSame(false, (bool) ($updatedMap['featured:0']['value_bool'] ?? true));
+        self::assertSame('cat_sci', $updatedMap['category:0']['value_string'] ?? null);
+        self::assertSame('sql', $updatedMap['tags:0']['value_string'] ?? null);
+        self::assertArrayNotHasKey('tags:1', $updatedMap);
+        self::assertArrayNotHasKey('rating:0', $updatedMap);
+        self::assertArrayNotHasKey('published_at:0', $updatedMap);
+
+        // Delete removes all index rows for the entity
+        $repository->delete($created->id);
+        self::assertSame(
+            0,
+            $connection->query()
+                ->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)
+                ->where('entity_id', '=', $created->id)
+                ->count(),
+        );
+    }
+
+    public function testIndexedAndNonIndexedQueryParityAcrossAllTypesAndMixedFallback(): void
+    {
+        $clock = new class (new DateTimeImmutable('2026-11-23T10:00:00+00:00', new DateTimeZone('UTC'))) implements ClockInterface {
+            public function __construct(public DateTimeImmutable $current) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->current;
+            }
+        };
+
+        [$indexedRepo] = $this->createIndexedShowcaseRepository(indexed: true, clock: $clock);
+        [$plainRepo] = $this->createIndexedShowcaseRepository(indexed: false, clock: $clock);
+
+        $seed = static function (DatabaseEntityRepository $repo) use ($clock): void {
+            $clock->current = new DateTimeImmutable('2026-11-23T10:00:00+00:00', new DateTimeZone('UTC'));
+            $repo->create('taxonomy_term', 'category', ['name' => 'Engineering'], 'usr_1', ActorType::Human, id: 'cat_eng');
+            $repo->create('taxonomy_term', 'category', ['name' => 'Product'], 'usr_1', ActorType::Human, id: 'cat_prod');
+
+            $fixtures = [
+                [
+                    'id' => 'ent_1',
+                    'time' => '2026-11-23T10:01:00+00:00',
+                    'actor' => 'usr_1',
+                    'state' => WorkflowState::Published,
+                    'fields' => [
+                        'title' => 'Alpha PHP Guide',
+                        'slug' => 'alpha-php',
+                        'published_at' => '2026-11-20T08:00:00Z',
+                        'views' => 100,
+                        'rating' => 4.5,
+                        'featured' => true,
+                        'category' => 'cat_eng',
+                        'tags' => ['php', 'cms'],
+                        'summary' => 'Deep dive into PHP 8.5',
+                    ],
+                ],
+                [
+                    'id' => 'ent_2',
+                    'time' => '2026-11-23T10:02:00+00:00',
+                    'actor' => 'usr_2',
+                    'state' => WorkflowState::Published,
+                    'fields' => [
+                        'title' => 'Beta AI Notes',
+                        'slug' => 'beta-ai',
+                        'published_at' => '2026-11-22T12:00:00Z',
+                        'views' => 250,
+                        'rating' => 3.0,
+                        'featured' => false,
+                        'category' => 'cat_prod',
+                        'tags' => ['ai', 'cms'],
+                        'summary' => 'Agentic CMS overview',
+                    ],
+                ],
+                [
+                    'id' => 'ent_3',
+                    'time' => '2026-11-23T10:03:00+00:00',
+                    'actor' => 'usr_1',
+                    'state' => WorkflowState::Draft,
+                    'fields' => [
+                        'title' => 'Gamma Draft Guide',
+                        'slug' => 'gamma-draft',
+                        'views' => 50,
+                        'featured' => true,
+                        'category' => 'cat_eng',
+                        'tags' => ['php', 'drafts'],
+                        'summary' => 'Work in progress',
+                    ],
+                ],
+                [
+                    'id' => 'ent_4',
+                    'time' => '2026-11-23T10:04:00+00:00',
+                    'actor' => 'usr_3',
+                    'state' => WorkflowState::Published,
+                    'fields' => [
+                        'title' => 'Delta Release 100%_Ready!',
+                        'slug' => 'delta-release',
+                        'published_at' => '2026-11-21T09:30:00Z',
+                        'views' => 175,
+                        'rating' => 4.5,
+                        'featured' => false,
+                        'tags' => ['release'],
+                        'summary' => 'Release notes for v1',
+                    ],
+                ],
+                [
+                    'id' => 'ent_5',
+                    'time' => '2026-11-23T10:05:00+00:00',
+                    'actor' => 'usr_2',
+                    'state' => WorkflowState::Published,
+                    'fields' => [
+                        'title' => 'Epsilon Minimal',
+                        'slug' => 'epsilon-minimal',
+                        'views' => 100,
+                        'rating' => 5.0,
+                        'featured' => false,
+                        'tags' => [],
+                        'summary' => 'Minimal entry',
+                    ],
+                ],
+            ];
+
+            foreach ($fixtures as $fixture) {
+                $clock->current = new DateTimeImmutable($fixture['time'], new DateTimeZone('UTC'));
+                $repo->create(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fields: $fixture['fields'],
+                    actorId: $fixture['actor'],
+                    actorType: ActorType::Human,
+                    state: $fixture['state'],
+                    id: $fixture['id'],
+                );
+            }
+        };
+
+        $seed($indexedRepo);
+        $seed($plainRepo);
+
+        $queries = [
+            'default sort + pagination' => new EntityQuery('content', 'article', limit: 2, offset: 1),
+            'string exact + slug in' => new EntityQuery('content', 'article', filters: ['slug' => ['alpha-php', 'delta-release']], sort: [['field' => 'title', 'direction' => 'asc']]),
+            'string contains with LIKE metacharacters' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => '100%_ready!']]),
+            'string contains case-insensitive' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'guide']], sort: [['field' => 'views', 'direction' => 'desc']]),
+            'integer range + boolean equality' => new EntityQuery('content', 'article', filters: ['views' => ['>=' => 100, '<' => 250], 'featured' => false], sort: [['field' => 'views', 'direction' => 'asc']]),
+            'integer fractional float range' => new EntityQuery('content', 'article', filters: ['views' => ['>' => 99.5, '<=' => 175.5]], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'float equality with int operand + sort desc nullable' => new EntityQuery('content', 'article', filters: ['rating' => ['>=' => 3]], sort: [['field' => 'rating', 'direction' => 'desc']]),
+            'float nullable sort asc (nulls first)' => new EntityQuery('content', 'article', sort: [['field' => 'rating', 'direction' => 'asc']]),
+            'float nullable sort desc (nulls last)' => new EntityQuery('content', 'article', sort: [['field' => 'rating', 'direction' => 'desc']]),
+            'boolean neq + state filter' => new EntityQuery('content', 'article', filters: ['featured' => ['!=' => true]], state: WorkflowState::Published, sort: [['field' => 'views', 'direction' => 'desc']], limit: 2, offset: 1),
+            'datetime range + sort asc nullable' => new EntityQuery('content', 'article', filters: ['published_at' => ['>=' => '2026-11-20T08:00:00Z', '<=' => '2026-11-21T23:59:59Z']], sort: [['field' => 'published_at', 'direction' => 'asc']]),
+            'entity_reference filter' => new EntityQuery('content', 'article', filters: ['category' => 'cat_eng'], sort: [['field' => 'views', 'direction' => 'asc']]),
+            'entity_reference null filter' => new EntityQuery('content', 'article', filters: ['category' => null], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'entity_reference not null filter' => new EntityQuery('content', 'article', filters: ['category' => ['!=' => null]], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'entity_reference in with null' => new EntityQuery('content', 'article', filters: ['category' => ['in' => ['cat_prod', null]]], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'multi-value equality' => new EntityQuery('content', 'article', filters: ['tags' => 'php'], sort: [['field' => 'created_at', 'direction' => 'asc']]),
+            'multi-value neq includes empty/missing' => new EntityQuery('content', 'article', filters: ['tags' => ['!=' => 'php']], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'multi-value in' => new EntityQuery('content', 'article', filters: ['tags' => ['in' => ['ai', 'release']]], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'multi-value contains' => new EntityQuery('content', 'article', filters: ['tags' => ['contains' => 'rel']], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'multi-value contains empty string excludes empty list' => new EntityQuery('content', 'article', filters: ['tags' => ['contains' => '']], sort: [['field' => 'id', 'direction' => 'asc']]),
+            'empty in returns empty page' => new EntityQuery('content', 'article', filters: ['slug' => []]),
+            'base columns filter and sort' => new EntityQuery('content', 'article', filters: ['createdBy' => ['in' => ['usr_1', 'usr_2']], 'state' => 'published'], sort: [['field' => 'createdAt', 'direction' => 'desc']]),
+            'offset beyond total' => new EntityQuery('content', 'article', filters: ['featured' => false], sort: [['field' => 'views', 'direction' => 'asc']], limit: 2, offset: 10),
+            'mixed query: indexed filter + non-indexed filter + pagination' => new EntityQuery(
+                entityType: 'content',
+                bundle: 'article',
+                filters: ['featured' => false, 'summary' => ['contains' => 'v1']],
+                sort: [['field' => 'views', 'direction' => 'desc']],
+                limit: 1,
+                offset: 0,
+            ),
+            'mixed query: indexed filter + non-indexed sort + pagination' => new EntityQuery(
+                entityType: 'content',
+                bundle: 'article',
+                filters: ['views' => ['>=' => 100]],
+                sort: [['field' => 'summary', 'direction' => 'asc']],
+                limit: 2,
+                offset: 1,
+            ),
+        ];
+
+        foreach ($queries as $label => $query) {
+            $indexedPage = $indexedRepo->list($query);
+            $plainPage = $plainRepo->list($query);
+
+            self::assertSame($plainPage->total, $indexedPage->total, sprintf('Total mismatch for "%s".', $label));
+            self::assertSame($plainPage->limit, $indexedPage->limit, sprintf('Limit mismatch for "%s".', $label));
+            self::assertSame($plainPage->offset, $indexedPage->offset, sprintf('Offset mismatch for "%s".', $label));
+            self::assertSame(
+                array_map(static fn($r): string => $r->id, $plainPage->items),
+                array_map(static fn($r): string => $r->id, $indexedPage->items),
+                sprintf('Item order/membership mismatch for "%s".', $label),
+            );
+        }
+    }
+
+    public function testFieldIndexRebuildBackfillsNewlyIndexedFieldsAndSupportsScopedRebuilds(): void
+    {
+        [$repository, $registry, $connection] = $this->createIndexedShowcaseRepository(indexed: false);
+
+        // Add a second entity type (directory.person) with an indexed field to test scoped rebuilds
+        $registry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $registry->saveBundle(new BundleDefinition('directory', 'person', 'Person'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'name', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'name', 'Name', required: true));
+
+        $repository->create('content', 'article', [
+            'title' => 'Before Indexing One',
+            'slug' => 'before-one',
+            'views' => 10,
+            'rating' => 4.0,
+            'featured' => true,
+        ], 'usr_1', ActorType::Human, id: 'art_b1');
+
+        $repository->create('content', 'article', [
+            'title' => 'Before Indexing Two',
+            'slug' => 'before-two',
+            'views' => 200,
+            'rating' => 5.0,
+            'featured' => false,
+        ], 'usr_1', ActorType::Human, id: 'art_b2');
+
+        $repository->create('directory', 'person', ['name' => 'Ada'], 'usr_1', ActorType::Human, id: 'per_1');
+
+        // Initially only directory.person.name is indexed (1 row)
+        self::assertSame(
+            1,
+            $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count(),
+        );
+
+        // Now enable indexed: true on content.views and content.rating
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'views', 'integer', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'rating', 'float', settings: ['indexed' => true]));
+
+        // Scoped rebuild by entityType + fieldName backfills only content.views (2 rows) and preserves directory.person.name (1 row)
+        $viewsCount = $repository->rebuildFieldIndex(entityType: 'content', fieldName: 'views');
+        self::assertSame(2, $viewsCount);
+        self::assertSame(
+            3,
+            $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count(),
+        );
+
+        // Scoped rebuild by fieldName only backfills rating (2 rows) without touching views or name
+        $ratingCount = $repository->fieldIndex()->rebuild(fieldName: 'rating');
+        self::assertSame(2, $ratingCount);
+        self::assertSame(
+            5,
+            $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count(),
+        );
+
+        // Scoped rebuild by entityType only rebuilds all indexed content fields (4 rows) while preserving directory rows
+        $contentOnlyCount = $repository->rebuildFieldIndex(entityType: 'content');
+        self::assertSame(4, $contentOnlyCount);
+        self::assertSame(
+            5,
+            $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count(),
+        );
+        self::assertSame(
+            1,
+            $connection->query()
+                ->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)
+                ->where('entity_type', '=', 'directory')
+                ->count(),
+        );
+
+        // Insert a stale bogus row and verify full rebuild() clears it and writes exact 5 rows
+        $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->insert([
+            'entity_id' => 'art_b1',
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'field_name' => 'stale_field',
+            'delta' => 0,
+            'value_string' => 'stale',
+            'value_int' => null,
+            'value_float' => null,
+            'value_bool' => null,
+        ]);
+        self::assertSame(6, $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count());
+
+        $fullCount = $repository->rebuildFieldIndex();
+        self::assertSame(5, $fullCount);
+        self::assertSame(5, $connection->query()->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)->count());
+
+        // Indexed queries now find backfilled entities accurately
+        $page = $repository->list(new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: ['views' => ['>=' => 100]],
+            sort: [['field' => 'rating', 'direction' => 'desc']],
+        ));
+        self::assertSame(1, $page->total);
+        self::assertSame(['art_b2'], array_map(static fn($r): string => $r->id, $page->items));
+
+        // Invalid machine name on rebuild throws EntityException
+        try {
+            $repository->rebuildFieldIndex(entityType: 'BadType');
+            self::fail('Expected EntityException for invalid entityType on rebuild.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('entity type', $e->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('field name');
+        $repository->rebuildFieldIndex(fieldName: 'BadField');
+    }
+
+    /**
+     * @return array{DatabaseEntityRepository, ConfigEntitySchemaRegistry, ConnectionInterface}
+     */
+    protected function createIndexedShowcaseRepository(
+        bool $indexed,
+        ?ClockInterface $clock = null,
+        ?ConnectionInterface $connection = null,
+    ): array {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'category', 'Category'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'category', 'name', 'Name', required: true));
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+
+        $idx = ['indexed' => $indexed];
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'published_at', 'datetime', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'views', 'integer', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'rating', 'float', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'featured', 'boolean', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'category',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['category'], 'indexed' => $indexed],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1, settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'summary', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'body', 'text', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'meta', 'json', settings: $idx));
+
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'published_at', 'Published At'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'views', 'Views'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'rating', 'Rating'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'featured', 'Featured'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'category', 'Category'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'tags', 'Tags'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'summary', 'Summary'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'body', 'Body'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'meta', 'Meta'));
+
+        $resolvedConnection = $connection ?? $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $resolvedConnection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+            clock: $clock,
+        );
+
+        return [$repository, $registry, $resolvedConnection];
     }
 
     /**
