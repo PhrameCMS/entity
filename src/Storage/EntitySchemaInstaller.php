@@ -18,6 +18,8 @@ final class EntitySchemaInstaller
 
     public const string REVISIONS_TABLE = 'phrame_entity_revisions';
 
+    public const string REFERENCES_TABLE = 'phrame_entity_references';
+
     private readonly SchemaBuilderInterface $schema;
 
     private bool $schemaEnsured = false;
@@ -30,18 +32,26 @@ final class EntitySchemaInstaller
         ?SchemaBuilderInterface $schema = null,
         private readonly string $entitiesTable = self::ENTITIES_TABLE,
         private readonly string $revisionsTable = self::REVISIONS_TABLE,
+        private readonly string $referencesTable = self::REFERENCES_TABLE,
     ) {
         try {
             IdentifierValidator::assertValid($this->entitiesTable, 'table');
             IdentifierValidator::assertValid($this->revisionsTable, 'table');
+            IdentifierValidator::assertValid($this->referencesTable, 'table');
         } catch (SchemaException $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
-        if ($this->entitiesTable === $this->revisionsTable) {
+        if (
+            $this->entitiesTable === $this->revisionsTable
+            || $this->entitiesTable === $this->referencesTable
+            || $this->revisionsTable === $this->referencesTable
+        ) {
             throw new EntityException(sprintf(
-                'Entities and revisions tables must have distinct names, got "%s".',
+                'Entities, revisions, and references tables must have distinct names, got "%s", "%s", "%s".',
                 $this->entitiesTable,
+                $this->revisionsTable,
+                $this->referencesTable,
             ));
         }
 
@@ -58,6 +68,11 @@ final class EntitySchemaInstaller
         return $this->revisionsTable;
     }
 
+    public function referencesTable(): string
+    {
+        return $this->referencesTable;
+    }
+
     /**
      * @throws EntityException
      */
@@ -65,14 +80,15 @@ final class EntitySchemaInstaller
     {
         try {
             return $this->schema->hasTable($this->entitiesTable)
-                && $this->schema->hasTable($this->revisionsTable);
+                && $this->schema->hasTable($this->revisionsTable)
+                && $this->schema->hasTable($this->referencesTable);
         } catch (SchemaException $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
     }
 
     /**
-     * Idempotently creates the entity and entity revision tables via SchemaBuilderInterface.
+     * Idempotently creates the entity, revision, and reference index tables via SchemaBuilderInterface.
      *
      * @throws EntityException
      */
@@ -116,6 +132,22 @@ final class EntitySchemaInstaller
                     $table->uniqueIndex(['revision_id']);
                     $table->index(['entity_id', 'seq']);
                     $table->foreignKey(['entity_id'], $entitiesTable, ['id'], onDelete: 'CASCADE', onUpdate: 'CASCADE');
+                });
+            }
+
+            if (!$this->schema->hasTable($this->referencesTable)) {
+                $entitiesTable = $this->entitiesTable;
+                $this->schema->createTable($this->referencesTable, static function (TableBlueprint $table) use ($entitiesTable): void {
+                    $table->column('source_id', ColumnType::String, length: 64);
+                    $table->column('source_entity_type', ColumnType::String, length: 128);
+                    $table->column('source_bundle', ColumnType::String, length: 128);
+                    $table->column('field_name', ColumnType::String, length: 128);
+                    $table->column('delta', ColumnType::Integer, unsigned: true);
+                    $table->column('target_id', ColumnType::String, length: 64);
+                    $table->primaryKey('source_id', 'field_name', 'delta');
+                    $table->index(['target_id']);
+                    $table->index(['source_id']);
+                    $table->foreignKey(['source_id'], $entitiesTable, ['id'], onDelete: 'CASCADE', onUpdate: 'CASCADE');
                 });
             }
 

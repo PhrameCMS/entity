@@ -15,6 +15,7 @@ use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
@@ -956,6 +957,227 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         self::assertSame(0, $emptyPage->total);
     }
 
+    public function testEntityReferenceIndexSyncsOnCreateUpdateDeleteAndSupportsMultiValueAndRebuild(): void
+    {
+        [$repository, $registry, $connection] = $this->createArticleRepository();
+        self::assertInstanceOf(EntityReferenceIndexInterface::class, $repository);
+
+        // Blank target ID returns empty / 0 without error
+        self::assertSame(0, $repository->countReferencing('   '));
+        self::assertSame([], $repository->findReferencing('   '));
+
+        // Setup taxonomy_term (topic) and directory (person with label_template)
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'topic', 'Topic'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'topic', 'name', 'Name', required: true));
+
+        $registry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $registry->saveBundle(new BundleDefinition('directory', 'person', 'Person', labelTemplate: '{first_name} {last_name}'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'first_name', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'last_name', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'directory',
+            name: 'favorite_topic',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'first_name', 'First Name', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'last_name', 'Last Name'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'favorite_topic', 'Favorite Topic'));
+
+        // Single-value, bounded multi-value (cardinality: 3), and unlimited multi-value (cardinality: -1) entity_reference fields
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'primary_topic',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'related_topics',
+            type: 'entity_reference',
+            cardinality: -1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'featured_topics',
+            type: 'entity_reference',
+            cardinality: 3,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'primary_topic', 'Primary Topic'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'related_topics', 'Related Topics'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'featured_topics', 'Featured Topics'));
+
+        $phpTopic = $repository->create('taxonomy_term', 'topic', ['name' => 'PHP'], 'usr_1', ActorType::Human, id: 'term_php');
+        $aiTopic = $repository->create('taxonomy_term', 'topic', ['name' => 'AI'], 'usr_1', ActorType::Human, id: 'term_ai');
+        $cmsTopic = $repository->create('taxonomy_term', 'topic', ['name' => 'CMS'], 'usr_1', ActorType::Human, id: 'term_cms');
+
+        self::assertSame(0, $repository->countReferencing('term_php'));
+        self::assertSame([], $repository->findReferencing('term_php'));
+
+        // 1. Create entities with single-value and multi-value references
+        $art1 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'PhrameCMS Architecture',
+                'slug' => 'phramecms-architecture',
+                'primary_topic' => 'term_php',
+                'related_topics' => ['term_ai', 'term_cms'],
+                'featured_topics' => ['term_php', 'term_ai'],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            state: WorkflowState::Published,
+            id: 'art_1',
+        );
+
+        $person1 = $repository->create(
+            entityType: 'directory',
+            bundle: 'person',
+            fields: [
+                'first_name' => 'Ada',
+                'last_name' => 'Lovelace',
+                'favorite_topic' => 'term_php',
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'person_1',
+        );
+
+        // Verify raw index table rows including metadata & deltas
+        $art1Rows = $connection->query()
+            ->table(EntitySchemaInstaller::REFERENCES_TABLE)
+            ->where('source_id', '=', $art1->id)
+            ->orderBy('field_name', 'ASC')
+            ->orderBy('delta', 'ASC')
+            ->get();
+        self::assertCount(5, $art1Rows);
+        self::assertSame('content', $art1Rows[0]['source_entity_type']);
+        self::assertSame('article', $art1Rows[0]['source_bundle']);
+        self::assertSame('featured_topics', $art1Rows[0]['field_name']);
+        self::assertSame(0, self::requireRowInt($art1Rows[0]['delta'] ?? null));
+        self::assertSame('term_php', $art1Rows[0]['target_id']);
+        self::assertSame('featured_topics', $art1Rows[1]['field_name']);
+        self::assertSame(1, self::requireRowInt($art1Rows[1]['delta'] ?? null));
+        self::assertSame('term_ai', $art1Rows[1]['target_id']);
+        self::assertSame('primary_topic', $art1Rows[2]['field_name']);
+        self::assertSame(0, self::requireRowInt($art1Rows[2]['delta'] ?? null));
+        self::assertSame('term_php', $art1Rows[2]['target_id']);
+        self::assertSame('related_topics', $art1Rows[3]['field_name']);
+        self::assertSame(0, self::requireRowInt($art1Rows[3]['delta'] ?? null));
+        self::assertSame('term_ai', $art1Rows[3]['target_id']);
+        self::assertSame('related_topics', $art1Rows[4]['field_name']);
+        self::assertSame(1, self::requireRowInt($art1Rows[4]['delta'] ?? null));
+        self::assertSame('term_cms', $art1Rows[4]['target_id']);
+
+        // Count & findReferencing for term_php (art_1.featured_topics, art_1.primary_topic, person_1.favorite_topic)
+        self::assertSame(3, $repository->countReferencing($phpTopic->id));
+        self::assertSame(2, $repository->countReferencing($aiTopic->id));
+        self::assertSame(1, $repository->countReferencing($cmsTopic->id));
+
+        $phpUsages = $repository->findReferencing($phpTopic->id);
+        self::assertCount(3, $phpUsages);
+        self::assertSame('art_1', $phpUsages[0]->sourceId);
+        self::assertSame('content', $phpUsages[0]->sourceEntityType);
+        self::assertSame('article', $phpUsages[0]->sourceBundle);
+        self::assertSame('PhrameCMS Architecture', $phpUsages[0]->sourceDisplayLabel);
+        self::assertSame(WorkflowState::Published, $phpUsages[0]->sourceState);
+        self::assertSame('featured_topics', $phpUsages[0]->fieldName);
+
+        self::assertSame('art_1', $phpUsages[1]->sourceId);
+        self::assertSame('primary_topic', $phpUsages[1]->fieldName);
+
+        self::assertSame($person1->id, $phpUsages[2]->sourceId);
+        self::assertSame('directory', $phpUsages[2]->sourceEntityType);
+        self::assertSame('person', $phpUsages[2]->sourceBundle);
+        self::assertSame('Ada Lovelace', $phpUsages[2]->sourceDisplayLabel);
+        self::assertSame(WorkflowState::Draft, $phpUsages[2]->sourceState);
+        self::assertSame('favorite_topic', $phpUsages[2]->fieldName);
+
+        // Limit parameter caps returned usages while keeping deterministic ordering
+        $limitedUsages = $repository->findReferencing($phpTopic->id, limit: 2);
+        self::assertCount(2, $limitedUsages);
+        self::assertSame('featured_topics', $limitedUsages[0]->fieldName);
+        self::assertSame('primary_topic', $limitedUsages[1]->fieldName);
+
+        // Transitioning source entity updates sourceState reported by findReferencing()
+        $repository->transition($person1->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+        $afterTransition = $repository->findReferencing($phpTopic->id);
+        self::assertSame(WorkflowState::Published, $afterTransition[2]->sourceState);
+
+        // 2. Update: replace single reference, remove/replace multi-value references, clear optional field via null & empty list
+        $repository->update(
+            entityId: $art1->id,
+            fields: [
+                'primary_topic' => 'term_cms',
+                'related_topics' => ['term_php'],
+                'featured_topics' => [],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+
+        self::assertSame(2, $repository->countReferencing($phpTopic->id)); // art_1.related_topics + person_1.favorite_topic
+        self::assertSame(0, $repository->countReferencing($aiTopic->id));
+        self::assertSame(1, $repository->countReferencing($cmsTopic->id)); // art_1.primary_topic
+
+        // Clearing optional reference field via null removes its index entry
+        $repository->update(
+            entityId: $person1->id,
+            fields: ['favorite_topic' => null],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame(1, $repository->countReferencing($phpTopic->id));
+
+        // 3. Rebuild: simulate pre-populated entities with wiped/stale reference index
+        $connection->query()->table(EntitySchemaInstaller::REFERENCES_TABLE)->delete();
+        $connection->query()->table(EntitySchemaInstaller::REFERENCES_TABLE)->insert([
+            'source_id' => $art1->id,
+            'source_entity_type' => 'content',
+            'source_bundle' => 'article',
+            'field_name' => 'primary_topic',
+            'delta' => 0,
+            'target_id' => 'term_ai', // stale bogus reference
+        ]);
+        self::assertSame(0, $repository->countReferencing($phpTopic->id));
+        self::assertSame(1, $repository->countReferencing($aiTopic->id));
+
+        $rebuiltCount = $repository->rebuild();
+        self::assertSame(2, $rebuiltCount); // art_1.primary_topic -> term_cms, art_1.related_topics[0] -> term_php
+        self::assertSame(1, $repository->countReferencing($phpTopic->id));
+        self::assertSame(0, $repository->countReferencing($aiTopic->id));
+        self::assertSame(1, $repository->countReferencing($cmsTopic->id));
+
+        $rebuiltCmsUsages = $repository->findReferencing($cmsTopic->id);
+        self::assertCount(1, $rebuiltCmsUsages);
+        self::assertSame('art_1', $rebuiltCmsUsages[0]->sourceId);
+        self::assertSame('primary_topic', $rebuiltCmsUsages[0]->fieldName);
+
+        // 4. Delete referencing entity removes all of its reference index rows
+        $repository->delete($art1->id);
+        self::assertSame(0, $repository->countReferencing($phpTopic->id));
+        self::assertSame(0, $repository->countReferencing($cmsTopic->id));
+        self::assertSame(
+            0,
+            $connection->query()
+                ->table(EntitySchemaInstaller::REFERENCES_TABLE)
+                ->where('source_id', '=', $art1->id)
+                ->count(),
+        );
+
+        // Invalid limit (< 1) throws EntityException
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Reference lookup limit');
+        $repository->findReferencing($phpTopic->id, limit: 0);
+    }
+
     /**
      * @return array{DatabaseEntityRepository, ConfigEntitySchemaRegistry, ConnectionInterface}
      */
@@ -1011,5 +1233,12 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         $registry->saveBundle(new BundleDefinition('note', 'blank', 'Blank'));
 
         return $registry;
+    }
+
+    private static function requireRowInt(mixed $value): int
+    {
+        self::assertTrue(is_int($value) || (is_string($value) && ctype_digit($value)), 'Expected integer database column value.');
+
+        return (int) $value;
     }
 }

@@ -12,6 +12,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Model\EntityPage;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
 use PhrameCms\Entity\Model\EntityRevision;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use PHPUnit\Framework\TestCase;
@@ -319,5 +320,58 @@ final class ModelSerializationAndInvariantsTest extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('Page offset');
         new EntityPage(items: [], total: 0, limit: 10, offset: -1);
+    }
+
+    public function testEntityReferenceUsageSerializationAndInvariants(): void
+    {
+        $usage = new EntityReferenceUsage(
+            sourceId: 'ent_article_1',
+            sourceEntityType: 'content',
+            sourceBundle: 'article',
+            sourceDisplayLabel: 'Welcome Post',
+            sourceState: WorkflowState::Published,
+            fieldName: 'author_ref',
+        );
+
+        $expected = [
+            'sourceId' => 'ent_article_1',
+            'sourceEntityType' => 'content',
+            'sourceBundle' => 'article',
+            'sourceDisplayLabel' => 'Welcome Post',
+            'sourceState' => 'published',
+            'fieldName' => 'author_ref',
+        ];
+
+        self::assertSame($expected, $usage->toArray());
+        self::assertSame($expected, $usage->jsonSerialize());
+        self::assertSame(
+            json_encode($expected, JSON_THROW_ON_ERROR),
+            json_encode($usage, JSON_THROW_ON_ERROR),
+        );
+
+        try {
+            new EntityReferenceUsage('   ', 'content', 'article', 'Label', WorkflowState::Draft, 'author_ref');
+            self::fail('Expected EntityException for blank sourceId.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Source entity ID', $e->getMessage());
+        }
+
+        try {
+            new EntityReferenceUsage('ent_1', 'BadType', 'article', 'Label', WorkflowState::Draft, 'author_ref');
+            self::fail('Expected EntityException for invalid sourceEntityType.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('entity type', $e->getMessage());
+        }
+
+        try {
+            new EntityReferenceUsage('ent_1', 'content', 'BadBundle', 'Label', WorkflowState::Draft, 'author_ref');
+            self::fail('Expected EntityException for invalid sourceBundle.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('bundle', $e->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('field name');
+        new EntityReferenceUsage('ent_1', 'content', 'article', 'Label', WorkflowState::Draft, 'BadField');
     }
 }

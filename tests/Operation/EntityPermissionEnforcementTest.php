@@ -133,10 +133,13 @@ final class EntityPermissionEnforcementTest extends TestCase
         self::assertIsArray($createdEntity);
         self::assertSame('draft', $createdEntity['state']);
 
-        // Can read, list, revisions, update, and transition to in_review (requires .update).
+        // Can read, list, revisions, references, update, and transition to in_review (requires .update).
         $this->bus->execute(new OperationRequest('entity.get', ['id' => $entityId], new ExecutionContext($draftAgent, 'c-2')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article'], new ExecutionContext($draftAgent, 'c-3')));
         $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $entityId], new ExecutionContext($draftAgent, 'c-4')));
+        $refsResult = $this->bus->execute(new OperationRequest('entity.references', ['id' => $entityId], new ExecutionContext($draftAgent, 'c-4b')));
+        self::assertSame($entityId, $refsResult->data['target_id']);
+        self::assertSame(0, $refsResult->data['count']);
         $this->bus->execute(new OperationRequest('entity.update', ['id' => $entityId, 'fields' => ['title' => 'AI Draft v2']], new ExecutionContext($draftAgent, 'c-5')));
 
         $inReview = $this->bus->execute(new OperationRequest(
@@ -288,13 +291,15 @@ final class EntityPermissionEnforcementTest extends TestCase
 
         $noPerms = $this->actor('nobody', []);
 
-        foreach (['entity.get', 'entity.update', 'entity.revisions'] as $op) {
+        foreach (['entity.get', 'entity.update', 'entity.revisions', 'entity.references'] as $op) {
             $input = $op === 'entity.update' ? ['id' => $id, 'fields' => ['title' => 'Hacked']] : ['id' => $id];
             $caught = false;
             try {
                 $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($noPerms, 'u-' . $op)));
-            } catch (AuthorizationException) {
+            } catch (AuthorizationException $e) {
                 $caught = true;
+                $expectedPerm = $op === 'entity.update' ? 'entity.node.article.update' : 'entity.node.article.read';
+                self::assertSame([$expectedPerm], $e->requiredPermissions());
             }
             self::assertTrue($caught, sprintf('Expected AuthorizationException for %s.', $op));
         }
@@ -304,6 +309,52 @@ final class EntityPermissionEnforcementTest extends TestCase
         $lastCheck = $this->policyChecks[count($this->policyChecks) - 1];
         self::assertSame('node', $lastCheck['context']['entity_type'] ?? null);
         self::assertSame('article', $lastCheck['context']['bundle'] ?? null);
+    }
+
+    public function testUnauthorizedDeleteIsDeniedBeforeCheckingReferences(): void
+    {
+        $admin = $this->actor('schema_admin', ['schema.modify', 'schema.read']);
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'node',
+                'name' => 'related_page',
+                'type' => 'entity_reference',
+                'settings' => ['target_entity_type' => 'node', 'target_bundles' => ['page']],
+            ],
+            new ExecutionContext($admin, 'ref-perm-1'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'related_page',
+                'label' => 'Related Page',
+            ],
+            new ExecutionContext($admin, 'ref-perm-2'),
+        ));
+
+        $creator = $this->actor('creator', ['entity.node.page.create', 'entity.node.article.create']);
+        $page = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'page', 'id' => 'page_secret', 'fields' => ['title' => 'Secret Page']],
+            new ExecutionContext($creator, 'ref-perm-3'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Private Draft', 'related_page' => (string) $page->target]],
+            new ExecutionContext($creator, 'ref-perm-4'),
+        ));
+
+        // Unauthorized actor must receive AuthorizationException — NOT EntityReferencedException!
+        $noPerms = $this->actor('intruder', []);
+        $this->expectException(AuthorizationException::class);
+        $this->bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'page_secret'],
+            new ExecutionContext($noPerms, 'ref-perm-5', dryRun: true),
+        ));
     }
 
     /**

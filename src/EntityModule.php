@@ -16,6 +16,7 @@ use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
@@ -37,6 +38,7 @@ use PhrameCms\Entity\Operation\EntityDeleteOperation;
 use PhrameCms\Entity\Operation\EntityFieldPreviewer;
 use PhrameCms\Entity\Operation\EntityGetOperation;
 use PhrameCms\Entity\Operation\EntityListOperation;
+use PhrameCms\Entity\Operation\EntityReferencesOperation;
 use PhrameCms\Entity\Operation\EntityRevisionsOperation;
 use PhrameCms\Entity\Operation\EntitySchemaOperation;
 use PhrameCms\Entity\Operation\EntityTransitionOperation;
@@ -63,6 +65,7 @@ final class EntityModule implements ModuleInterface
     public function __construct(
         private readonly string $entitiesTable = EntitySchemaInstaller::ENTITIES_TABLE,
         private readonly string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
+        private readonly string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
     ) {}
 
     public function name(): string
@@ -170,6 +173,7 @@ final class EntityModule implements ModuleInterface
 
         $entitiesTable = $this->entitiesTable;
         $revisionsTable = $this->revisionsTable;
+        $referencesTable = $this->referencesTable;
 
         $builder->singleton(
             EntitySchemaInstaller::class,
@@ -177,6 +181,7 @@ final class EntityModule implements ModuleInterface
                 connection: self::resolveTyped($container, ConnectionInterface::class),
                 entitiesTable: $entitiesTable,
                 revisionsTable: $revisionsTable,
+                referencesTable: $referencesTable,
             ),
         );
 
@@ -192,9 +197,11 @@ final class EntityModule implements ModuleInterface
                 schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
                 entitiesTable: $entitiesTable,
                 revisionsTable: $revisionsTable,
+                referencesTable: $referencesTable,
             ),
         );
         $builder->alias(EntityRepositoryInterface::class, DatabaseEntityRepository::class);
+        $builder->alias(EntityReferenceIndexInterface::class, DatabaseEntityRepository::class);
 
         $builder->singleton(
             EntityFieldPreviewer::class,
@@ -297,6 +304,17 @@ final class EntityModule implements ModuleInterface
             EntityDeleteOperation::class,
             static fn(ContainerInterface $container): EntityDeleteOperation => new EntityDeleteOperation(
                 repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
+                referenceIndex: self::resolveTyped($container, EntityReferenceIndexInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            EntityReferencesOperation::class,
+            static fn(ContainerInterface $container): EntityReferencesOperation => new EntityReferencesOperation(
+                repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                referenceIndex: self::resolveTyped($container, EntityReferenceIndexInterface::class),
                 policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],

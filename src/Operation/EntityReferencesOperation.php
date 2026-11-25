@@ -1,0 +1,145 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
+use PhrameCms\Entity\Workflow\WorkflowState;
+
+final readonly class EntityReferencesOperation implements OperationInterface
+{
+    public function __construct(
+        private EntityRepositoryInterface $repository,
+        private EntityReferenceIndexInterface $referenceIndex,
+        private PolicyEnforcerInterface $policyEnforcer,
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        return new OperationMetadata(
+            name: 'entity.references',
+            description: 'List entities that reference a target entity via entity_reference fields.',
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['id'],
+                'properties' => [
+                    'id' => [
+                        'type' => 'string',
+                        'minLength' => 1,
+                        'maxLength' => 64,
+                    ],
+                    'limit' => [
+                        'type' => 'integer',
+                        'minimum' => 1,
+                        'maximum' => 500,
+                    ],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['target_id', 'count', 'references'],
+                'properties' => [
+                    'target_id' => ['type' => 'string'],
+                    'count' => ['type' => 'integer', 'minimum' => 0],
+                    'references' => [
+                        'type' => 'array',
+                        'items' => [
+                            'type' => 'object',
+                            'required' => [
+                                'sourceId',
+                                'sourceEntityType',
+                                'sourceBundle',
+                                'sourceDisplayLabel',
+                                'sourceState',
+                                'fieldName',
+                            ],
+                            'properties' => [
+                                'sourceId' => ['type' => 'string'],
+                                'sourceEntityType' => ['type' => 'string'],
+                                'sourceBundle' => ['type' => 'string'],
+                                'sourceDisplayLabel' => ['type' => 'string'],
+                                'sourceState' => [
+                                    'type' => 'string',
+                                    'enum' => WorkflowState::values(),
+                                ],
+                                'fieldName' => ['type' => 'string'],
+                            ],
+                            'additionalProperties' => false,
+                        ],
+                    ],
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: [],
+            mutatesState: false,
+            supportsDryRun: false,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $id = EntityOperationSchemas::requireString($input, 'id');
+
+        $limit = 50;
+        if (array_key_exists('limit', $input)) {
+            if (!is_int($input['limit'])) {
+                throw new EntityException('Input "limit" must be an integer.');
+            }
+            $limit = $input['limit'];
+        }
+
+        if ($limit < 1) {
+            throw new EntityException('Input "limit" must be at least 1.');
+        }
+
+        $existing = $this->repository->findById($id);
+        if ($existing === null) {
+            throw EntityNotFoundException::forId($id);
+        }
+
+        $permission = sprintf('entity.%s.%s.read', $existing->entityType, $existing->bundle);
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $existing->entityType,
+                'bundle' => $existing->bundle,
+            ],
+        );
+
+        $count = $this->referenceIndex->countReferencing($id);
+        $references = $count > 0
+            ? $this->referenceIndex->findReferencing($id, $limit)
+            : [];
+
+        $serialized = array_map(
+            static fn(EntityReferenceUsage $usage): array => $usage->toArray(),
+            $references,
+        );
+
+        return new OperationResult(
+            data: [
+                'target_id' => $id,
+                'count' => $count,
+                'references' => $serialized,
+            ],
+            dryRun: false,
+            target: $id,
+        );
+    }
+}

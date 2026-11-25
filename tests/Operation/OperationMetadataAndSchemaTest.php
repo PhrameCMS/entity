@@ -78,7 +78,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
         };
     }
 
-    public function testAllTwelveOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
+    public function testAllThirteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
     {
         $expected = [
             'entity.schema' => ['perms' => ['schema.read'], 'mutates' => false, 'dryRun' => false],
@@ -91,6 +91,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'entity.create' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
             'entity.update' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
             'entity.delete' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
+            'entity.references' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
             'entity.revisions' => ['perms' => [], 'mutates' => false, 'dryRun' => false],
             'entity.transition' => ['perms' => [], 'mutates' => true, 'dryRun' => true],
         ];
@@ -149,6 +150,10 @@ final class OperationMetadataAndSchemaTest extends TestCase
         $r11 = $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $id], new ExecutionContext($this->actor, 'o-11')));
         self::assertFalse($r11->dryRun);
         $this->assertValidOutput('entity.revisions', $r11->data);
+
+        $r11b = $this->bus->execute(new OperationRequest('entity.references', ['id' => $id], new ExecutionContext($this->actor, 'o-11b')));
+        self::assertFalse($r11b->dryRun);
+        $this->assertValidOutput('entity.references', $r11b->data);
 
         $r12 = $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id], new ExecutionContext($this->actor, 'o-12')));
         $this->assertValidOutput('entity.delete', $r12->data);
@@ -260,7 +265,17 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['entity.delete', []],
             ['entity.delete', ['id' => '']],
             ['entity.delete', ['id' => str_repeat('a', 65)]],
+            ['entity.delete', ['id' => 'ent_1', 'force' => 'yes']],
             ['entity.delete', ['id' => 'ent_1', 'extra' => 1]],
+
+            // entity.references
+            ['entity.references', []],
+            ['entity.references', ['id' => '']],
+            ['entity.references', ['id' => str_repeat('a', 65)]],
+            ['entity.references', ['id' => 'ent_1', 'limit' => 0]],
+            ['entity.references', ['id' => 'ent_1', 'limit' => 501]],
+            ['entity.references', ['id' => 'ent_1', 'limit' => '10']],
+            ['entity.references', ['id' => 'ent_1', 'extra' => 1]],
 
             // entity.revisions
             ['entity.revisions', []],
@@ -304,10 +319,12 @@ final class OperationMetadataAndSchemaTest extends TestCase
         $this->bus->execute(new OperationRequest('entity.get', ['id' => $id64], new ExecutionContext($this->actor, 'b-6')));
         $this->bus->execute(new OperationRequest('entity.update', ['id' => $id64, 'fields' => ['title' => 'Boundary2']], new ExecutionContext($this->actor, 'b-7')));
         $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $id64], new ExecutionContext($this->actor, 'b-8')));
+        $this->bus->execute(new OperationRequest('entity.references', ['id' => $id64, 'limit' => 1], new ExecutionContext($this->actor, 'b-8b')));
+        $this->bus->execute(new OperationRequest('entity.references', ['id' => $id64, 'limit' => 500], new ExecutionContext($this->actor, 'b-8c')));
         $this->bus->execute(new OperationRequest('entity.transition', ['id' => $id64, 'state' => 'in_review'], new ExecutionContext($this->actor, 'b-9')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 500, 'offset' => 0], new ExecutionContext($this->actor, 'b-10')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 1, 'offset' => 0], new ExecutionContext($this->actor, 'b-11')));
-        $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64], new ExecutionContext($this->actor, 'b-12')));
+        $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64, 'force' => true], new ExecutionContext($this->actor, 'b-12')));
     }
 
     /**

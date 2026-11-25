@@ -14,6 +14,7 @@ use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
@@ -23,6 +24,7 @@ use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Model\EntityPage;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
 use PhrameCms\Entity\Model\EntityRevision;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
 use PhrameCms\Entity\Schema\EntityLabelResolver;
@@ -33,7 +35,7 @@ use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
 use Throwable;
 
-final class DatabaseEntityRepository implements EntityRepositoryInterface
+final class DatabaseEntityRepository implements EntityRepositoryInterface, EntityReferenceIndexInterface
 {
     private const string UTC_FORMAT = 'Y-m-d\TH:i:s.u\Z';
 
@@ -49,6 +51,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
 
     private readonly string $revisionsTable;
 
+    private readonly string $referencesTable;
+
     /**
      * @throws EntityException
      */
@@ -62,6 +66,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
         ?EntitySchemaInstaller $schemaInstaller = null,
         string $entitiesTable = EntitySchemaInstaller::ENTITIES_TABLE,
         string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
+        string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
         $this->schemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
@@ -71,9 +76,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             null,
             $entitiesTable,
             $revisionsTable,
+            $referencesTable,
         );
         $this->entitiesTable = $this->schemaInstaller->entitiesTable();
         $this->revisionsTable = $this->schemaInstaller->revisionsTable();
+        $this->referencesTable = $this->schemaInstaller->referencesTable();
     }
 
     public function findById(string $id): ?EntityRecord
@@ -258,6 +265,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             $bundle,
             $revisionId,
             $resolvedState,
+            $normalizedFields,
             $fieldsJson,
             $nowFormatted,
             $actorId,
@@ -293,6 +301,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
                     'actor_type' => $actorType->value,
                     'created_at' => $nowFormatted,
                 ]);
+
+            $this->insertEntityReferences($entityId, $entityType, $bundle, $normalizedFields);
         });
 
         $persistedNow = new DateTimeImmutable($nowFormatted);
@@ -360,6 +370,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             $entityId,
             $existing,
             $revisionId,
+            $normalizedFields,
             $fieldsJson,
             $nowFormatted,
             $actorId,
@@ -390,6 +401,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
                     'actor_type' => $actorType->value,
                     'created_at' => $nowFormatted,
                 ]);
+
+            $this->syncEntityReferences($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
         });
 
         $denormalizedFields = $this->decodeAndDenormalizeFields($existing->entityType, $fieldsJson);
@@ -515,6 +528,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
 
         $this->runInTransaction(function () use ($entityId): void {
             $this->connection->query()
+                ->table($this->referencesTable)
+                ->where('source_id', '=', $entityId)
+                ->delete();
+
+            $this->connection->query()
                 ->table($this->revisionsTable)
                 ->where('entity_id', '=', $entityId)
                 ->delete();
@@ -524,6 +542,255 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
                 ->where('id', '=', $entityId)
                 ->delete();
         });
+    }
+
+    public function findReferencing(string $targetId, int $limit = 50): array
+    {
+        if ($limit < 1) {
+            throw new EntityException('Reference lookup limit must be at least 1.');
+        }
+
+        if (trim($targetId) === '') {
+            return [];
+        }
+
+        $this->schemaInstaller->ensureSchema();
+
+        try {
+            $rows = $this->connection->query()
+                ->table($this->referencesTable)
+                ->select('source_id', 'field_name')
+                ->where('target_id', '=', $targetId)
+                ->orderBy('source_id', 'ASC')
+                ->orderBy('field_name', 'ASC')
+                ->orderBy('delta', 'ASC')
+                ->limit($limit)
+                ->get();
+        } catch (DatabaseException $e) {
+            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        if ($rows === []) {
+            return [];
+        }
+
+        $sourceIds = [];
+        foreach ($rows as $row) {
+            $sourceId = self::requireRowString($row, 'source_id');
+            $sourceIds[$sourceId] = $sourceId;
+        }
+
+        try {
+            $entityRows = $this->connection->query()
+                ->table($this->entitiesTable)
+                ->select(
+                    'id',
+                    'entity_type',
+                    'bundle',
+                    'revision_id',
+                    'state',
+                    'fields',
+                    'created_at',
+                    'updated_at',
+                    'created_by',
+                    'updated_by',
+                )
+                ->where('id', 'IN', array_values($sourceIds))
+                ->get();
+        } catch (DatabaseException $e) {
+            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        /** @var array<string, ?string> $labelTemplates */
+        $labelTemplates = [];
+        /** @var array<string, EntityRecord> $entitiesById */
+        $entitiesById = [];
+        foreach ($entityRows as $entityRow) {
+            $entityType = self::requireRowString($entityRow, 'entity_type');
+            $bundle = self::requireRowString($entityRow, 'bundle');
+            $bundleKey = $entityType . '.' . $bundle;
+
+            if (!array_key_exists($bundleKey, $labelTemplates)) {
+                $labelTemplates[$bundleKey] = $this->resolveLabelTemplate($entityType, $bundle);
+            }
+
+            $record = $this->hydrateEntityRow($entityRow, $labelTemplates[$bundleKey]);
+            $entitiesById[$record->id] = $record;
+        }
+
+        $usages = [];
+        foreach ($rows as $row) {
+            $sourceId = self::requireRowString($row, 'source_id');
+            $fieldName = self::requireRowString($row, 'field_name');
+            $source = $entitiesById[$sourceId] ?? null;
+
+            if ($source === null) {
+                continue;
+            }
+
+            $usages[] = new EntityReferenceUsage(
+                sourceId: $source->id,
+                sourceEntityType: $source->entityType,
+                sourceBundle: $source->bundle,
+                sourceDisplayLabel: $source->displayLabel(),
+                sourceState: $source->state,
+                fieldName: $fieldName,
+            );
+        }
+
+        return $usages;
+    }
+
+    public function countReferencing(string $targetId): int
+    {
+        if (trim($targetId) === '') {
+            return 0;
+        }
+
+        $this->schemaInstaller->ensureSchema();
+
+        try {
+            return $this->connection->query()
+                ->table($this->referencesTable)
+                ->where('target_id', '=', $targetId)
+                ->count();
+        } catch (DatabaseException $e) {
+            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    public function rebuild(): int
+    {
+        $this->schemaInstaller->ensureSchema();
+
+        $indexedCount = 0;
+
+        $this->runInTransaction(function () use (&$indexedCount): void {
+            $this->connection->query()
+                ->table($this->referencesTable)
+                ->delete();
+
+            $rows = $this->connection->query()
+                ->table($this->entitiesTable)
+                ->select('id', 'entity_type', 'bundle', 'fields')
+                ->orderBy('id', 'ASC')
+                ->get();
+
+            foreach ($rows as $row) {
+                $sourceId = self::requireRowString($row, 'id');
+                $entityType = self::requireRowString($row, 'entity_type');
+                $bundle = self::requireRowString($row, 'bundle');
+                $fieldsRaw = self::requireRowString($row, 'fields');
+                $fields = $this->decodeAndDenormalizeFields($entityType, $fieldsRaw);
+
+                $indexedCount += $this->insertEntityReferences($sourceId, $entityType, $bundle, $fields);
+            }
+        });
+
+        return $indexedCount;
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @throws DatabaseException|EntityException
+     */
+    private function syncEntityReferences(
+        string $sourceId,
+        string $entityType,
+        string $bundle,
+        array $fields,
+    ): int {
+        $this->connection->query()
+            ->table($this->referencesTable)
+            ->where('source_id', '=', $sourceId)
+            ->delete();
+
+        return $this->insertEntityReferences($sourceId, $entityType, $bundle, $fields);
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @throws DatabaseException|EntityException
+     */
+    private function insertEntityReferences(
+        string $sourceId,
+        string $entityType,
+        string $bundle,
+        array $fields,
+    ): int {
+        $references = $this->extractEntityReferences($entityType, $bundle, $fields);
+
+        foreach ($references as $reference) {
+            $this->connection->query()
+                ->table($this->referencesTable)
+                ->insert([
+                    'source_id' => $sourceId,
+                    'source_entity_type' => $entityType,
+                    'source_bundle' => $bundle,
+                    'field_name' => $reference['field_name'],
+                    'delta' => $reference['delta'],
+                    'target_id' => $reference['target_id'],
+                ]);
+        }
+
+        return count($references);
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @return list<array{field_name: string, delta: int, target_id: string}>
+     *
+     * @throws EntityException
+     */
+    private function extractEntityReferences(string $entityType, string $bundle, array $fields): array
+    {
+        $references = [];
+
+        foreach ($this->schemaRegistry->listFieldInstances($entityType, $bundle) as $instance) {
+            $fieldName = $instance->fieldName;
+            if (!array_key_exists($fieldName, $fields)) {
+                continue;
+            }
+
+            $storage = $this->schemaRegistry->getFieldStorage($entityType, $fieldName);
+            if ($storage === null || $storage->type !== 'entity_reference') {
+                continue;
+            }
+
+            $rawValue = $fields[$fieldName];
+            if ($storage->isMultiple()) {
+                if (!is_array($rawValue)) {
+                    continue;
+                }
+
+                $delta = 0;
+                foreach ($rawValue as $item) {
+                    if (is_string($item) && trim($item) !== '') {
+                        $references[] = [
+                            'field_name' => $fieldName,
+                            'delta' => $delta,
+                            'target_id' => $item,
+                        ];
+                        $delta++;
+                    }
+                }
+
+                continue;
+            }
+
+            if (is_string($rawValue) && trim($rawValue) !== '') {
+                $references[] = [
+                    'field_name' => $fieldName,
+                    'delta' => 0,
+                    'target_id' => $rawValue,
+                ];
+            }
+        }
+
+        return $references;
     }
 
     /**

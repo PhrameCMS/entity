@@ -24,11 +24,13 @@ use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\EntityReferencedException;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
@@ -77,12 +79,16 @@ final class EntityModuleIntegrationTest extends TestCase
             'entity.create',
             'entity.update',
             'entity.delete',
+            'entity.references',
             'entity.revisions',
             'entity.transition',
         ];
         foreach ($expectedOperations as $operationName) {
             self::assertTrue($operationRegistry->has($operationName), sprintf('Missing operation "%s".', $operationName));
         }
+
+        $referenceIndex = $container->get(EntityReferenceIndexInterface::class);
+        self::assertInstanceOf(EntityReferenceIndexInterface::class, $referenceIndex);
 
         $installer = $container->get(EntitySchemaInstaller::class);
         self::assertInstanceOf(EntitySchemaInstaller::class, $installer);
@@ -723,6 +729,173 @@ final class EntityModuleIntegrationTest extends TestCase
 
         $fetchedFallback = $bus->execute(new OperationRequest('entity.get', ['id' => 'per_ada'], new ExecutionContext($actor, 'lbl-20')));
         self::assertSame('per_ada', self::requireMap($fetchedFallback->data['entity'])['displayLabel']);
+    }
+
+    public function testReferentialIntegrityDeleteProtectionAndEntityReferencesEndToEnd(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+        ]);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $actor = $this->createActor('agent_refs', ActorType::Agent);
+
+        // 1. Setup taxonomy_term.topic, content.article, and directory.person (with custom label_template)
+        $bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy_term', 'label' => 'Taxonomy'], new ExecutionContext($actor, 'r-1')));
+        $bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy_term', 'id' => 'topic', 'label' => 'Topic'], new ExecutionContext($actor, 'r-2')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy_term', 'name' => 'name', 'type' => 'string'], new ExecutionContext($actor, 'r-3')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'taxonomy_term', 'bundle' => 'topic', 'field_name' => 'name', 'label' => 'Name', 'required' => true], new ExecutionContext($actor, 'r-4')));
+
+        $bus->execute(new OperationRequest('entity_type.create', ['id' => 'content', 'label' => 'Content'], new ExecutionContext($actor, 'r-5')));
+        $bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($actor, 'r-6')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'content', 'name' => 'title', 'type' => 'string'], new ExecutionContext($actor, 'r-7')));
+        $bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'content',
+                'name' => 'topics',
+                'type' => 'entity_reference',
+                'cardinality' => -1,
+                'settings' => ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+            ],
+            new ExecutionContext($actor, 'r-8'),
+        ));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($actor, 'r-9')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'topics', 'label' => 'Topics'], new ExecutionContext($actor, 'r-10')));
+
+        $bus->execute(new OperationRequest('entity_type.create', ['id' => 'directory', 'label' => 'Directory'], new ExecutionContext($actor, 'r-11')));
+        $bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'directory', 'id' => 'person', 'label' => 'Person', 'label_template' => '{first_name} {last_name}'], new ExecutionContext($actor, 'r-12')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'first_name', 'type' => 'string'], new ExecutionContext($actor, 'r-13')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'last_name', 'type' => 'string'], new ExecutionContext($actor, 'r-14')));
+        $bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'directory',
+                'name' => 'specialty',
+                'type' => 'entity_reference',
+                'cardinality' => 1,
+                'settings' => ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+            ],
+            new ExecutionContext($actor, 'r-15'),
+        ));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'directory', 'bundle' => 'person', 'field_name' => 'first_name', 'label' => 'First Name', 'required' => true], new ExecutionContext($actor, 'r-16')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'directory', 'bundle' => 'person', 'field_name' => 'last_name', 'label' => 'Last Name'], new ExecutionContext($actor, 'r-17')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'directory', 'bundle' => 'person', 'field_name' => 'specialty', 'label' => 'Specialty'], new ExecutionContext($actor, 'r-18')));
+
+        // 2. Create two topics and two referencing entities
+        $bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy_term', 'bundle' => 'topic', 'id' => 'topic_php', 'fields' => ['name' => 'PHP']], new ExecutionContext($actor, 'r-19')));
+        $bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy_term', 'bundle' => 'topic', 'id' => 'topic_ai', 'fields' => ['name' => 'AI']], new ExecutionContext($actor, 'r-20')));
+
+        $bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_launch', 'state' => 'published', 'fields' => ['title' => 'Launch Post', 'topics' => ['topic_php', 'topic_ai']]],
+            new ExecutionContext($actor, 'r-21'),
+        ));
+        $bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'directory', 'bundle' => 'person', 'id' => 'per_ada', 'fields' => ['first_name' => 'Ada', 'last_name' => 'Lovelace', 'specialty' => 'topic_php']],
+            new ExecutionContext($actor, 'r-22'),
+        ));
+
+        // 3. Inspect reverse references via entity.references (full & limited)
+        $refsFull = $bus->execute(new OperationRequest('entity.references', ['id' => 'topic_php'], new ExecutionContext($actor, 'r-23')));
+        self::assertFalse($refsFull->dryRun);
+        self::assertSame('topic_php', $refsFull->target);
+        self::assertSame('topic_php', $refsFull->data['target_id']);
+        self::assertSame(2, $refsFull->data['count']);
+        $refItems = self::requireMap($refsFull->data['references']);
+        self::assertCount(2, $refItems);
+        self::assertSame([
+            'sourceId' => 'art_launch',
+            'sourceEntityType' => 'content',
+            'sourceBundle' => 'article',
+            'sourceDisplayLabel' => 'Launch Post',
+            'sourceState' => 'published',
+            'fieldName' => 'topics',
+        ], $refItems[0]);
+        self::assertSame([
+            'sourceId' => 'per_ada',
+            'sourceEntityType' => 'directory',
+            'sourceBundle' => 'person',
+            'sourceDisplayLabel' => 'Ada Lovelace',
+            'sourceState' => 'draft',
+            'fieldName' => 'specialty',
+        ], $refItems[1]);
+
+        $refsLimited = $bus->execute(new OperationRequest('entity.references', ['id' => 'topic_php', 'limit' => 1], new ExecutionContext($actor, 'r-24')));
+        self::assertSame(2, $refsLimited->data['count']);
+        self::assertCount(1, self::requireMap($refsLimited->data['references']));
+
+        // 4. entity.delete in dryRun: true MUST block with EntityReferencedException carrying count & displayLabels!
+        try {
+            $bus->execute(new OperationRequest('entity.delete', ['id' => 'topic_php'], new ExecutionContext($actor, 'r-25', dryRun: true)));
+            self::fail('Expected EntityReferencedException on dry-run delete.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame('topic_php', $e->targetId);
+            self::assertSame(2, $e->referenceCount);
+            self::assertCount(2, $e->references);
+            self::assertSame('Launch Post', $e->references[0]->sourceDisplayLabel);
+            self::assertSame('Ada Lovelace', $e->references[1]->sourceDisplayLabel);
+            self::assertStringContainsString('still referenced by 2 entity(ies)', $e->getMessage());
+            self::assertStringContainsString('Launch Post', $e->getMessage());
+            self::assertStringContainsString('Ada Lovelace', $e->getMessage());
+        }
+
+        // 5. entity.delete live without force MUST also block and keep entity intact
+        try {
+            $bus->execute(new OperationRequest('entity.delete', ['id' => 'topic_php'], new ExecutionContext($actor, 'r-26')));
+            self::fail('Expected EntityReferencedException on live delete without force.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame(2, $e->referenceCount);
+        }
+
+        // Target still exists!
+        $stillThere = $bus->execute(new OperationRequest('entity.get', ['id' => 'topic_php'], new ExecutionContext($actor, 'r-27')));
+        self::assertSame('topic_php', self::requireMap($stillThere->data['entity'])['id']);
+
+        // 6. entity.delete with force: true in dryRun: true previews deletion with metadata and does NOT delete
+        $dryForceDelete = $bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'topic_php', 'force' => true],
+            new ExecutionContext($actor, 'r-28', dryRun: true),
+        ));
+        self::assertTrue($dryForceDelete->dryRun);
+        self::assertFalse($dryForceDelete->data['deleted']);
+        self::assertTrue($dryForceDelete->data['forced']);
+        self::assertSame(2, $dryForceDelete->data['referenced_by_count']);
+
+        // Target still exists after dry-run force delete!
+        $bus->execute(new OperationRequest('entity.get', ['id' => 'topic_php'], new ExecutionContext($actor, 'r-29')));
+
+        // 7. entity.delete live with force: true deletes cleanly and returns referenced_by_count & forced: true
+        $liveForceDelete = $bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'topic_php', 'force' => true],
+            new ExecutionContext($actor, 'r-30'),
+        ));
+        self::assertFalse($liveForceDelete->dryRun);
+        self::assertTrue($liveForceDelete->data['deleted']);
+        self::assertTrue($liveForceDelete->data['forced']);
+        self::assertSame(2, $liveForceDelete->data['referenced_by_count']);
+
+        // 8. Deleting art_launch removes its reference to topic_ai so topic_ai can be deleted without force!
+        $artDelete = $bus->execute(new OperationRequest('entity.delete', ['id' => 'art_launch'], new ExecutionContext($actor, 'r-31')));
+        self::assertTrue($artDelete->data['deleted']);
+        self::assertFalse($artDelete->data['forced']);
+        self::assertSame(0, $artDelete->data['referenced_by_count']);
+
+        $aiRefsAfterArtDelete = $bus->execute(new OperationRequest('entity.references', ['id' => 'topic_ai'], new ExecutionContext($actor, 'r-32')));
+        self::assertSame(0, $aiRefsAfterArtDelete->data['count']);
+        self::assertSame([], $aiRefsAfterArtDelete->data['references']);
+
+        $aiDelete = $bus->execute(new OperationRequest('entity.delete', ['id' => 'topic_ai'], new ExecutionContext($actor, 'r-33')));
+        self::assertTrue($aiDelete->data['deleted']);
+        self::assertFalse($aiDelete->data['forced']);
+        self::assertSame(0, $aiDelete->data['referenced_by_count']);
     }
 
     /**

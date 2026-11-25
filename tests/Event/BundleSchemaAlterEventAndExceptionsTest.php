@@ -9,9 +9,11 @@ use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\EntityReferencedException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
 use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use PHPUnit\Framework\TestCase;
@@ -61,5 +63,33 @@ final class BundleSchemaAlterEventAndExceptionsTest extends TestCase
             'Invalid workflow state transition from "archived" to "published".',
             $transition->getMessage(),
         );
+
+        $referencedWithoutSamples = EntityReferencedException::forTarget('ent_term_1', 3);
+        self::assertInstanceOf(EntityException::class, $referencedWithoutSamples);
+        self::assertSame('ent_term_1', $referencedWithoutSamples->targetId);
+        self::assertSame(3, $referencedWithoutSamples->referenceCount);
+        self::assertSame([], $referencedWithoutSamples->references);
+        self::assertSame(
+            'Cannot delete entity "ent_term_1": still referenced by 3 entity(ies).',
+            $referencedWithoutSamples->getMessage(),
+        );
+
+        $usage = new EntityReferenceUsage(
+            sourceId: 'ent_art_1',
+            sourceEntityType: 'content',
+            sourceBundle: 'article',
+            sourceDisplayLabel: 'Release Notes',
+            sourceState: WorkflowState::Published,
+            fieldName: 'primary_topic',
+        );
+        $referencedWithSamples = EntityReferencedException::forTarget('ent_term_1', 1, [$usage]);
+        self::assertSame([$usage], $referencedWithSamples->references);
+        self::assertSame(
+            'Cannot delete entity "ent_term_1": still referenced by 1 entity(ies). Referenced by: Release Notes (ent_art_1 via primary_topic).',
+            $referencedWithSamples->getMessage(),
+        );
+
+        $customMessage = new EntityReferencedException('ent_term_1', 2, [$usage], 'Custom message');
+        self::assertSame('Custom message', $customMessage->getMessage());
     }
 }

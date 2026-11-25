@@ -22,8 +22,10 @@ use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Operation\EntityCreateOperation;
+use PhrameCms\Entity\Operation\EntityDeleteOperation;
 use PhrameCms\Entity\Operation\EntityListOperation;
 use PhrameCms\Entity\Operation\EntityOperationSchemas;
+use PhrameCms\Entity\Operation\EntityReferencesOperation;
 use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
@@ -412,7 +414,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         }
 
         // Non-mutating operations reject dryRun: true via OperationBus.
-        foreach (['entity.schema', 'entity.list', 'entity.get', 'entity.revisions'] as $readOp) {
+        foreach (['entity.schema', 'entity.list', 'entity.get', 'entity.revisions', 'entity.references'] as $readOp) {
             $input = match ($readOp) {
                 'entity.schema' => [],
                 'entity.list' => ['entity_type' => 'node', 'bundle' => 'article'],
@@ -427,8 +429,8 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             self::assertTrue($threw, sprintf('Expected ValidationException for dryRun on %s.', $readOp));
         }
 
-        // NotFound checks across get, update, delete, revisions, transition.
-        foreach (['entity.get', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.transition'] as $op) {
+        // NotFound checks across get, update, delete, revisions, references, transition.
+        foreach (['entity.get', 'entity.update', 'entity.delete', 'entity.revisions', 'entity.references', 'entity.transition'] as $op) {
             $input = match ($op) {
                 'entity.update' => ['id' => 'missing', 'fields' => ['title' => 'x']],
                 'entity.transition' => ['id' => 'missing', 'state' => 'published'],
@@ -557,6 +559,35 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             $threwCard = true;
         }
         self::assertTrue($threwCard);
+
+        // Direct EntityReferencesOperation invalid limit guards & EntityDeleteOperation invalid force guard.
+        $refsOp = $container->get(EntityReferencesOperation::class);
+        self::assertInstanceOf(EntityReferencesOperation::class, $refsOp);
+        foreach (['bad', 0] as $badLimit) {
+            $threwRefLimit = false;
+            try {
+                $refsOp->execute(
+                    ['id' => $id, 'limit' => $badLimit],
+                    new ExecutionContext($this->actor, 'direct-ref-limit'),
+                );
+            } catch (EntityException) {
+                $threwRefLimit = true;
+            }
+            self::assertTrue($threwRefLimit);
+        }
+
+        $deleteOp = $container->get(EntityDeleteOperation::class);
+        self::assertInstanceOf(EntityDeleteOperation::class, $deleteOp);
+        $threwForce = false;
+        try {
+            $deleteOp->execute(
+                ['id' => $id, 'force' => 'yes'],
+                new ExecutionContext($this->actor, 'direct-force', dryRun: true),
+            );
+        } catch (EntityException) {
+            $threwForce = true;
+        }
+        self::assertTrue($threwForce);
 
         // Verify timestamp formatting parity in dry-run vs live.
         $fixedClockTime = new DateTimeImmutable('2026-11-23T12:00:00Z', new DateTimeZone('UTC'));
