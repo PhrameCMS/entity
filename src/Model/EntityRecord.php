@@ -7,11 +7,13 @@ namespace PhrameCms\Entity\Model;
 use DateTimeImmutable;
 use DateTimeInterface;
 use JsonSerializable;
+use PhrameCms\Core\Contract\DisplayableInterface;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use PhrameCms\Entity\Workflow\WorkflowState;
 
-final readonly class EntityRecord implements JsonSerializable
+final readonly class EntityRecord implements DisplayableInterface, JsonSerializable
 {
     /**
      * @param array<string, mixed> $fields
@@ -29,9 +31,26 @@ final readonly class EntityRecord implements JsonSerializable
         public DateTimeImmutable $updatedAt,
         public string $createdBy,
         public string $updatedBy,
+        public ?string $displayLabel = null,
     ) {
         MachineNameValidator::assertValid($entityType, 'entity type');
         MachineNameValidator::assertValid($bundle, 'bundle');
+    }
+
+    public function displayLabel(): string
+    {
+        if ($this->displayLabel !== null && trim($this->displayLabel) !== '') {
+            return $this->displayLabel;
+        }
+
+        return EntityLabelResolver::resolve(
+            labelTemplate: null,
+            fields: $this->fields,
+            id: $this->id,
+            entityType: $this->entityType,
+            bundle: $this->bundle,
+            state: $this->state->value,
+        );
     }
 
     /**
@@ -41,6 +60,7 @@ final readonly class EntityRecord implements JsonSerializable
      *     bundle: string,
      *     revisionId: string,
      *     state: string,
+     *     displayLabel: string,
      *     fields: array<string, mixed>,
      *     createdAt: string,
      *     updatedAt: string,
@@ -56,6 +76,7 @@ final readonly class EntityRecord implements JsonSerializable
             'bundle' => $this->bundle,
             'revisionId' => $this->revisionId,
             'state' => $this->state->value,
+            'displayLabel' => $this->displayLabel(),
             'fields' => $this->fields,
             'createdAt' => $this->createdAt->format(DateTimeInterface::ATOM),
             'updatedAt' => $this->updatedAt->format(DateTimeInterface::ATOM),
@@ -71,6 +92,7 @@ final readonly class EntityRecord implements JsonSerializable
      *     bundle: string,
      *     revisionId: string,
      *     state: string,
+     *     displayLabel: string,
      *     fields: array<string, mixed>,
      *     createdAt: string,
      *     updatedAt: string,

@@ -288,6 +288,7 @@ final class EntityModule implements ModuleInterface
                 policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
                 fieldPreviewer: self::resolveTyped($container, EntityFieldPreviewer::class),
                 clock: self::resolveTyped($container, ClockInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
@@ -316,6 +317,7 @@ final class EntityModule implements ModuleInterface
                 repository: self::resolveTyped($container, EntityRepositoryInterface::class),
                 policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
                 clock: self::resolveTyped($container, ClockInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );

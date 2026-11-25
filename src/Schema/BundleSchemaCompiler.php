@@ -89,7 +89,7 @@ final readonly class BundleSchemaCompiler implements BundleSchemaCompilerInterfa
 
         $schema = [
             '$schema' => self::JSON_SCHEMA_DRAFT,
-            'title' => $bundleDefinition->label !== '' ? $bundleDefinition->label : $bundleDefinition->id,
+            'title' => $bundleDefinition->displayLabel(),
             'type' => 'object',
             'properties' => $properties,
             'additionalProperties' => false,
@@ -97,6 +97,10 @@ final readonly class BundleSchemaCompiler implements BundleSchemaCompilerInterfa
 
         if ($bundleDefinition->description !== '') {
             $schema['description'] = $bundleDefinition->description;
+        }
+
+        if ($bundleDefinition->labelTemplate !== null) {
+            $schema['x-phrame-label-template'] = $bundleDefinition->labelTemplate;
         }
 
         if ($required !== []) {

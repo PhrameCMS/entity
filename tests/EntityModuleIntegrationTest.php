@@ -562,6 +562,169 @@ final class EntityModuleIntegrationTest extends TestCase
         ));
     }
 
+    public function testCompositeLabelTemplateEndToEndThroughBundleCreateAndEntityOperations(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+        ]);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $actor = $this->createActor('agent_labels', ActorType::Agent);
+
+        // 1. Setup entity type, bundle with label_template, and fields
+        $bus->execute(new OperationRequest(
+            'entity_type.create',
+            ['id' => 'directory', 'label' => 'Directory'],
+            new ExecutionContext($actor, 'lbl-1'),
+        ));
+
+        $bundleCreated = $bus->execute(new OperationRequest(
+            'bundle.create',
+            [
+                'entity_type' => 'directory',
+                'id' => 'person',
+                'label' => 'Person',
+                'label_template' => '{first_name} {last_name}',
+            ],
+            new ExecutionContext($actor, 'lbl-2'),
+        ));
+        self::assertSame('{first_name} {last_name}', self::requireMap($bundleCreated->data['bundle'])['labelTemplate']);
+
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'first_name', 'type' => 'string'], new ExecutionContext($actor, 'lbl-3')));
+        $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'last_name', 'type' => 'string'], new ExecutionContext($actor, 'lbl-4')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'directory', 'bundle' => 'person', 'field_name' => 'first_name', 'label' => 'First Name'], new ExecutionContext($actor, 'lbl-5')));
+        $bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'directory', 'bundle' => 'person', 'field_name' => 'last_name', 'label' => 'Last Name'], new ExecutionContext($actor, 'lbl-6')));
+
+        // 2. Compiled schema exposes x-phrame-label-template
+        $schemaResult = $bus->execute(new OperationRequest(
+            'entity.schema',
+            ['entity_type' => 'directory', 'bundle' => 'person'],
+            new ExecutionContext($actor, 'lbl-7'),
+        ));
+        self::assertSame('{first_name} {last_name}', self::requireMap($schemaResult->data['schema'])['x-phrame-label-template']);
+
+        // 3. Dry-run and live entity.create compute displayLabel from bundle label_template
+        $dryCreate = $bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'directory',
+                'bundle' => 'person',
+                'id' => 'per_ada',
+                'fields' => ['first_name' => 'Ada', 'last_name' => 'Lovelace'],
+            ],
+            new ExecutionContext($actor, 'lbl-8', dryRun: true),
+        ));
+        self::assertSame('Ada Lovelace', self::requireMap($dryCreate->data['entity'])['displayLabel']);
+
+        $created = $bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'directory',
+                'bundle' => 'person',
+                'id' => 'per_ada',
+                'fields' => ['first_name' => 'Ada', 'last_name' => 'Lovelace'],
+            ],
+            new ExecutionContext($actor, 'lbl-9'),
+        ));
+        self::assertSame('Ada Lovelace', self::requireMap($created->data['entity'])['displayLabel']);
+
+        // Create second person with only first_name populated
+        $bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'directory',
+                'bundle' => 'person',
+                'id' => 'per_cher',
+                'fields' => ['first_name' => 'Cher'],
+            ],
+            new ExecutionContext($actor, 'lbl-10'),
+        ));
+
+        // 4. entity.get and entity.list emit displayLabel reflecting labelTemplate
+        $fetched = $bus->execute(new OperationRequest('entity.get', ['id' => 'per_ada'], new ExecutionContext($actor, 'lbl-11')));
+        self::assertSame('Ada Lovelace', self::requireMap($fetched->data['entity'])['displayLabel']);
+
+        $listed = $bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'directory', 'bundle' => 'person', 'sort' => [['field' => 'id', 'direction' => 'asc']]],
+            new ExecutionContext($actor, 'lbl-12'),
+        ));
+        $items = self::requireMap($listed->data['items']);
+        self::assertSame('Ada Lovelace', self::requireMap($items[0])['displayLabel']);
+        self::assertSame('Cher', self::requireMap($items[1])['displayLabel']);
+
+        // 5. Dry-run and live entity.update reflect updated displayLabel
+        $dryUpdate = $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'per_ada', 'fields' => ['last_name' => 'Byron']],
+            new ExecutionContext($actor, 'lbl-13', dryRun: true),
+        ));
+        self::assertSame('Ada Byron', self::requireMap($dryUpdate->data['entity'])['displayLabel']);
+
+        $liveUpdate = $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'per_ada', 'fields' => ['last_name' => 'Byron']],
+            new ExecutionContext($actor, 'lbl-14'),
+        ));
+        self::assertSame('Ada Byron', self::requireMap($liveUpdate->data['entity'])['displayLabel']);
+
+        // 6. Update bundle label_template to include {state} and verify entity.transition (dry-run + live)
+        $bundleUpdated = $bus->execute(new OperationRequest(
+            'bundle.create',
+            [
+                'entity_type' => 'directory',
+                'id' => 'person',
+                'label' => 'Person',
+                'label_template' => '{first_name} {last_name} ({state})',
+            ],
+            new ExecutionContext($actor, 'lbl-15'),
+        ));
+        self::assertTrue($bundleUpdated->data['changed']);
+        self::assertSame('{first_name} {last_name} ({state})', self::requireMap($bundleUpdated->data['bundle'])['labelTemplate']);
+
+        $dryTransition = $bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => 'per_ada', 'state' => 'published'],
+            new ExecutionContext($actor, 'lbl-16', dryRun: true),
+        ));
+        self::assertSame('Ada Byron (published)', self::requireMap($dryTransition->data['entity'])['displayLabel']);
+
+        $liveTransition = $bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => 'per_ada', 'state' => 'published'],
+            new ExecutionContext($actor, 'lbl-17'),
+        ));
+        self::assertSame('Ada Byron (published)', self::requireMap($liveTransition->data['entity'])['displayLabel']);
+
+        // 7. Clear label_template back to null via bundle.create -> schema omits x-phrame-label-template and entities fall back to id
+        $bundleCleared = $bus->execute(new OperationRequest(
+            'bundle.create',
+            [
+                'entity_type' => 'directory',
+                'id' => 'person',
+                'label' => 'Person',
+                'label_template' => null,
+            ],
+            new ExecutionContext($actor, 'lbl-18'),
+        ));
+        self::assertTrue($bundleCleared->data['changed']);
+        self::assertArrayNotHasKey('labelTemplate', self::requireMap($bundleCleared->data['bundle']));
+
+        $clearedSchema = $bus->execute(new OperationRequest(
+            'entity.schema',
+            ['entity_type' => 'directory', 'bundle' => 'person'],
+            new ExecutionContext($actor, 'lbl-19'),
+        ));
+        self::assertArrayNotHasKey('x-phrame-label-template', self::requireMap($clearedSchema->data['schema']));
+
+        $fetchedFallback = $bus->execute(new OperationRequest('entity.get', ['id' => 'per_ada'], new ExecutionContext($actor, 'lbl-20')));
+        self::assertSame('per_ada', self::requireMap($fetchedFallback->data['entity'])['displayLabel']);
+    }
+
     /**
      * @return array<array-key, mixed>
      */

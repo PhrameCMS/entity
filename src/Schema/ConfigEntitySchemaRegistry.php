@@ -609,6 +609,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         $label = self::requireString($data, 'label', $configName);
         $description = self::optionalString($data, 'description', '', $configName);
         $defaultStateRaw = self::optionalString($data, 'defaultState', WorkflowState::Draft->value, $configName);
+        $labelTemplate = self::optionalNullableString($data, 'labelTemplate', $configName);
 
         $defaultState = WorkflowState::tryFrom($defaultStateRaw);
         if ($defaultState === null) {
@@ -625,6 +626,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             label: $label,
             description: $description,
             defaultState: $defaultState,
+            labelTemplate: $labelTemplate,
         );
     }
 
@@ -712,6 +714,28 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         if (!is_string($data[$key])) {
             throw new EntityException(sprintf(
                 'Configuration "%s" property "%s" must be a string.',
+                $configName,
+                $key,
+            ));
+        }
+
+        return $data[$key];
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @throws EntityException
+     */
+    private static function optionalNullableString(array $data, string $key, string $configName): ?string
+    {
+        if (!array_key_exists($key, $data) || $data[$key] === null) {
+            return null;
+        }
+
+        if (!is_string($data[$key])) {
+            throw new EntityException(sprintf(
+                'Configuration "%s" property "%s" must be a string or null.',
                 $configName,
                 $key,
             ));

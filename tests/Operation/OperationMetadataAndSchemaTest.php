@@ -181,6 +181,8 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => '']],
             ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'description' => 9]],
             ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'default_state' => 'invalid']],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'label_template' => 123]],
+            ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'label_template' => str_repeat('a', 256)]],
             ['bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'extra' => 1]],
 
             // field_storage.create

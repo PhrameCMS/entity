@@ -16,6 +16,7 @@ use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
@@ -771,6 +772,188 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         self::assertSame($updatedMeta, $revisions[1]->fields['meta']);
         self::assertSame($initialMeta, $revisions[2]->fields['meta']);
         self::assertSame($initialMeta, $revisions[3]->fields['meta']);
+    }
+
+    public function testCompositeLabelTemplateResolutionAndSingleBundleLookupInList(): void
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $innerRegistry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $innerRegistry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $innerRegistry->saveBundle(new BundleDefinition(
+            entityType: 'directory',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '{first_name} {last_name} [{state}]',
+        ));
+        $innerRegistry->saveFieldStorage(new FieldStorageDefinition('directory', 'first_name', 'string'));
+        $innerRegistry->saveFieldStorage(new FieldStorageDefinition('directory', 'last_name', 'string'));
+        $innerRegistry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'first_name', 'First Name'));
+        $innerRegistry->saveFieldInstance(new FieldInstanceDefinition('directory', 'person', 'last_name', 'Last Name'));
+
+        $countingRegistry = new class ($innerRegistry) implements EntitySchemaRegistryInterface {
+            public int $getBundleCalls = 0;
+
+            public function __construct(private readonly EntitySchemaRegistryInterface $inner) {}
+
+            public function saveEntityType(EntityTypeDefinition $definition): void
+            {
+                $this->inner->saveEntityType($definition);
+            }
+
+            public function getEntityType(string $id): ?EntityTypeDefinition
+            {
+                return $this->inner->getEntityType($id);
+            }
+
+            public function deleteEntityType(string $id): void
+            {
+                $this->inner->deleteEntityType($id);
+            }
+
+            public function listEntityTypes(): array
+            {
+                return $this->inner->listEntityTypes();
+            }
+
+            public function saveBundle(BundleDefinition $definition): void
+            {
+                $this->inner->saveBundle($definition);
+            }
+
+            public function getBundle(string $entityType, string $id): ?BundleDefinition
+            {
+                ++$this->getBundleCalls;
+
+                return $this->inner->getBundle($entityType, $id);
+            }
+
+            public function deleteBundle(string $entityType, string $id): void
+            {
+                $this->inner->deleteBundle($entityType, $id);
+            }
+
+            public function listBundles(?string $entityType = null): array
+            {
+                return $this->inner->listBundles($entityType);
+            }
+
+            public function saveFieldStorage(FieldStorageDefinition $definition): void
+            {
+                $this->inner->saveFieldStorage($definition);
+            }
+
+            public function getFieldStorage(string $entityType, string $name): ?FieldStorageDefinition
+            {
+                return $this->inner->getFieldStorage($entityType, $name);
+            }
+
+            public function deleteFieldStorage(string $entityType, string $name): void
+            {
+                $this->inner->deleteFieldStorage($entityType, $name);
+            }
+
+            public function listFieldStorages(?string $entityType = null): array
+            {
+                return $this->inner->listFieldStorages($entityType);
+            }
+
+            public function saveFieldInstance(FieldInstanceDefinition $definition): void
+            {
+                $this->inner->saveFieldInstance($definition);
+            }
+
+            public function getFieldInstance(string $entityType, string $bundle, string $fieldName): ?FieldInstanceDefinition
+            {
+                return $this->inner->getFieldInstance($entityType, $bundle, $fieldName);
+            }
+
+            public function deleteFieldInstance(string $entityType, string $bundle, string $fieldName): void
+            {
+                $this->inner->deleteFieldInstance($entityType, $bundle, $fieldName);
+            }
+
+            public function listFieldInstances(string $entityType, string $bundle): array
+            {
+                return $this->inner->listFieldInstances($entityType, $bundle);
+            }
+        };
+
+        $repository = new DatabaseEntityRepository(
+            connection: $this->createConnection(),
+            schemaRegistry: $countingRegistry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+
+        $ada = $repository->create(
+            entityType: 'directory',
+            bundle: 'person',
+            fields: ['first_name' => 'Ada', 'last_name' => 'Lovelace'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'person_1',
+        );
+        self::assertSame('Ada Lovelace [draft]', $ada->displayLabel());
+        self::assertSame('Ada Lovelace [draft]', $ada->toArray()['displayLabel']);
+
+        $grace = $repository->create(
+            entityType: 'directory',
+            bundle: 'person',
+            fields: ['first_name' => 'Grace'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'person_2',
+        );
+        self::assertSame('Grace [draft]', $grace->displayLabel());
+
+        $alan = $repository->create(
+            entityType: 'directory',
+            bundle: 'person',
+            fields: ['first_name' => 'Alan', 'last_name' => 'Turing'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'person_3',
+        );
+        self::assertSame('Alan Turing [draft]', $alan->displayLabel());
+
+        // Update refreshes displayLabel
+        $updatedGrace = $repository->update('person_2', ['last_name' => 'Hopper'], 'usr_1', ActorType::Human);
+        self::assertSame('Grace Hopper [draft]', $updatedGrace->displayLabel());
+
+        // Transition refreshes {state} in displayLabel
+        $publishedAda = $repository->transition('person_1', WorkflowState::Published, 'usr_1', ActorType::Human);
+        self::assertSame('Ada Lovelace [published]', $publishedAda->displayLabel());
+        self::assertSame('Ada Lovelace [published]', $repository->findById('person_1')?->displayLabel());
+
+        // list() with 3 rows must call getBundle() exactly ONCE (no N+1 bundle lookups)
+        $countingRegistry->getBundleCalls = 0;
+        $page = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'person',
+            sort: [['field' => 'id', 'direction' => 'asc']],
+        ));
+
+        self::assertSame(1, $countingRegistry->getBundleCalls);
+        self::assertCount(3, $page->items);
+        self::assertSame('Ada Lovelace [published]', $page->items[0]->displayLabel());
+        self::assertSame('Grace Hopper [draft]', $page->items[1]->displayLabel());
+        self::assertSame('Alan Turing [draft]', $page->items[2]->displayLabel());
+
+        // Empty list() result should not need any bundle lookup
+        $countingRegistry->getBundleCalls = 0;
+        $emptyPage = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'person',
+            state: WorkflowState::Archived,
+        ));
+        self::assertSame(0, $countingRegistry->getBundleCalls);
+        self::assertSame(0, $emptyPage->total);
     }
 
     /**

@@ -64,6 +64,7 @@ final class BundleSchemaCompilerTest extends TestCase
         self::assertSame('object', $compiled['type']);
         self::assertFalse($compiled['additionalProperties']);
         self::assertSame(['title', 'slug'], $compiled['required']);
+        self::assertArrayNotHasKey('x-phrame-label-template', $compiled);
 
         /** @var array<string, array<string, mixed>> $properties */
         $properties = $compiled['properties'];
@@ -296,6 +297,25 @@ final class BundleSchemaCompilerTest extends TestCase
 
         $this->expectException(UnknownFieldTypeException::class);
         $compiler->compile('content', 'article');
+    }
+
+    public function testCompileEmitsLabelTemplateExtensionWhenConfiguredAndOmitsWhenNull(): void
+    {
+        $schemaRegistry = $this->createBaseRegistry();
+        $schemaRegistry->saveBundle(new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '{first_name} {last_name}',
+        ));
+
+        $compiler = new BundleSchemaCompiler($schemaRegistry, FieldTypeRegistry::withBuiltInTypes());
+
+        $personSchema = $compiler->compile('content', 'person');
+        self::assertSame('{first_name} {last_name}', $personSchema['x-phrame-label-template']);
+
+        $articleSchema = $compiler->compile('content', 'article');
+        self::assertArrayNotHasKey('x-phrame-label-template', $articleSchema);
     }
 
     public function testCompileThrowsOnInvalidMachineNames(): void

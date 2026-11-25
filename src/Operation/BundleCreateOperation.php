@@ -46,6 +46,10 @@ final readonly class BundleCreateOperation implements OperationInterface
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
                     ],
+                    'label_template' => [
+                        'type' => ['string', 'null'],
+                        'maxLength' => BundleDefinition::MAX_LABEL_TEMPLATE_LENGTH,
+                    ],
                 ],
                 'additionalProperties' => false,
             ],
@@ -80,12 +84,15 @@ final readonly class BundleCreateOperation implements OperationInterface
             throw new EntityException(sprintf('Invalid default_state "%s".', $defaultStateRaw));
         }
 
+        $labelTemplate = EntityOperationSchemas::optionalNullableString($input, 'label_template');
+
         $definition = new BundleDefinition(
             entityType: $entityType,
             id: $id,
             label: $label,
             description: $description,
             defaultState: $defaultState,
+            labelTemplate: $labelTemplate,
         );
 
         if ($this->schemaRegistry->getEntityType($entityType) === null) {

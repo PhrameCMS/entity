@@ -274,6 +274,8 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             'entity.bundle bad description type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'description' => 1]],
             'entity.bundle bad defaultState enum' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 'invalid_state']],
             'entity.bundle bad defaultState type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 1]],
+            'entity.bundle bad labelTemplate type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'labelTemplate' => 123]],
+            'entity.bundle labelTemplate too long' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'labelTemplate' => str_repeat('a', 256)]],
             'entity.bundle extra prop' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'extra' => true]],
             // field.storage.*
             'field.storage missing entityType' => ['field.storage.c.f' => ['name' => 'f', 'type' => 'string']],
@@ -579,6 +581,92 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             } catch (EntityException) {
             }
         }
+    }
+
+    public function testBundleLabelTemplateRoundTripUpdateClearAndLegacyCompatibility(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+
+        // 1. Save bundle with labelTemplate
+        $person = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '{first_name} {last_name}',
+        );
+        $registry->saveBundle($person);
+
+        $loaded = $registry->getBundle('content', 'person');
+        self::assertNotNull($loaded);
+        self::assertSame('{first_name} {last_name}', $loaded->labelTemplate);
+
+        // 2. Update labelTemplate
+        $updated = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '{last_name}, {first_name}',
+        );
+        $registry->saveBundle($updated);
+        self::assertSame('{last_name}, {first_name}', $registry->getBundle('content', 'person')?->labelTemplate);
+
+        // 3. Clear labelTemplate to null
+        $cleared = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: null,
+        );
+        $registry->saveBundle($cleared);
+        $reloadedCleared = $registry->getBundle('content', 'person');
+        self::assertNotNull($reloadedCleared);
+        self::assertNull($reloadedCleared->labelTemplate);
+        self::assertArrayNotHasKey('labelTemplate', $storage->read('entity.bundle.content.person') ?? []);
+
+        // 4. Legacy config without labelTemplate and config with explicit null labelTemplate both import & hydrate cleanly
+        $configManager->import([
+            'entity.type.content' => [
+                'id' => 'content',
+                'label' => 'Content',
+            ],
+            'entity.bundle.content.legacy' => [
+                'entityType' => 'content',
+                'id' => 'legacy',
+                'label' => 'Legacy',
+            ],
+            'entity.bundle.content.explicit_null' => [
+                'entityType' => 'content',
+                'id' => 'explicit_null',
+                'label' => 'Explicit Null',
+                'labelTemplate' => null,
+            ],
+            'entity.bundle.content.with_tpl' => [
+                'entityType' => 'content',
+                'id' => 'with_tpl',
+                'label' => 'With Template',
+                'labelTemplate' => '{sku} — {title}',
+            ],
+        ]);
+
+        self::assertNull($registry->getBundle('content', 'legacy')?->labelTemplate);
+        self::assertNull($registry->getBundle('content', 'explicit_null')?->labelTemplate);
+        self::assertSame('{sku} — {title}', $registry->getBundle('content', 'with_tpl')?->labelTemplate);
+
+        // 5. Corrupt non-string labelTemplate in raw storage throws EntityException
+        $storage->write('entity.bundle.content.corrupt_tpl', [
+            'entityType' => 'content',
+            'id' => 'corrupt_tpl',
+            'label' => 'Corrupt',
+            'labelTemplate' => ['not-a-string'],
+        ]);
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('labelTemplate');
+        $registry->getBundle('content', 'corrupt_tpl');
     }
 
     private function createConfigManager(InMemoryConfigStorage $storage): ConfigManager

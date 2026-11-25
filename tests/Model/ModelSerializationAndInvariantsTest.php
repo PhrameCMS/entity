@@ -6,6 +6,7 @@ namespace PhrameCms\Entity\Tests\Model;
 
 use DateTimeImmutable;
 use DateTimeInterface;
+use PhrameCms\Core\Contract\DisplayableInterface;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Model\EntityPage;
@@ -44,6 +45,7 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             'bundle' => 'article',
             'revisionId' => 'rev_02',
             'state' => 'published',
+            'displayLabel' => 'Hello PhrameCMS',
             'fields' => [
                 'title' => 'Hello PhrameCMS',
                 'tags' => ['cms', 'ai'],
@@ -54,6 +56,8 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             'updatedBy' => 'agt_1',
         ];
 
+        self::assertInstanceOf(DisplayableInterface::class, $record);
+        self::assertSame('Hello PhrameCMS', $record->displayLabel());
         self::assertSame($expectedRecord, $record->toArray());
         self::assertSame($expectedRecord, $record->jsonSerialize());
         self::assertSame(
@@ -81,6 +85,57 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             json_encode($expectedPage, JSON_THROW_ON_ERROR),
             json_encode($page, JSON_THROW_ON_ERROR),
         );
+    }
+
+    public function testEntityRecordDisplayLabelExplicitAndFallbacks(): void
+    {
+        $now = new DateTimeImmutable('2026-11-23T10:00:00+00:00');
+
+        $explicit = new EntityRecord(
+            id: 'ent_1',
+            entityType: 'content',
+            bundle: 'person',
+            revisionId: 'rev_1',
+            state: WorkflowState::Draft,
+            fields: ['first_name' => 'Ada', 'last_name' => 'Lovelace'],
+            createdAt: $now,
+            updatedAt: $now,
+            createdBy: 'u1',
+            updatedBy: 'u1',
+            displayLabel: 'Ada Lovelace',
+        );
+        self::assertSame('Ada Lovelace', $explicit->displayLabel());
+        self::assertSame('Ada Lovelace', $explicit->toArray()['displayLabel']);
+
+        $emptyExplicit = new EntityRecord(
+            id: 'ent_2',
+            entityType: 'content',
+            bundle: 'article',
+            revisionId: 'rev_1',
+            state: WorkflowState::Draft,
+            fields: ['name' => 'Fallback Name'],
+            createdAt: $now,
+            updatedAt: $now,
+            createdBy: 'u1',
+            updatedBy: 'u1',
+            displayLabel: '',
+        );
+        self::assertSame('Fallback Name', $emptyExplicit->displayLabel());
+
+        $whitespaceExplicit = new EntityRecord(
+            id: 'ent_3',
+            entityType: 'content',
+            bundle: 'article',
+            revisionId: 'rev_1',
+            state: WorkflowState::Draft,
+            fields: [],
+            createdAt: $now,
+            updatedAt: $now,
+            createdBy: 'u1',
+            updatedBy: 'u1',
+            displayLabel: '   ',
+        );
+        self::assertSame('ent_3', $whitespaceExplicit->displayLabel());
     }
 
     public function testEntityRecordRejectsInvalidEntityTypeAndBundle(): void

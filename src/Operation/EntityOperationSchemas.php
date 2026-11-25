@@ -44,6 +44,7 @@ final class EntityOperationSchemas
                 'bundle',
                 'revisionId',
                 'state',
+                'displayLabel',
                 'fields',
                 'createdAt',
                 'updatedAt',
@@ -56,6 +57,7 @@ final class EntityOperationSchemas
                 'bundle' => ['type' => 'string'],
                 'revisionId' => ['type' => 'string'],
                 'state' => ['type' => 'string'],
+                'displayLabel' => ['type' => 'string'],
                 'fields' => ['type' => 'object'],
                 'createdAt' => ['type' => 'string'],
                 'updatedAt' => ['type' => 'string'],
@@ -138,6 +140,25 @@ final class EntityOperationSchemas
         $value = $input[$key];
         if (!is_string($value)) {
             throw new EntityException(sprintf('Input "%s" must be a string.', $key));
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     *
+     * @throws EntityException
+     */
+    public static function optionalNullableString(array $input, string $key): ?string
+    {
+        if (!array_key_exists($key, $input) || $input[$key] === null) {
+            return null;
+        }
+
+        $value = $input[$key];
+        if (!is_string($value)) {
+            throw new EntityException(sprintf('Input "%s" must be a string or null.', $key));
         }
 
         return $value;

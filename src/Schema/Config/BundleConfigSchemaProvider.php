@@ -43,6 +43,10 @@ final readonly class BundleConfigSchemaProvider implements ConfigSchemaProviderI
                     'type' => 'string',
                     'enum' => WorkflowState::values(),
                 ],
+                'labelTemplate' => [
+                    'type' => ['string', 'null'],
+                    'maxLength' => 255,
+                ],
             ],
             'additionalProperties' => false,
         ];

@@ -495,8 +495,18 @@ final class EntityOperationsEdgeCasesTest extends TestCase
 
         // Direct EntityOperationSchemas & direct operation call validation guards.
         self::assertSame('fallback', EntityOperationSchemas::optionalString([], 'missing', 'fallback'));
+        self::assertNull(EntityOperationSchemas::optionalNullableString([], 'label_template'));
+        self::assertNull(EntityOperationSchemas::optionalNullableString(['label_template' => null], 'label_template'));
+        self::assertSame('{title}', EntityOperationSchemas::optionalNullableString(['label_template' => '{title}'], 'label_template'));
         self::assertTrue(EntityOperationSchemas::optionalBool([], 'flag', true));
         self::assertSame([], EntityOperationSchemas::optionalObject([], 'opts'));
+
+        try {
+            EntityOperationSchemas::optionalNullableString(['label_template' => 42], 'label_template');
+            self::fail('Expected EntityException for invalid optionalNullableString.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('label_template', $e->getMessage());
+        }
 
         $op = new EntityTypeCreateOperation(new InMemoryEntitySchemaRegistry());
         $threwDirect = false;

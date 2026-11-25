@@ -13,9 +13,11 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Schema\EntityLabelResolver;
 use Psr\Clock\ClockInterface;
 
 final readonly class EntityUpdateOperation implements OperationInterface
@@ -27,6 +29,7 @@ final readonly class EntityUpdateOperation implements OperationInterface
         private PolicyEnforcerInterface $policyEnforcer,
         private EntityFieldPreviewer $fieldPreviewer,
         private ClockInterface $clock = new SystemClock(new DateTimeZone('UTC')),
+        private ?EntitySchemaRegistryInterface $schemaRegistry = null,
     ) {}
 
     public function metadata(): OperationMetadata
@@ -105,6 +108,7 @@ final readonly class EntityUpdateOperation implements OperationInterface
             );
 
             $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);
+            $labelTemplate = $this->schemaRegistry?->getBundle($existing->entityType, $existing->bundle)?->labelTemplate;
             $previewRecord = new EntityRecord(
                 id: $existing->id,
                 entityType: $existing->entityType,
@@ -116,6 +120,14 @@ final readonly class EntityUpdateOperation implements OperationInterface
                 updatedAt: new DateTimeImmutable($nowFormatted),
                 createdBy: $existing->createdBy,
                 updatedBy: $actorId,
+                displayLabel: EntityLabelResolver::resolve(
+                    labelTemplate: $labelTemplate,
+                    fields: $previewFields,
+                    id: $existing->id,
+                    entityType: $existing->entityType,
+                    bundle: $existing->bundle,
+                    state: $existing->state->value,
+                ),
             );
 
             $after = $previewRecord->toArray();

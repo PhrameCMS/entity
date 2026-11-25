@@ -25,6 +25,7 @@ use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Model\EntityRecord;
 use PhrameCms\Entity\Model\EntityRevision;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
+use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Schema\MachineNameValidator;
@@ -83,7 +84,12 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             return null;
         }
 
-        return $this->hydrateEntityRow($row);
+        $labelTemplate = $this->resolveLabelTemplate(
+            self::requireRowString($row, 'entity_type'),
+            self::requireRowString($row, 'bundle'),
+        );
+
+        return $this->hydrateEntityRow($row, $labelTemplate);
     }
 
     public function list(EntityQuery $query): EntityPage
@@ -117,9 +123,13 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
+        $labelTemplate = $rows !== []
+            ? $this->resolveLabelTemplate($query->entityType, $query->bundle)
+            : null;
+
         $matched = [];
         foreach ($rows as $row) {
-            $record = $this->hydrateEntityRow($row);
+            $record = $this->hydrateEntityRow($row, $labelTemplate);
             if ($this->matchesFilters($record, $query->filters)) {
                 $matched[] = $record;
             }
@@ -299,6 +309,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             updatedAt: $persistedNow,
             createdBy: $actorId,
             updatedBy: $actorId,
+            displayLabel: EntityLabelResolver::resolve(
+                labelTemplate: $bundleDefinition->labelTemplate,
+                fields: $denormalizedFields,
+                id: $entityId,
+                entityType: $entityType,
+                bundle: $bundle,
+                state: $resolvedState->value,
+            ),
         );
     }
 
@@ -375,6 +393,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
         });
 
         $denormalizedFields = $this->decodeAndDenormalizeFields($existing->entityType, $fieldsJson);
+        $labelTemplate = $this->resolveLabelTemplate($existing->entityType, $existing->bundle);
 
         return new EntityRecord(
             id: $existing->id,
@@ -387,6 +406,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             updatedAt: new DateTimeImmutable($nowFormatted),
             createdBy: $existing->createdBy,
             updatedBy: $actorId,
+            displayLabel: EntityLabelResolver::resolve(
+                labelTemplate: $labelTemplate,
+                fields: $denormalizedFields,
+                id: $existing->id,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                state: $existing->state->value,
+            ),
         );
     }
 
@@ -405,7 +432,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             throw EntityNotFoundException::forId($entityId);
         }
 
-        $existing = $this->hydrateEntityRow($row);
+        $labelTemplate = $this->resolveLabelTemplate(
+            self::requireRowString($row, 'entity_type'),
+            self::requireRowString($row, 'bundle'),
+        );
+        $existing = $this->hydrateEntityRow($row, $labelTemplate);
         if (!$existing->state->canTransitionTo($target)) {
             throw InvalidWorkflowTransitionException::between($existing->state, $target);
         }
@@ -463,6 +494,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             updatedAt: new DateTimeImmutable($nowFormatted),
             createdBy: $existing->createdBy,
             updatedBy: $actorId,
+            displayLabel: EntityLabelResolver::resolve(
+                labelTemplate: $labelTemplate,
+                fields: $existing->fields,
+                id: $existing->id,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                state: $target->value,
+            ),
         );
     }
 
@@ -738,11 +777,19 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
     }
 
     /**
+     * @throws EntityException
+     */
+    private function resolveLabelTemplate(string $entityType, string $bundle): ?string
+    {
+        return $this->schemaRegistry->getBundle($entityType, $bundle)?->labelTemplate;
+    }
+
+    /**
      * @param array<string, mixed> $row
      *
      * @throws EntityException
      */
-    private function hydrateEntityRow(array $row): EntityRecord
+    private function hydrateEntityRow(array $row, ?string $labelTemplate): EntityRecord
     {
         $id = self::requireRowString($row, 'id');
         $entityType = self::requireRowString($row, 'entity_type');
@@ -784,6 +831,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface
             updatedAt: $updatedAt,
             createdBy: $createdBy,
             updatedBy: $updatedBy,
+            displayLabel: EntityLabelResolver::resolve(
+                labelTemplate: $labelTemplate,
+                fields: $fields,
+                id: $id,
+                entityType: $entityType,
+                bundle: $bundle,
+                state: $state->value,
+            ),
         );
     }
 

@@ -17,6 +17,7 @@ use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
@@ -163,8 +164,9 @@ final readonly class EntityCreateOperation implements OperationInterface
             $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);
             $persistedNow = new DateTimeImmutable($nowFormatted);
 
+            $previewId = $id ?? 'ent_dry_run_preview';
             $previewRecord = new EntityRecord(
-                id: $id ?? 'ent_dry_run_preview',
+                id: $previewId,
                 entityType: $entityType,
                 bundle: $bundle,
                 revisionId: 'rev_dry_run_preview',
@@ -174,6 +176,14 @@ final readonly class EntityCreateOperation implements OperationInterface
                 updatedAt: $persistedNow,
                 createdBy: $actorId,
                 updatedBy: $actorId,
+                displayLabel: EntityLabelResolver::resolve(
+                    labelTemplate: $bundleDefinition->labelTemplate,
+                    fields: $previewFields,
+                    id: $previewId,
+                    entityType: $entityType,
+                    bundle: $bundle,
+                    state: $resolvedState->value,
+                ),
             );
 
             $after = $previewRecord->toArray();

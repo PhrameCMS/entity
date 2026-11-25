@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace PhrameCms\Entity\Schema;
 
 use JsonSerializable;
+use PhrameCms\Core\Contract\DisplayableInterface;
 use PhrameCms\Entity\Exception\EntityException;
 
-final readonly class EntityTypeDefinition implements JsonSerializable
+final readonly class EntityTypeDefinition implements DisplayableInterface, JsonSerializable
 {
     /**
      * @throws EntityException
@@ -20,6 +21,11 @@ final readonly class EntityTypeDefinition implements JsonSerializable
         public bool $translatable = false,
     ) {
         MachineNameValidator::assertValid($id, 'entity type');
+    }
+
+    public function displayLabel(): string
+    {
+        return $this->label !== '' ? $this->label : $this->id;
     }
 
     /**

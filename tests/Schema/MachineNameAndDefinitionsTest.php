@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Tests\Schema;
 
+use PhrameCms\Core\Contract\DisplayableInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\EntityTypeDefinition;
@@ -79,6 +80,8 @@ final class MachineNameAndDefinitionsTest extends TestCase
             'translatable' => true,
         ];
 
+        self::assertInstanceOf(DisplayableInterface::class, $definition);
+        self::assertSame('Content', $definition->displayLabel());
         self::assertSame($expected, $definition->toArray());
         self::assertSame($expected, $definition->jsonSerialize());
         self::assertSame(json_encode($expected, JSON_THROW_ON_ERROR), json_encode($definition, JSON_THROW_ON_ERROR));
@@ -87,6 +90,9 @@ final class MachineNameAndDefinitionsTest extends TestCase
         self::assertSame('', $defaults->description);
         self::assertTrue($defaults->revisionable);
         self::assertFalse($defaults->translatable);
+
+        $emptyLabel = new EntityTypeDefinition(id: 'media', label: '');
+        self::assertSame('media', $emptyLabel->displayLabel());
 
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('entity type');
@@ -111,12 +117,85 @@ final class MachineNameAndDefinitionsTest extends TestCase
             'defaultState' => 'in_review',
         ];
 
+        self::assertInstanceOf(DisplayableInterface::class, $bundle);
+        self::assertSame('Article', $bundle->displayLabel());
+        self::assertNull($bundle->labelTemplate);
         self::assertSame($expected, $bundle->toArray());
         self::assertSame($expected, $bundle->jsonSerialize());
 
         $defaults = new BundleDefinition(entityType: 'content', id: 'page', label: 'Page');
         self::assertSame('', $defaults->description);
         self::assertSame(WorkflowState::Draft, $defaults->defaultState);
+        self::assertNull($defaults->labelTemplate);
+
+        $emptyLabel = new BundleDefinition(entityType: 'content', id: 'page', label: '');
+        self::assertSame('page', $emptyLabel->displayLabel());
+
+        // labelTemplate trims whitespace, normalizes blank string to null, and serializes when non-null
+        $withTemplate = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '  {first_name} {last_name}  ',
+        );
+        self::assertSame('{first_name} {last_name}', $withTemplate->labelTemplate);
+        self::assertSame('{first_name} {last_name}', $withTemplate->toArray()['labelTemplate'] ?? null);
+
+        $blankTemplate = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: '   ',
+        );
+        self::assertNull($blankTemplate->labelTemplate);
+        self::assertArrayNotHasKey('labelTemplate', $blankTemplate->toArray());
+
+        // Exact 255-char UTF-8 boundary succeeds
+        $maxTemplate = str_repeat('é', 255);
+        $atLimit = new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: $maxTemplate,
+        );
+        self::assertSame($maxTemplate, $atLimit->labelTemplate);
+    }
+
+    public function testBundleDefinitionRejectsTooLongLabelTemplate(): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('255');
+        new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: str_repeat('é', 256),
+        );
+    }
+
+    #[DataProvider('controlCharLabelTemplatesProvider')]
+    public function testBundleDefinitionRejectsControlCharactersInLabelTemplate(string $template): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('control characters');
+        new BundleDefinition(
+            entityType: 'content',
+            id: 'person',
+            label: 'Person',
+            labelTemplate: $template,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function controlCharLabelTemplatesProvider(): iterable
+    {
+        yield 'newline' => ["{first_name}\n{last_name}"];
+        yield 'carriage return' => ["{first_name}\r{last_name}"];
+        yield 'tab' => ["{first_name}\t{last_name}"];
+        yield 'null byte' => ["{first_name}\0{last_name}"];
+        yield 'del char' => ["{first_name}\x7F"];
     }
 
     public function testBundleDefinitionRejectsInvalidEntityType(): void

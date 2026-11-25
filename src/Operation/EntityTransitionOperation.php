@@ -13,10 +13,12 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Model\EntityRecord;
+use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
 
@@ -28,6 +30,7 @@ final readonly class EntityTransitionOperation implements OperationInterface
         private EntityRepositoryInterface $repository,
         private PolicyEnforcerInterface $policyEnforcer,
         private ClockInterface $clock = new SystemClock(new DateTimeZone('UTC')),
+        private ?EntitySchemaRegistryInterface $schemaRegistry = null,
     ) {}
 
     public function metadata(): OperationMetadata
@@ -114,6 +117,16 @@ final readonly class EntityTransitionOperation implements OperationInterface
             }
 
             $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);
+            $previewDisplayLabel = $this->schemaRegistry !== null
+                ? EntityLabelResolver::resolve(
+                    labelTemplate: $this->schemaRegistry->getBundle($existing->entityType, $existing->bundle)?->labelTemplate,
+                    fields: $existing->fields,
+                    id: $existing->id,
+                    entityType: $existing->entityType,
+                    bundle: $existing->bundle,
+                    state: $targetState->value,
+                )
+                : $existing->displayLabel;
             $previewRecord = new EntityRecord(
                 id: $existing->id,
                 entityType: $existing->entityType,
@@ -125,6 +138,7 @@ final readonly class EntityTransitionOperation implements OperationInterface
                 updatedAt: new DateTimeImmutable($nowFormatted),
                 createdBy: $existing->createdBy,
                 updatedBy: $actorId,
+                displayLabel: $previewDisplayLabel,
             );
 
             $after = $previewRecord->toArray();
