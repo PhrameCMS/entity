@@ -24,6 +24,18 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
 
     public function metadata(): OperationMetadata
     {
+        $registeredTypes = array_keys($this->fieldTypeRegistry->all());
+        sort($registeredTypes, SORT_STRING);
+
+        $typeProperty = [
+            'type' => 'string',
+            'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+            'description' => 'Registered field type machine name (e.g. "string" for short text, "text" for multi-line/long text, "integer", "float", "boolean", "datetime", "json", "slug", "entity_reference").',
+        ];
+        if ($registeredTypes !== []) {
+            $typeProperty['enum'] = $registeredTypes;
+        }
+
         return new OperationMetadata(
             name: 'field_storage.create',
             description: 'Create or update a reusable field storage definition with dry-run diff support.',
@@ -39,10 +51,7 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
                     ],
-                    'type' => [
-                        'type' => 'string',
-                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
-                    ],
+                    'type' => $typeProperty,
                     'cardinality' => [
                         'type' => 'integer',
                         'minimum' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
@@ -103,7 +112,7 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
         }
 
         if (!$this->fieldTypeRegistry->has($type)) {
-            throw UnknownFieldTypeException::forType($type);
+            throw UnknownFieldTypeException::forType($type, availableTypes: array_keys($this->fieldTypeRegistry->all()));
         }
 
         $existing = $this->schemaRegistry->getFieldStorage($entityType, $name);

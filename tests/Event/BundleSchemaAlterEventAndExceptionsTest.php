@@ -54,6 +54,15 @@ final class BundleSchemaAlterEventAndExceptionsTest extends TestCase
         self::assertInstanceOf(EntityException::class, $unknownType);
         self::assertSame('Field type "custom_type" is not registered.', $unknownType->getMessage());
 
+        $unknownTypeWithAvailable = UnknownFieldTypeException::forType(
+            'long_text',
+            availableTypes: ['text', 'string', 'text'],
+        );
+        self::assertSame(
+            'Field type "long_text" is not registered. Available field types: string, text.',
+            $unknownTypeWithAvailable->getMessage(),
+        );
+
         $conflict = new SchemaConflictException('Conflict');
         self::assertInstanceOf(EntityException::class, $conflict);
 

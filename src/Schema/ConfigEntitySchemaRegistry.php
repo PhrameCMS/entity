@@ -271,7 +271,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         }
 
         if (!$this->fieldTypeRegistry->has($definition->type)) {
-            throw UnknownFieldTypeException::forType($definition->type);
+            throw UnknownFieldTypeException::forType($definition->type, availableTypes: array_keys($this->fieldTypeRegistry->all()));
         }
 
         $existing = $this->getFieldStorage($definition->entityType, $definition->name);

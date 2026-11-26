@@ -66,7 +66,7 @@ final class FieldTypeRegistry implements FieldTypeRegistryInterface
     public function get(string $type): FieldTypeInterface
     {
         if (!isset($this->types[$type])) {
-            throw UnknownFieldTypeException::forType($type);
+            throw UnknownFieldTypeException::forType($type, availableTypes: array_keys($this->types));
         }
 
         return $this->types[$type];

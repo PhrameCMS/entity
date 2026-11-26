@@ -50,6 +50,17 @@ final class FieldTypeRegistryTest extends TestCase
         $registry->get('nonexistent');
     }
 
+    public function testGetListsAvailableFieldTypesWhenRegistryIsNonEmpty(): void
+    {
+        $registry = FieldTypeRegistry::withBuiltInTypes();
+
+        $this->expectException(UnknownFieldTypeException::class);
+        $this->expectExceptionMessage(
+            'Field type "long_text" is not registered. Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+        );
+        $registry->get('long_text');
+    }
+
     public function testRegisterThrowsOnDuplicateType(): void
     {
         $registry = new FieldTypeRegistry([new StringFieldType()]);

@@ -118,16 +118,33 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         self::assertSame('Content', self::requireMap($updatedTypeDiff['before'])['label']);
         self::assertSame('Content Nodes', self::requireMap($updatedTypeDiff['after'])['label']);
 
-        // Unknown field type fails in dry_run.
+        // Unknown field type is rejected by JSON Schema enum validation through OperationBus
+        // and throws UnknownFieldTypeException listing available types when executed directly.
         try {
             $this->bus->execute(new OperationRequest(
                 'field_storage.create',
                 ['entity_type' => 'node', 'name' => 'bad', 'type' => 'nonexistent_type'],
                 new ExecutionContext($this->actor, 'e-7', dryRun: true),
             ));
+            self::fail('Expected ValidationException.');
+        } catch (ValidationException $e) {
+            self::assertArrayHasKey('/type', $e->toArray()['errorsByPath']);
+        }
+
+        $fieldStorageOp = $this->kernel->container()->get(FieldStorageCreateOperation::class);
+        self::assertInstanceOf(FieldStorageCreateOperation::class, $fieldStorageOp);
+        try {
+            $fieldStorageOp->execute(
+                ['entity_type' => 'node', 'name' => 'bad', 'type' => 'nonexistent_type'],
+                new ExecutionContext($this->actor, 'e-7b', dryRun: true),
+            );
             self::fail('Expected UnknownFieldTypeException.');
         } catch (UnknownFieldTypeException $e) {
             self::assertStringContainsString('nonexistent_type', $e->getMessage());
+            self::assertStringContainsString(
+                'Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+                $e->getMessage(),
+            );
         }
 
         // Cardinality 0 fails validation.

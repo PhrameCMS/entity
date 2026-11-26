@@ -14,9 +14,16 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
 use PHPUnit\Framework\TestCase;
 
 final class OperationMetadataAndSchemaTest extends TestCase
@@ -326,6 +333,88 @@ final class OperationMetadataAndSchemaTest extends TestCase
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 500, 'offset' => 0], new ExecutionContext($this->actor, 'b-10')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 1, 'offset' => 0], new ExecutionContext($this->actor, 'b-11')));
         $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64, 'force' => true], new ExecutionContext($this->actor, 'b-12')));
+    }
+
+    public function testFieldStorageCreateMetadataExposesSortedRegisteredFieldTypeEnum(): void
+    {
+        $op = $this->registry->get('field_storage.create');
+        $meta = $op->metadata();
+        $properties = $meta->inputSchema['properties'] ?? null;
+        self::assertIsArray($properties);
+        $typeSchema = $properties['type'] ?? null;
+        self::assertIsArray($typeSchema);
+
+        self::assertSame([
+            'boolean',
+            'datetime',
+            'entity_reference',
+            'float',
+            'integer',
+            'json',
+            'slug',
+            'string',
+            'text',
+        ], $typeSchema['enum'] ?? null);
+        self::assertIsString($typeSchema['description'] ?? null);
+        self::assertStringContainsString('string', $typeSchema['description']);
+        self::assertStringContainsString('text', $typeSchema['description']);
+
+        // Custom registered field types are dynamically included in sorted order.
+        $customRegistry = FieldTypeRegistry::withBuiltInTypes();
+        $customRegistry->register(new class implements FieldTypeInterface {
+            public function type(): string
+            {
+                return 'color';
+            }
+
+            public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+            {
+                return ['type' => 'string'];
+            }
+
+            public function validate(
+                mixed $value,
+                FieldStorageDefinition $storage,
+                FieldInstanceDefinition $instance,
+            ): ValidationResult {
+                return ValidationResult::valid();
+            }
+
+            public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+
+            public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+        });
+        $customOp = new FieldStorageCreateOperation(new InMemoryEntitySchemaRegistry(), $customRegistry);
+        $customProps = $customOp->metadata()->inputSchema['properties'] ?? null;
+        self::assertIsArray($customProps);
+        $customTypeSchema = $customProps['type'] ?? null;
+        self::assertIsArray($customTypeSchema);
+        self::assertSame([
+            'boolean',
+            'color',
+            'datetime',
+            'entity_reference',
+            'float',
+            'integer',
+            'json',
+            'slug',
+            'string',
+            'text',
+        ], $customTypeSchema['enum'] ?? null);
+
+        // Empty registry omits enum so schema remains valid JSON Schema.
+        $emptyOp = new FieldStorageCreateOperation(new InMemoryEntitySchemaRegistry(), new FieldTypeRegistry());
+        $emptyProps = $emptyOp->metadata()->inputSchema['properties'] ?? null;
+        self::assertIsArray($emptyProps);
+        $emptyTypeSchema = $emptyProps['type'] ?? null;
+        self::assertIsArray($emptyTypeSchema);
+        self::assertArrayNotHasKey('enum', $emptyTypeSchema);
     }
 
     /**

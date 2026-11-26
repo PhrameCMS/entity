@@ -8,10 +8,25 @@ use Throwable;
 
 class UnknownFieldTypeException extends EntityException
 {
-    public static function forType(string $type, int $code = 0, ?Throwable $previous = null): self
-    {
+    /**
+     * @param list<string> $availableTypes
+     */
+    public static function forType(
+        string $type,
+        int $code = 0,
+        ?Throwable $previous = null,
+        array $availableTypes = [],
+    ): self {
+        $message = sprintf('Field type "%s" is not registered.', $type);
+
+        if ($availableTypes !== []) {
+            $sorted = array_values(array_unique($availableTypes));
+            sort($sorted, SORT_STRING);
+            $message .= sprintf(' Available field types: %s.', implode(', ', $sorted));
+        }
+
         return new self(
-            sprintf('Field type "%s" is not registered.', $type),
+            $message,
             $code,
             $previous,
         );

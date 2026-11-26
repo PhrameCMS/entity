@@ -341,6 +341,10 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             self::fail('Expected UnknownFieldTypeException for unknown field type.');
         } catch (UnknownFieldTypeException $e) {
             self::assertStringContainsString('unknown_field', $e->getMessage());
+            self::assertStringContainsString(
+                'Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+                $e->getMessage(),
+            );
         }
 
         // Attach field instance without bundle
@@ -518,6 +522,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             self::fail('Expected UnknownFieldTypeException with restricted FieldTypeRegistry.');
         } catch (UnknownFieldTypeException $e) {
             self::assertStringContainsString('integer', $e->getMessage());
+            self::assertStringContainsString('Available field types: string.', $e->getMessage());
         }
 
         // Mismatched bundle / storage / instance identifiers
