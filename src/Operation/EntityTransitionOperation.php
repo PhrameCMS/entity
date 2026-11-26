@@ -46,12 +46,17 @@ final readonly class EntityTransitionOperation implements OperationInterface
                         'type' => 'string',
                         'minLength' => 1,
                         'maxLength' => 64,
+                        'description' => 'Target entity ID.',
                     ],
                     'state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
+                        'description' => 'Target workflow state (e.g. "in_review", "published", "archived", "draft"; transitioning to "published" requires publish permission).',
                     ],
-                    'log_message' => ['type' => 'string'],
+                    'log_message' => [
+                        'type' => 'string',
+                        'description' => 'Optional revision log message describing the state transition.',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],

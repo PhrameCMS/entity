@@ -38,7 +38,7 @@ final readonly class EntityCreateOperation implements OperationInterface
     {
         return new OperationMetadata(
             name: 'entity.create',
-            description: 'Create a new revisioned entity with bundle-scoped RBAC, JSON Schema validation, and dry-run support.',
+            description: 'Create a new revisioned entity with bundle-scoped RBAC, JSON Schema validation, and dry-run support. Inspect required fields via entity.schema first.',
             inputSchema: [
                 'type' => 'object',
                 'required' => ['entity_type', 'bundle', 'fields'],
@@ -46,21 +46,31 @@ final readonly class EntityCreateOperation implements OperationInterface
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Entity type machine name.',
                     ],
                     'bundle' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Bundle machine name.',
                     ],
-                    'fields' => ['type' => 'object'],
+                    'fields' => [
+                        'type' => 'object',
+                        'description' => 'Map of attached bundle field names to values matching the compiled schema from entity.schema.',
+                    ],
                     'state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
+                        'description' => 'Optional initial workflow state (defaults to the bundle default_state; "published" requires publish permission).',
                     ],
-                    'log_message' => ['type' => 'string'],
+                    'log_message' => [
+                        'type' => 'string',
+                        'description' => 'Optional revision log message describing the initial creation.',
+                    ],
                     'id' => [
                         'type' => 'string',
                         'minLength' => 1,
                         'maxLength' => 64,
+                        'description' => 'Optional custom entity ID (auto-generated when omitted).',
                     ],
                 ],
                 'additionalProperties' => false,

@@ -24,7 +24,7 @@ final readonly class BundleCreateOperation implements OperationInterface
     {
         return new OperationMetadata(
             name: 'bundle.create',
-            description: 'Create or update an entity bundle definition with dry-run diff support.',
+            description: 'Create or update an entity bundle definition with dry-run diff support. Inspect existing types and bundles via entity.schema first.',
             inputSchema: [
                 'type' => 'object',
                 'required' => ['entity_type', 'id', 'label'],
@@ -32,23 +32,31 @@ final readonly class BundleCreateOperation implements OperationInterface
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Parent entity type machine name.',
                     ],
                     'id' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Machine name of the bundle (e.g. "article", "page").',
                     ],
                     'label' => [
                         'type' => 'string',
                         'minLength' => 1,
+                        'description' => 'Human-readable display name for the bundle.',
                     ],
-                    'description' => ['type' => 'string'],
+                    'description' => [
+                        'type' => 'string',
+                        'description' => 'Optional description of the bundle.',
+                    ],
                     'default_state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
+                        'description' => 'Default workflow state for newly created entities when state is omitted (default: "draft").',
                     ],
                     'label_template' => [
                         'type' => ['string', 'null'],
                         'maxLength' => BundleDefinition::MAX_LABEL_TEMPLATE_LENGTH,
+                        'description' => 'Optional display-label template using {field_name} or metadata ({id}, {entity_type}, {bundle}, {state}) placeholders (e.g. "{title}"). When null/omitted, falls back to title, name, label, slug, or entity ID.',
                     ],
                 ],
                 'additionalProperties' => false,

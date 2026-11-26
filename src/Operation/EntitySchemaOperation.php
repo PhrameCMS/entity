@@ -25,17 +25,19 @@ final readonly class EntitySchemaOperation implements OperationInterface
     {
         return new OperationMetadata(
             name: 'entity.schema',
-            description: 'Compile and return JSON Schema(s) for all entity bundles, an entity type, or a single bundle.',
+            description: 'Compile and return JSON Schema(s) for all entity bundles, an entity type, or a single bundle. Call with no arguments to discover all existing entity types, bundles, and fields.',
             inputSchema: [
                 'type' => 'object',
                 'properties' => [
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional entity type machine name to filter schemas (required if bundle is provided).',
                     ],
                     'bundle' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional bundle machine name to compile a single bundle schema.',
                     ],
                 ],
                 'additionalProperties' => false,

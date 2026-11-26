@@ -45,9 +45,16 @@ final readonly class EntityUpdateOperation implements OperationInterface
                         'type' => 'string',
                         'minLength' => 1,
                         'maxLength' => 64,
+                        'description' => 'Target entity ID.',
                     ],
-                    'fields' => ['type' => 'object'],
-                    'log_message' => ['type' => 'string'],
+                    'fields' => [
+                        'type' => 'object',
+                        'description' => 'Map of attached bundle field names to updated values matching entity.schema (omitted fields are preserved; set optional fields to null to clear them).',
+                    ],
+                    'log_message' => [
+                        'type' => 'string',
+                        'description' => 'Optional revision log message describing the update.',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],

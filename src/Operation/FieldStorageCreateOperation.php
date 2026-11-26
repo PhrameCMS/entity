@@ -38,7 +38,7 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
 
         return new OperationMetadata(
             name: 'field_storage.create',
-            description: 'Create or update a reusable field storage definition with dry-run diff support.',
+            description: 'Create or update a reusable field storage definition on an entity type (then attach it to bundles via field_instance.attach). Inspect existing fields via entity.schema first.',
             inputSchema: [
                 'type' => 'object',
                 'required' => ['entity_type', 'name', 'type'],
@@ -46,17 +46,23 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Parent entity type machine name.',
                     ],
                     'name' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Field machine name shared across bundles of this entity type (e.g. "title", "body").',
                     ],
                     'type' => $typeProperty,
                     'cardinality' => [
                         'type' => 'integer',
                         'minimum' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+                        'description' => 'Max values per entity: 1 for single value (default), -1 for unlimited array, or >1 for a fixed-size array (0 is invalid).',
                     ],
-                    'settings' => ['type' => 'object'],
+                    'settings' => [
+                        'type' => 'object',
+                        'description' => 'Optional field-type settings (e.g. {"target_entity_type": "taxonomy", "target_bundles": ["tag"]} for entity_reference, {"maxLength": 255, "enum": [...]} for string, {"format": "markdown"} for text).',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],

@@ -21,7 +21,7 @@ final readonly class EntityTypeCreateOperation implements OperationInterface
     {
         return new OperationMetadata(
             name: 'entity_type.create',
-            description: 'Create or update an entity type definition with dry-run diff support.',
+            description: 'Create or update an entity type definition with dry-run diff support. Inspect existing entity types via entity.schema first.',
             inputSchema: [
                 'type' => 'object',
                 'required' => ['id', 'label'],
@@ -29,14 +29,25 @@ final readonly class EntityTypeCreateOperation implements OperationInterface
                     'id' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Machine name of the entity type (lowercase letters, digits, underscores; e.g. "content", "taxonomy_term").',
                     ],
                     'label' => [
                         'type' => 'string',
                         'minLength' => 1,
+                        'description' => 'Human-readable display name for the entity type.',
                     ],
-                    'description' => ['type' => 'string'],
-                    'revisionable' => ['type' => 'boolean'],
-                    'translatable' => ['type' => 'boolean'],
+                    'description' => [
+                        'type' => 'string',
+                        'description' => 'Optional description of the entity type purpose.',
+                    ],
+                    'revisionable' => [
+                        'type' => 'boolean',
+                        'description' => 'Whether entities of this type keep immutable revision history (default: true).',
+                    ],
+                    'translatable' => [
+                        'type' => 'boolean',
+                        'description' => 'Whether entities of this type support translations (default: false).',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],

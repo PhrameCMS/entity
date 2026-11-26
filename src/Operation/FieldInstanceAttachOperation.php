@@ -22,7 +22,7 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
     {
         return new OperationMetadata(
             name: 'field_instance.attach',
-            description: 'Attach or update a field instance on an entity bundle with dry-run diff support.',
+            description: 'Attach or update an existing field storage on an entity bundle with dry-run diff support. Create the bundle and field storage first.',
             inputSchema: [
                 'type' => 'object',
                 'required' => ['entity_type', 'bundle', 'field_name', 'label'],
@@ -30,26 +30,43 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Parent entity type machine name.',
                     ],
                     'bundle' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Target bundle machine name.',
                     ],
                     'field_name' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Existing field storage machine name on the entity type.',
                     ],
                     'label' => [
                         'type' => 'string',
                         'minLength' => 1,
+                        'description' => 'Human-readable field label shown in forms and schemas.',
                     ],
-                    'description' => ['type' => 'string'],
-                    'required' => ['type' => 'boolean'],
+                    'description' => [
+                        'type' => 'string',
+                        'description' => 'Optional help text describing the field for editors and agents.',
+                    ],
+                    'required' => [
+                        'type' => 'boolean',
+                        'description' => 'Whether a non-null value is required on entity creation/update (default: false).',
+                    ],
                     'default_value' => [
                         'type' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
+                        'description' => 'Optional default field value matching the field type schema when omitted on entity creation.',
                     ],
-                    'constraints' => ['type' => 'object'],
-                    'api_visible' => ['type' => 'boolean'],
+                    'constraints' => [
+                        'type' => 'object',
+                        'description' => 'Optional per-bundle validation overrides (e.g. minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
+                    ],
+                    'api_visible' => [
+                        'type' => 'boolean',
+                        'description' => 'Whether this field is exposed in public API schemas and responses (default: true).',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],

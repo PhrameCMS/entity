@@ -33,18 +33,25 @@ final readonly class EntityListOperation implements OperationInterface
                     'entity_type' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Entity type machine name.',
                     ],
                     'bundle' => [
                         'type' => 'string',
                         'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Bundle machine name.',
                     ],
                     'state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
+                        'description' => 'Optional workflow state filter.',
                     ],
-                    'filters' => ['type' => 'object'],
+                    'filters' => [
+                        'type' => 'object',
+                        'description' => 'Optional map of field or base column names (e.g. id, created_at, updated_at) to exact-match values, arrays (in), or operator maps (eq, neq, lt, lte, gt, gte, in, contains).',
+                    ],
                     'sort' => [
                         'type' => 'array',
+                        'description' => 'Optional list of sort clauses ordered by precedence.',
                         'items' => [
                             'type' => 'object',
                             'required' => ['field'],
@@ -62,10 +69,12 @@ final readonly class EntityListOperation implements OperationInterface
                         'type' => 'integer',
                         'minimum' => 1,
                         'maximum' => 500,
+                        'description' => 'Maximum number of entities to return (1-500).',
                     ],
                     'offset' => [
                         'type' => 'integer',
                         'minimum' => 0,
+                        'description' => 'Zero-based pagination offset.',
                     ],
                 ],
                 'additionalProperties' => false,

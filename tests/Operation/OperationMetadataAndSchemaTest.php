@@ -117,6 +117,116 @@ final class OperationMetadataAndSchemaTest extends TestCase
         }
     }
 
+    public function testSchemaAndEntityOperationsExposeDescriptiveMetadataAndPropertyHints(): void
+    {
+        $expectedPropertyTypes = [
+            'entity_type.create' => [
+                'id' => 'string',
+                'label' => 'string',
+                'description' => 'string',
+                'revisionable' => 'boolean',
+                'translatable' => 'boolean',
+            ],
+            'bundle.create' => [
+                'entity_type' => 'string',
+                'id' => 'string',
+                'label' => 'string',
+                'description' => 'string',
+                'default_state' => 'string',
+                'label_template' => ['string', 'null'],
+            ],
+            'field_storage.create' => [
+                'entity_type' => 'string',
+                'name' => 'string',
+                'cardinality' => 'integer',
+                'settings' => 'object',
+            ],
+            'field_instance.attach' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'field_name' => 'string',
+                'label' => 'string',
+                'description' => 'string',
+                'required' => 'boolean',
+                'default_value' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
+                'constraints' => 'object',
+                'api_visible' => 'boolean',
+            ],
+            'entity.schema' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+            ],
+            'entity.list' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'state' => 'string',
+                'filters' => 'object',
+                'sort' => 'array',
+                'limit' => 'integer',
+                'offset' => 'integer',
+            ],
+            'entity.create' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'fields' => 'object',
+                'state' => 'string',
+                'log_message' => 'string',
+                'id' => 'string',
+            ],
+            'entity.update' => [
+                'id' => 'string',
+                'fields' => 'object',
+                'log_message' => 'string',
+            ],
+            'entity.transition' => [
+                'id' => 'string',
+                'state' => 'string',
+                'log_message' => 'string',
+            ],
+        ];
+
+        foreach ($expectedPropertyTypes as $operationName => $propertyTypes) {
+            $meta = $this->registry->get($operationName)->metadata();
+            self::assertSame('object', $meta->inputSchema['type'] ?? null, $operationName . ' inputSchema must declare type=object.');
+            $properties = $meta->inputSchema['properties'] ?? null;
+            self::assertIsArray($properties, $operationName . ' must define inputSchema properties.');
+
+            foreach ($propertyTypes as $propertyName => $expectedType) {
+                $prop = $properties[$propertyName] ?? null;
+                self::assertIsArray($prop, sprintf('%s.%s must be an array schema.', $operationName, $propertyName));
+                self::assertSame($expectedType, $prop['type'] ?? null, sprintf('%s.%s must declare expected JSON Schema type.', $operationName, $propertyName));
+                $description = $prop['description'] ?? null;
+                self::assertIsString($description, sprintf('%s.%s must declare a description.', $operationName, $propertyName));
+                self::assertNotSame('', trim($description), sprintf('%s.%s description must be non-empty.', $operationName, $propertyName));
+            }
+        }
+
+        // Schema creation tools must guide callers to inspect entity.schema first.
+        foreach (['entity_type.create', 'bundle.create', 'field_storage.create'] as $schemaOp) {
+            self::assertStringContainsString(
+                'entity.schema',
+                $this->registry->get($schemaOp)->metadata()->description,
+                sprintf('%s description should mention entity.schema.', $schemaOp),
+            );
+        }
+
+        // Key non-obvious behaviors are documented accurately.
+        $bundleProps = $this->registry->get('bundle.create')->metadata()->inputSchema['properties'];
+        self::assertIsArray($bundleProps);
+        self::assertIsArray($bundleProps['label_template']);
+        self::assertIsString($bundleProps['label_template']['description']);
+        self::assertStringContainsString('{title}', $bundleProps['label_template']['description']);
+
+        $storageProps = $this->registry->get('field_storage.create')->metadata()->inputSchema['properties'];
+        self::assertIsArray($storageProps);
+        self::assertIsArray($storageProps['cardinality']);
+        self::assertIsString($storageProps['cardinality']['description']);
+        self::assertStringContainsString('-1', $storageProps['cardinality']['description']);
+        self::assertIsArray($storageProps['settings']);
+        self::assertIsString($storageProps['settings']['description']);
+        self::assertStringContainsString('target_entity_type', $storageProps['settings']['description']);
+    }
+
     public function testAllOperationResultsMatchOutputSchemasAndRejectInvalidOutputs(): void
     {
         $r1 = $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'o-1')));
