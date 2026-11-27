@@ -47,6 +47,16 @@ final readonly class EntityUpdateOperation implements OperationInterface
                         'maxLength' => 64,
                         'description' => 'Target entity ID.',
                     ],
+                    'entity_type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected entity type machine name; throws EntityNotFoundException if the target entity belongs to a different type.',
+                    ],
+                    'bundle' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected bundle machine name; throws EntityNotFoundException if the target entity belongs to a different bundle.',
+                    ],
                     'fields' => [
                         'type' => 'object',
                         'description' => 'Map of attached bundle field names to updated values matching entity.schema (omitted fields are preserved; set optional fields to null to clear them).',
@@ -77,13 +87,17 @@ final readonly class EntityUpdateOperation implements OperationInterface
     public function execute(array $input, ExecutionContext $context): OperationResult
     {
         $id = EntityOperationSchemas::requireString($input, 'id');
+        $expectedEntityType = EntityOperationSchemas::optionalPresentString($input, 'entity_type');
+        $expectedBundle = EntityOperationSchemas::optionalPresentString($input, 'bundle');
         $fields = EntityOperationSchemas::requireObject($input, 'fields');
         $logMessage = EntityOperationSchemas::optionalString($input, 'log_message');
 
         $existing = $this->repository->findById($id);
         if ($existing === null) {
-            throw EntityNotFoundException::forId($id);
+            throw EntityNotFoundException::forId($id, $expectedEntityType);
         }
+
+        EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
         $permission = sprintf('entity.%s.%s.update', $existing->entityType, $existing->bundle);
         $this->policyEnforcer->assertAllowed(

@@ -48,6 +48,16 @@ final readonly class EntityTransitionOperation implements OperationInterface
                         'maxLength' => 64,
                         'description' => 'Target entity ID.',
                     ],
+                    'entity_type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected entity type machine name; throws EntityNotFoundException if the target entity belongs to a different type.',
+                    ],
+                    'bundle' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected bundle machine name; throws EntityNotFoundException if the target entity belongs to a different bundle.',
+                    ],
                     'state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
@@ -79,6 +89,8 @@ final readonly class EntityTransitionOperation implements OperationInterface
     public function execute(array $input, ExecutionContext $context): OperationResult
     {
         $id = EntityOperationSchemas::requireString($input, 'id');
+        $expectedEntityType = EntityOperationSchemas::optionalPresentString($input, 'entity_type');
+        $expectedBundle = EntityOperationSchemas::optionalPresentString($input, 'bundle');
         $stateRaw = EntityOperationSchemas::requireString($input, 'state');
         $logMessage = EntityOperationSchemas::optionalString($input, 'log_message');
 
@@ -89,8 +101,10 @@ final readonly class EntityTransitionOperation implements OperationInterface
 
         $existing = $this->repository->findById($id);
         if ($existing === null) {
-            throw EntityNotFoundException::forId($id);
+            throw EntityNotFoundException::forId($id, $expectedEntityType);
         }
+
+        EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
         $action = $targetState === WorkflowState::Published ? 'publish' : 'update';
         $permission = sprintf('entity.%s.%s.%s', $existing->entityType, $existing->bundle, $action);

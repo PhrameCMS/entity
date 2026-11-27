@@ -37,9 +37,21 @@ final readonly class EntityDeleteOperation implements OperationInterface
                         'type' => 'string',
                         'minLength' => 1,
                         'maxLength' => 64,
+                        'description' => 'Target entity ID.',
+                    ],
+                    'entity_type' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected entity type machine name; throws EntityNotFoundException if the target entity belongs to a different type.',
+                    ],
+                    'bundle' => [
+                        'type' => 'string',
+                        'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                        'description' => 'Optional expected bundle machine name; throws EntityNotFoundException if the target entity belongs to a different bundle.',
                     ],
                     'force' => [
                         'type' => 'boolean',
+                        'description' => 'When true, delete the entity even if other entities reference it (default: false).',
                     ],
                 ],
                 'additionalProperties' => false,
@@ -66,12 +78,16 @@ final readonly class EntityDeleteOperation implements OperationInterface
     public function execute(array $input, ExecutionContext $context): OperationResult
     {
         $id = EntityOperationSchemas::requireString($input, 'id');
+        $expectedEntityType = EntityOperationSchemas::optionalPresentString($input, 'entity_type');
+        $expectedBundle = EntityOperationSchemas::optionalPresentString($input, 'bundle');
         $force = EntityOperationSchemas::optionalBool($input, 'force', false);
 
         $existing = $this->repository->findById($id);
         if ($existing === null) {
-            throw EntityNotFoundException::forId($id);
+            throw EntityNotFoundException::forId($id, $expectedEntityType);
         }
+
+        EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
         $permission = sprintf('entity.%s.%s.delete', $existing->entityType, $existing->bundle);
         $this->policyEnforcer->assertAllowed(

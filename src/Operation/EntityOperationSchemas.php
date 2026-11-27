@@ -7,6 +7,8 @@ namespace PhrameCms\Entity\Operation;
 use PhrameCms\Config\Canonicalizer;
 use PhrameCms\Config\Exception\ConfigException;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Model\EntityRecord;
 
 /**
  * @internal
@@ -124,6 +126,36 @@ final class EntityOperationSchemas
         }
 
         return $value;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     *
+     * @throws EntityException
+     */
+    public static function optionalPresentString(array $input, string $key): ?string
+    {
+        if (!array_key_exists($key, $input)) {
+            return null;
+        }
+
+        return self::requireString($input, $key);
+    }
+
+    /**
+     * @throws EntityNotFoundException
+     */
+    public static function assertMatchesScope(
+        EntityRecord $entity,
+        ?string $expectedEntityType,
+        ?string $expectedBundle,
+    ): void {
+        if (
+            ($expectedEntityType !== null && $entity->entityType !== $expectedEntityType)
+            || ($expectedBundle !== null && $entity->bundle !== $expectedBundle)
+        ) {
+            throw EntityNotFoundException::forId($entity->id, $expectedEntityType);
+        }
     }
 
     /**

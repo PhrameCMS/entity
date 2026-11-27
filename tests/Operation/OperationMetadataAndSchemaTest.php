@@ -20,6 +20,7 @@ use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Operation\EntityOperationSchemas;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
@@ -175,11 +176,21 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ],
             'entity.update' => [
                 'id' => 'string',
+                'entity_type' => 'string',
+                'bundle' => 'string',
                 'fields' => 'object',
                 'log_message' => 'string',
             ],
+            'entity.delete' => [
+                'id' => 'string',
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'force' => 'boolean',
+            ],
             'entity.transition' => [
                 'id' => 'string',
+                'entity_type' => 'string',
+                'bundle' => 'string',
                 'state' => 'string',
                 'log_message' => 'string',
             ],
@@ -225,6 +236,27 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertIsArray($storageProps['settings']);
         self::assertIsString($storageProps['settings']['description']);
         self::assertStringContainsString('target_entity_type', $storageProps['settings']['description']);
+
+        // entity.update, entity.delete, and entity.transition keep entity_type and bundle optional with machine-name pattern.
+        $expectedRequired = [
+            'entity.update' => ['id', 'fields'],
+            'entity.delete' => ['id'],
+            'entity.transition' => ['id', 'state'],
+        ];
+        foreach ($expectedRequired as $scopedOp => $requiredFields) {
+            $meta = $this->registry->get($scopedOp)->metadata();
+            self::assertSame($requiredFields, $meta->inputSchema['required'] ?? null, $scopedOp . ' required properties must not require entity_type or bundle.');
+            $props = $meta->inputSchema['properties'] ?? null;
+            self::assertIsArray($props);
+            foreach (['entity_type', 'bundle'] as $scopeProp) {
+                self::assertIsArray($props[$scopeProp]);
+                self::assertSame(
+                    EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                    $props[$scopeProp]['pattern'] ?? null,
+                    sprintf('%s.%s must declare MACHINE_NAME_PATTERN.', $scopedOp, $scopeProp),
+                );
+            }
+        }
     }
 
     public function testAllOperationResultsMatchOutputSchemasAndRejectInvalidOutputs(): void
@@ -377,6 +409,14 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['entity.update', ['id' => str_repeat('a', 65), 'fields' => []]],
             ['entity.update', ['id' => 'ent_1', 'fields' => 'bad']],
             ['entity.update', ['id' => 'ent_1', 'fields' => [], 'log_message' => 5]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'entity_type' => 'Bad']],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'entity_type' => '']],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'entity_type' => 123]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'entity_type' => null]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'bundle' => 'Bad']],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'bundle' => '']],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'bundle' => 123]],
+            ['entity.update', ['id' => 'ent_1', 'fields' => [], 'bundle' => null]],
             ['entity.update', ['id' => 'ent_1', 'fields' => [], 'extra' => 1]],
 
             // entity.delete
@@ -384,6 +424,14 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['entity.delete', ['id' => '']],
             ['entity.delete', ['id' => str_repeat('a', 65)]],
             ['entity.delete', ['id' => 'ent_1', 'force' => 'yes']],
+            ['entity.delete', ['id' => 'ent_1', 'entity_type' => 'Bad']],
+            ['entity.delete', ['id' => 'ent_1', 'entity_type' => '']],
+            ['entity.delete', ['id' => 'ent_1', 'entity_type' => 123]],
+            ['entity.delete', ['id' => 'ent_1', 'entity_type' => null]],
+            ['entity.delete', ['id' => 'ent_1', 'bundle' => 'Bad']],
+            ['entity.delete', ['id' => 'ent_1', 'bundle' => '']],
+            ['entity.delete', ['id' => 'ent_1', 'bundle' => 123]],
+            ['entity.delete', ['id' => 'ent_1', 'bundle' => null]],
             ['entity.delete', ['id' => 'ent_1', 'extra' => 1]],
 
             // entity.references
@@ -408,6 +456,14 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['entity.transition', ['id' => str_repeat('a', 65), 'state' => 'published']],
             ['entity.transition', ['id' => 'ent_1', 'state' => 'bogus']],
             ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'log_message' => 7]],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'entity_type' => 'Bad']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'entity_type' => '']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'entity_type' => 123]],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'entity_type' => null]],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => 'Bad']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => '']],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => 123]],
+            ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => null]],
             ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'extra' => 1]],
         ];
 
@@ -436,13 +492,15 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertSame($id64, $created64->target);
         $this->bus->execute(new OperationRequest('entity.get', ['id' => $id64], new ExecutionContext($this->actor, 'b-6')));
         $this->bus->execute(new OperationRequest('entity.update', ['id' => $id64, 'fields' => ['title' => 'Boundary2']], new ExecutionContext($this->actor, 'b-7')));
+        $this->bus->execute(new OperationRequest('entity.update', ['id' => $id64, 'entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Boundary3']], new ExecutionContext($this->actor, 'b-7b')));
         $this->bus->execute(new OperationRequest('entity.revisions', ['id' => $id64], new ExecutionContext($this->actor, 'b-8')));
         $this->bus->execute(new OperationRequest('entity.references', ['id' => $id64, 'limit' => 1], new ExecutionContext($this->actor, 'b-8b')));
         $this->bus->execute(new OperationRequest('entity.references', ['id' => $id64, 'limit' => 500], new ExecutionContext($this->actor, 'b-8c')));
         $this->bus->execute(new OperationRequest('entity.transition', ['id' => $id64, 'state' => 'in_review'], new ExecutionContext($this->actor, 'b-9')));
+        $this->bus->execute(new OperationRequest('entity.transition', ['id' => $id64, 'entity_type' => 'node', 'bundle' => 'article', 'state' => 'published'], new ExecutionContext($this->actor, 'b-9b')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 500, 'offset' => 0], new ExecutionContext($this->actor, 'b-10')));
         $this->bus->execute(new OperationRequest('entity.list', ['entity_type' => 'node', 'bundle' => 'article', 'limit' => 1, 'offset' => 0], new ExecutionContext($this->actor, 'b-11')));
-        $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64, 'force' => true], new ExecutionContext($this->actor, 'b-12')));
+        $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id64, 'entity_type' => 'node', 'bundle' => 'article', 'force' => true], new ExecutionContext($this->actor, 'b-12')));
     }
 
     public function testFieldStorageCreateMetadataExposesSortedRegisteredFieldTypeEnum(): void

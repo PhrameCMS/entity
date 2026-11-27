@@ -17,6 +17,7 @@ use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -355,6 +356,174 @@ final class EntityPermissionEnforcementTest extends TestCase
             ['id' => 'page_secret'],
             new ExecutionContext($noPerms, 'ref-perm-5', dryRun: true),
         ));
+    }
+
+    public function testScopedMutationsSucceedWithoutReadPermissionAndNeverLeakCrossBundleExistence(): void
+    {
+        $admin = $this->actor('schema_admin', ['schema.modify', 'schema.read']);
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($admin, 'sc-setup-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'term', 'label' => 'Term'], new ExecutionContext($admin, 'sc-setup-2')));
+
+        $creator = $this->actor('creator', ['entity.node.article.create']);
+        $created = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Scoped Article'], 'state' => 'draft'],
+            new ExecutionContext($creator, 'sc-1'),
+        ));
+        $articleId = (string) $created->target;
+
+        // Update-only actor (NO .read permission) succeeds with matching scope and gets EntityNotFoundException on mismatch.
+        $updateOnly = $this->actor('update_only', ['entity.node.article.update']);
+        $dryUpdate = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Dry']],
+            new ExecutionContext($updateOnly, 'sc-2', dryRun: true),
+        ));
+        self::assertTrue($dryUpdate->dryRun);
+
+        $liveUpdate = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Updated']],
+            new ExecutionContext($updateOnly, 'sc-3'),
+        ));
+        $liveUpdateEntity = $liveUpdate->data['entity'];
+        self::assertIsArray($liveUpdateEntity);
+        $liveUpdateFields = $liveUpdateEntity['fields'];
+        self::assertIsArray($liveUpdateFields);
+        self::assertSame('Updated', $liveUpdateFields['title'] ?? null);
+
+        $dryTransition = $this->bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article', 'state' => 'in_review'],
+            new ExecutionContext($updateOnly, 'sc-4', dryRun: true),
+        ));
+        self::assertTrue($dryTransition->dryRun);
+
+        $liveTransition = $this->bus->execute(new OperationRequest(
+            'entity.transition',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article', 'state' => 'in_review'],
+            new ExecutionContext($updateOnly, 'sc-5'),
+        ));
+        $liveTransitionEntity = $liveTransition->data['entity'];
+        self::assertIsArray($liveTransitionEntity);
+        self::assertSame('in_review', $liveTransitionEntity['state']);
+
+        // Mismatches for update-only actor throw EntityNotFoundException (NOT AuthorizationException) and skip entity RBAC.
+        $this->policyChecks = [];
+        foreach ([
+            ['entity.update', ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'X']], false],
+            ['entity.update', ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'X']], true],
+            ['entity.update', ['id' => $articleId, 'entity_type' => 'taxonomy', 'fields' => ['title' => 'X']], false],
+            ['entity.transition', ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'page', 'state' => 'in_review'], false],
+            ['entity.transition', ['id' => $articleId, 'entity_type' => 'taxonomy', 'state' => 'in_review'], true],
+        ] as $idx => [$op, $input, $dryRun]) {
+            $notFound = false;
+            try {
+                $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($updateOnly, 'sc-mis-' . $idx, dryRun: $dryRun)));
+            } catch (EntityNotFoundException) {
+                $notFound = true;
+            }
+            self::assertTrue($notFound, sprintf('Expected EntityNotFoundException for mismatch case #%d.', $idx));
+        }
+        $this->assertNoEntityScopedPolicyChecks();
+
+        // Delete-only actor (NO .read permission): mismatch throws EntityNotFoundException, match succeeds.
+        $deleteOnly = $this->actor('delete_only', ['entity.node.article.delete']);
+        $this->policyChecks = [];
+        foreach ([
+            [['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'page'], false],
+            [['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'page'], true],
+            [['id' => $articleId, 'entity_type' => 'taxonomy'], false],
+        ] as $idx => [$input, $dryRun]) {
+            $notFound = false;
+            try {
+                $this->bus->execute(new OperationRequest('entity.delete', $input, new ExecutionContext($deleteOnly, 'sc-del-mis-' . $idx, dryRun: $dryRun)));
+            } catch (EntityNotFoundException) {
+                $notFound = true;
+            }
+            self::assertTrue($notFound, sprintf('Expected EntityNotFoundException for delete mismatch #%d.', $idx));
+        }
+        $this->assertNoEntityScopedPolicyChecks();
+
+        $dryDelete = $this->bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($deleteOnly, 'sc-del-dry', dryRun: true),
+        ));
+        self::assertFalse($dryDelete->data['deleted']);
+
+        $liveDelete = $this->bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => $articleId, 'entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($deleteOnly, 'sc-del-live'),
+        ));
+        self::assertTrue($liveDelete->data['deleted']);
+
+        // Cross-bundle existence leak prevention: page_editor cannot discover article existence via AuthorizationException.
+        $created2 = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Hidden Article'], 'state' => 'draft'],
+            new ExecutionContext($creator, 'sc-2b'),
+        ));
+        $article2Id = (string) $created2->target;
+
+        $pageEditor = $this->actor('page_editor', [
+            'entity.node.page.update',
+            'entity.node.page.delete',
+            'entity.node.page.publish',
+        ]);
+        $this->policyChecks = [];
+        foreach ([
+            ['entity.update', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'Leak']], false],
+            ['entity.update', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'Leak']], true],
+            ['entity.delete', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page'], false],
+            ['entity.delete', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page'], true],
+            ['entity.transition', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page', 'state' => 'in_review'], false],
+            ['entity.transition', ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page', 'state' => 'published'], true],
+        ] as $idx => [$op, $input, $dryRun]) {
+            $notFound = false;
+            try {
+                $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($pageEditor, 'sc-leak-' . $idx, dryRun: $dryRun)));
+            } catch (EntityNotFoundException) {
+                $notFound = true;
+            }
+            self::assertTrue($notFound, sprintf('Expected EntityNotFoundException for cross-bundle case #%d.', $idx));
+        }
+        $this->assertNoEntityScopedPolicyChecks();
+
+        // Unprivileged actor ("nobody") also gets EntityNotFoundException on mismatch and AuthorizationException on match.
+        $nobody = $this->actor('nobody', []);
+        $this->policyChecks = [];
+        $notFoundNobody = false;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.update',
+                ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'X']],
+                new ExecutionContext($nobody, 'sc-nobody-mis'),
+            ));
+        } catch (EntityNotFoundException) {
+            $notFoundNobody = true;
+        }
+        self::assertTrue($notFoundNobody);
+        $this->assertNoEntityScopedPolicyChecks();
+
+        $this->expectException(AuthorizationException::class);
+        $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $article2Id, 'entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'X']],
+            new ExecutionContext($nobody, 'sc-nobody-match'),
+        ));
+    }
+
+    private function assertNoEntityScopedPolicyChecks(): void
+    {
+        foreach ($this->policyChecks as $check) {
+            self::assertSame(
+                [],
+                $check['permissions'],
+                'Operation-level entity RBAC must not run on scope mismatch.',
+            );
+        }
     }
 
     /**

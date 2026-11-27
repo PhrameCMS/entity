@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use PhrameCms\Config\ConfigModule;
 use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -15,7 +16,13 @@ use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Event\EntityPostDeleteEvent;
+use PhrameCms\Entity\Event\EntityPostSaveEvent;
+use PhrameCms\Entity\Event\EntityPreDeleteEvent;
+use PhrameCms\Entity\Event\EntityPreSaveEvent;
+use PhrameCms\Entity\Event\EntityTransitionedEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
@@ -26,9 +33,12 @@ use PhrameCms\Entity\Operation\EntityDeleteOperation;
 use PhrameCms\Entity\Operation\EntityListOperation;
 use PhrameCms\Entity\Operation\EntityOperationSchemas;
 use PhrameCms\Entity\Operation\EntityReferencesOperation;
+use PhrameCms\Entity\Operation\EntityTransitionOperation;
 use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
+use PhrameCms\Entity\Operation\EntityUpdateOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
+use PhrameCms\Entity\Workflow\WorkflowState;
 use PHPUnit\Framework\TestCase;
 
 final class EntityOperationsEdgeCasesTest extends TestCase
@@ -822,6 +832,246 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             self::fail('Expected EntityException.');
         } catch (EntityException) {
             $this->addToAssertionCount(1);
+        }
+    }
+
+    public function testScopingConstraintsOnUpdateDeleteAndTransitionLiveAndDryRun(): void
+    {
+        $container = $this->kernel->container();
+        $repository = $container->get(EntityRepositoryInterface::class);
+        self::assertInstanceOf(EntityRepositoryInterface::class, $repository);
+
+        $provider = $container->get(ListenerProvider::class);
+        self::assertInstanceOf(ListenerProvider::class, $provider);
+
+        /** @var list<object> $dispatchedEvents */
+        $dispatchedEvents = [];
+        foreach ([
+            EntityPreSaveEvent::class,
+            EntityPostSaveEvent::class,
+            EntityPreDeleteEvent::class,
+            EntityPostDeleteEvent::class,
+            EntityTransitionedEvent::class,
+        ] as $eventClass) {
+            $provider->addListener($eventClass, static function (object $event) use (&$dispatchedEvents): void {
+                $dispatchedEvents[] = $event;
+            });
+        }
+
+        // Schema setup: node (article, page) + taxonomy (term) + reference from page -> article.
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'sc-s1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'sc-s2')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'page', 'label' => 'Page'], new ExecutionContext($this->actor, 'sc-s3')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'sc-s4')));
+        $this->bus->execute(new OperationRequest('field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'ref_article',
+            'type' => 'entity_reference',
+            'settings' => ['target_entity_type' => 'node', 'target_bundles' => ['article']],
+        ], new ExecutionContext($this->actor, 'sc-s5')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'sc-s6')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'page', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'sc-s7')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'page', 'field_name' => 'ref_article', 'label' => 'Article Ref'], new ExecutionContext($this->actor, 'sc-s8')));
+
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($this->actor, 'sc-s9')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'term', 'label' => 'Term'], new ExecutionContext($this->actor, 'sc-s10')));
+
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_scoped', 'fields' => ['title' => 'Original'], 'state' => 'draft'],
+            new ExecutionContext($this->actor, 'sc-s11'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'page', 'id' => 'page_ref', 'fields' => ['title' => 'Page', 'ref_article' => 'art_scoped']],
+            new ExecutionContext($this->actor, 'sc-s12'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_del', 'fields' => ['title' => 'Disposable']],
+            new ExecutionContext($this->actor, 'sc-s13'),
+        ));
+
+        // Reset event tracker after setup.
+        $dispatchedEvents = [];
+
+        // 1. Missing ID checks: includes expected entity_type when supplied, omits it when omitted.
+        foreach (['entity.update', 'entity.delete', 'entity.transition'] as $op) {
+            $withType = match ($op) {
+                'entity.update' => ['id' => 'missing_scoped', 'entity_type' => 'taxonomy', 'bundle' => 'term', 'fields' => ['title' => 'X']],
+                'entity.transition' => ['id' => 'missing_scoped', 'entity_type' => 'taxonomy', 'state' => 'in_review'],
+                default => ['id' => 'missing_scoped', 'entity_type' => 'taxonomy'],
+            };
+            try {
+                $this->bus->execute(new OperationRequest($op, $withType, new ExecutionContext($this->actor, 'sc-nf-type-' . $op)));
+                self::fail('Expected EntityNotFoundException.');
+            } catch (EntityNotFoundException $e) {
+                self::assertStringContainsString('of type "taxonomy"', $e->getMessage());
+            }
+
+            $withoutType = match ($op) {
+                'entity.update' => ['id' => 'missing_scoped', 'fields' => ['title' => 'X']],
+                'entity.transition' => ['id' => 'missing_scoped', 'state' => 'in_review'],
+                default => ['id' => 'missing_scoped'],
+            };
+            try {
+                $this->bus->execute(new OperationRequest($op, $withoutType, new ExecutionContext($this->actor, 'sc-nf-notype-' . $op)));
+                self::fail('Expected EntityNotFoundException.');
+            } catch (EntityNotFoundException $e) {
+                self::assertSame('Entity "missing_scoped" was not found.', $e->getMessage());
+            }
+        }
+
+        // 2. Scope mismatches on live and dry_run: zero mutations, zero events, no reference/transition leaks.
+        $mismatchCases = [
+            // entity_type mismatch (bundle matching)
+            ['entity.update', ['id' => 'art_scoped', 'entity_type' => 'taxonomy', 'bundle' => 'article', 'fields' => ['title' => 'Hacked']], 'taxonomy'],
+            // entity_type mismatch (bundle omitted)
+            ['entity.update', ['id' => 'art_scoped', 'entity_type' => 'taxonomy', 'fields' => ['title' => 'Hacked']], 'taxonomy'],
+            // bundle mismatch (entity_type matching)
+            ['entity.update', ['id' => 'art_scoped', 'entity_type' => 'node', 'bundle' => 'page', 'fields' => ['title' => 'Hacked']], 'node'],
+            // bundle mismatch (entity_type omitted)
+            ['entity.update', ['id' => 'art_scoped', 'bundle' => 'page', 'fields' => ['title' => 'Hacked']], null],
+
+            // delete on referenced entity: must throw EntityNotFoundException, NOT EntityReferencedException!
+            ['entity.delete', ['id' => 'art_scoped', 'entity_type' => 'taxonomy', 'bundle' => 'article'], 'taxonomy'],
+            ['entity.delete', ['id' => 'art_scoped', 'entity_type' => 'taxonomy'], 'taxonomy'],
+            ['entity.delete', ['id' => 'art_scoped', 'entity_type' => 'node', 'bundle' => 'page'], 'node'],
+            ['entity.delete', ['id' => 'art_scoped', 'bundle' => 'page'], null],
+
+            // transition with invalid draft->draft transition: must throw EntityNotFoundException, NOT InvalidWorkflowTransitionException!
+            ['entity.transition', ['id' => 'art_scoped', 'entity_type' => 'taxonomy', 'bundle' => 'article', 'state' => 'draft'], 'taxonomy'],
+            ['entity.transition', ['id' => 'art_scoped', 'entity_type' => 'taxonomy', 'state' => 'in_review'], 'taxonomy'],
+            ['entity.transition', ['id' => 'art_scoped', 'entity_type' => 'node', 'bundle' => 'page', 'state' => 'draft'], 'node'],
+            ['entity.transition', ['id' => 'art_scoped', 'bundle' => 'page', 'state' => 'in_review'], null],
+        ];
+
+        foreach ($mismatchCases as $idx => [$op, $input, $expectedTypeInMessage]) {
+            foreach ([false, true] as $dryRun) {
+                $threw = false;
+                try {
+                    $this->bus->execute(new OperationRequest($op, $input, new ExecutionContext($this->actor, 'sc-mis-' . $idx . '-' . ($dryRun ? 'd' : 'l'), dryRun: $dryRun)));
+                } catch (EntityNotFoundException $e) {
+                    $threw = true;
+                    if ($expectedTypeInMessage !== null) {
+                        self::assertSame(
+                            sprintf('Entity "art_scoped" of type "%s" was not found.', $expectedTypeInMessage),
+                            $e->getMessage(),
+                        );
+                    } else {
+                        self::assertSame('Entity "art_scoped" was not found.', $e->getMessage());
+                    }
+                    self::assertStringNotContainsString('article', $e->getMessage());
+                }
+                self::assertTrue($threw, sprintf('Expected EntityNotFoundException for mismatch case #%d (dryRun=%s).', $idx, $dryRun ? 'true' : 'false'));
+            }
+        }
+
+        // Verify zero mutations and zero lifecycle events dispatched across all mismatch calls.
+        self::assertSame([], $dispatchedEvents);
+        $unchanged = $repository->findById('art_scoped');
+        self::assertNotNull($unchanged);
+        self::assertSame('Original', $unchanged->fields['title'] ?? null);
+        self::assertSame(WorkflowState::Draft, $unchanged->state);
+        self::assertCount(1, $repository->revisions('art_scoped'));
+
+        // 3. Matching scope combinations (both, entity_type-only, bundle-only, omitted) succeed in dry_run & live.
+        $updateScopes = [
+            ['entity_type' => 'node', 'bundle' => 'article'],
+            ['entity_type' => 'node'],
+            ['bundle' => 'article'],
+            [],
+        ];
+        foreach ($updateScopes as $idx => $scope) {
+            $dry = $this->bus->execute(new OperationRequest(
+                'entity.update',
+                array_merge(['id' => 'art_scoped', 'fields' => ['title' => 'Dry-' . $idx]], $scope),
+                new ExecutionContext($this->actor, 'sc-upd-dry-' . $idx, dryRun: true),
+            ));
+            self::assertTrue($dry->dryRun);
+            $afterDry = self::requireMap($dry->data['entity']);
+            self::assertSame('Dry-' . $idx, self::requireMap($afterDry['fields'])['title']);
+
+            $live = $this->bus->execute(new OperationRequest(
+                'entity.update',
+                array_merge(['id' => 'art_scoped', 'fields' => ['title' => 'Live-' . $idx]], $scope),
+                new ExecutionContext($this->actor, 'sc-upd-live-' . $idx),
+            ));
+            self::assertFalse($live->dryRun);
+            $afterLive = self::requireMap($live->data['entity']);
+            self::assertSame('Live-' . $idx, self::requireMap($afterLive['fields'])['title']);
+        }
+        self::assertCount(5, $repository->revisions('art_scoped'));
+
+        $transitionSteps = [
+            [['entity_type' => 'node', 'bundle' => 'article'], 'in_review'],
+            [['entity_type' => 'node'], 'published'],
+            [['bundle' => 'article'], 'archived'],
+            [[], 'draft'],
+        ];
+        foreach ($transitionSteps as $idx => [$scope, $targetState]) {
+            $dry = $this->bus->execute(new OperationRequest(
+                'entity.transition',
+                array_merge(['id' => 'art_scoped', 'state' => $targetState], $scope),
+                new ExecutionContext($this->actor, 'sc-tr-dry-' . $idx, dryRun: true),
+            ));
+            self::assertSame($targetState, self::requireMap($dry->data['entity'])['state']);
+
+            $live = $this->bus->execute(new OperationRequest(
+                'entity.transition',
+                array_merge(['id' => 'art_scoped', 'state' => $targetState], $scope),
+                new ExecutionContext($this->actor, 'sc-tr-live-' . $idx),
+            ));
+            self::assertSame($targetState, self::requireMap($live->data['entity'])['state']);
+        }
+
+        // Delete dry_run with matching entity_type + bundle, entity_type-only, bundle-only, then live delete.
+        foreach ([
+            ['entity_type' => 'node', 'bundle' => 'article'],
+            ['entity_type' => 'node'],
+            ['bundle' => 'article'],
+        ] as $idx => $scope) {
+            $dryDel = $this->bus->execute(new OperationRequest(
+                'entity.delete',
+                array_merge(['id' => 'art_del'], $scope),
+                new ExecutionContext($this->actor, 'sc-del-dry-' . $idx, dryRun: true),
+            ));
+            self::assertFalse($dryDel->data['deleted']);
+            self::assertNotNull($repository->findById('art_del'));
+        }
+        $liveDel = $this->bus->execute(new OperationRequest(
+            'entity.delete',
+            ['id' => 'art_del', 'entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($this->actor, 'sc-del-live'),
+        ));
+        self::assertTrue($liveDel->data['deleted']);
+        self::assertNull($repository->findById('art_del'));
+
+        // 4. Direct execute() guards reject non-string (null / int) entity_type and bundle.
+        $updateOp = $container->get(EntityUpdateOperation::class);
+        self::assertInstanceOf(EntityUpdateOperation::class, $updateOp);
+        $deleteOp = $container->get(EntityDeleteOperation::class);
+        self::assertInstanceOf(EntityDeleteOperation::class, $deleteOp);
+        $transitionOp = $container->get(EntityTransitionOperation::class);
+        self::assertInstanceOf(EntityTransitionOperation::class, $transitionOp);
+
+        foreach (['entity_type', 'bundle'] as $scopeKey) {
+            foreach ([null, 123] as $badValue) {
+                foreach ([
+                    [$updateOp, ['id' => 'art_scoped', 'fields' => ['title' => 'X'], $scopeKey => $badValue]],
+                    [$deleteOp, ['id' => 'art_scoped', $scopeKey => $badValue]],
+                    [$transitionOp, ['id' => 'art_scoped', 'state' => 'in_review', $scopeKey => $badValue]],
+                ] as [$opInstance, $badInput]) {
+                    $threwDirect = false;
+                    try {
+                        $opInstance->execute($badInput, new ExecutionContext($this->actor, 'sc-direct', dryRun: true));
+                    } catch (EntityException $e) {
+                        $threwDirect = true;
+                        self::assertStringContainsString($scopeKey, $e->getMessage());
+                    }
+                    self::assertTrue($threwDirect);
+                }
+            }
         }
     }
 
