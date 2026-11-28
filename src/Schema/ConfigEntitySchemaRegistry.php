@@ -545,6 +545,289 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
     }
 
     /**
+     * Atomically validates and applies an additive batch of entity types, bundles,
+     * field storages, and field instances in a single ConfigManager::import() batch.
+     *
+     * @param list<EntityTypeDefinition>    $entityTypes
+     * @param list<BundleDefinition>        $bundles
+     * @param list<FieldStorageDefinition>  $fieldStorages
+     * @param list<FieldInstanceDefinition> $fieldInstances
+     *
+     * @throws EntityException
+     * @throws SchemaConflictException
+     * @throws UnknownFieldTypeException
+     */
+    public function applySchemaBatch(
+        array $entityTypes = [],
+        array $bundles = [],
+        array $fieldStorages = [],
+        array $fieldInstances = [],
+        ?string $actorId = null,
+        bool $dryRun = false,
+    ): SchemaApplyResult {
+        /** @var array<string, EntityTypeDefinition> $incomingEntityTypes */
+        $incomingEntityTypes = [];
+        foreach ($entityTypes as $entityType) {
+            if (isset($incomingEntityTypes[$entityType->id])) {
+                throw new SchemaConflictException(sprintf(
+                    'Duplicate entity type "%s" in schema.apply batch.',
+                    $entityType->id,
+                ));
+            }
+            $incomingEntityTypes[$entityType->id] = $entityType;
+        }
+
+        /** @var array<string, BundleDefinition> $incomingBundles */
+        $incomingBundles = [];
+        foreach ($bundles as $bundle) {
+            $bundleKey = $bundle->entityType . '.' . $bundle->id;
+            if (isset($incomingBundles[$bundleKey])) {
+                throw new SchemaConflictException(sprintf(
+                    'Duplicate bundle "%s" in schema.apply batch.',
+                    $bundleKey,
+                ));
+            }
+            $incomingBundles[$bundleKey] = $bundle;
+        }
+
+        /** @var array<string, FieldStorageDefinition> $incomingStorages */
+        $incomingStorages = [];
+        foreach ($fieldStorages as $storage) {
+            $storageKey = $storage->entityType . '.' . $storage->name;
+            if (isset($incomingStorages[$storageKey])) {
+                throw new SchemaConflictException(sprintf(
+                    'Duplicate field storage "%s" in schema.apply batch.',
+                    $storageKey,
+                ));
+            }
+            $incomingStorages[$storageKey] = $storage;
+        }
+
+        /** @var array<string, FieldInstanceDefinition> $incomingInstances */
+        $incomingInstances = [];
+        foreach ($fieldInstances as $instance) {
+            $instanceKey = $instance->entityType . '.' . $instance->bundle . '.' . $instance->fieldName;
+            if (isset($incomingInstances[$instanceKey])) {
+                throw new SchemaConflictException(sprintf(
+                    'Duplicate field instance "%s" in schema.apply batch.',
+                    $instanceKey,
+                ));
+            }
+            $incomingInstances[$instanceKey] = $instance;
+        }
+
+        /** @var array<string, EntityTypeDefinition> $existingEntityTypes */
+        $existingEntityTypes = [];
+        foreach ($this->listEntityTypes() as $existingType) {
+            $existingEntityTypes[$existingType->id] = $existingType;
+        }
+
+        /** @var array<string, BundleDefinition> $existingBundles */
+        $existingBundles = [];
+        foreach ($this->listBundles() as $existingBundle) {
+            $existingBundles[$existingBundle->entityType . '.' . $existingBundle->id] = $existingBundle;
+        }
+
+        /** @var array<string, FieldStorageDefinition> $existingStorages */
+        $existingStorages = [];
+        foreach ($this->listFieldStorages() as $existingStorage) {
+            $existingStorages[$existingStorage->entityType . '.' . $existingStorage->name] = $existingStorage;
+        }
+
+        /** @var array<string, FieldInstanceDefinition> $existingInstances */
+        $existingInstances = [];
+        foreach ($this->configManager->readAll(FieldInstanceConfigSchemaProvider::PREFIX) as $configName => $data) {
+            $existingInstance = self::hydrateFieldInstance($configName, $data);
+            $existingInstances[$existingInstance->entityType . '.' . $existingInstance->bundle . '.' . $existingInstance->fieldName] = $existingInstance;
+        }
+
+        $mergedEntityTypes = array_merge($existingEntityTypes, $incomingEntityTypes);
+        $mergedBundles = array_merge($existingBundles, $incomingBundles);
+        $mergedStorages = array_merge($existingStorages, $incomingStorages);
+
+        foreach ($incomingBundles as $bundle) {
+            if (!isset($mergedEntityTypes[$bundle->entityType])) {
+                throw new SchemaConflictException(sprintf(
+                    'Cannot save bundle "%s.%s": parent entity type "%s" does not exist.',
+                    $bundle->entityType,
+                    $bundle->id,
+                    $bundle->entityType,
+                ));
+            }
+        }
+
+        foreach ($incomingStorages as $storageKey => $storage) {
+            if (!isset($mergedEntityTypes[$storage->entityType])) {
+                throw new SchemaConflictException(sprintf(
+                    'Cannot save field storage "%s.%s": parent entity type "%s" does not exist.',
+                    $storage->entityType,
+                    $storage->name,
+                    $storage->entityType,
+                ));
+            }
+
+            if (!$this->fieldTypeRegistry->has($storage->type)) {
+                throw UnknownFieldTypeException::forType(
+                    $storage->type,
+                    availableTypes: array_keys($this->fieldTypeRegistry->all()),
+                );
+            }
+
+            $existingStorage = $existingStorages[$storageKey] ?? null;
+            if ($existingStorage !== null && $existingStorage->type !== $storage->type) {
+                $attachedBundles = self::attachedBundlesForStorage($existingInstances, $storage->entityType, $storage->name);
+                if ($attachedBundles !== []) {
+                    throw new SchemaConflictException(sprintf(
+                        'Cannot change field storage "%s.%s" type from "%s" to "%s" while attached to bundles (%s).',
+                        $storage->entityType,
+                        $storage->name,
+                        $existingStorage->type,
+                        $storage->type,
+                        implode(', ', $attachedBundles),
+                    ));
+                }
+            }
+
+            $fieldType = $this->fieldTypeRegistry->get($storage->type);
+            if ($fieldType instanceof StringFieldType) {
+                $fieldType->jsonSchema(
+                    $storage,
+                    new FieldInstanceDefinition($storage->entityType, 'validation', $storage->name, $storage->name),
+                );
+            }
+
+            foreach ($existingInstances as $instanceKey => $existingInstance) {
+                if (
+                    isset($incomingInstances[$instanceKey])
+                    || $existingInstance->entityType !== $storage->entityType
+                    || $existingInstance->fieldName !== $storage->name
+                ) {
+                    continue;
+                }
+
+                $fieldType->jsonSchema($storage, $existingInstance);
+            }
+        }
+
+        foreach ($incomingInstances as $instance) {
+            $bundleKey = $instance->entityType . '.' . $instance->bundle;
+            if (!isset($mergedBundles[$bundleKey])) {
+                throw new SchemaConflictException(sprintf(
+                    'Cannot attach field instance "%s.%s.%s": bundle "%s.%s" does not exist.',
+                    $instance->entityType,
+                    $instance->bundle,
+                    $instance->fieldName,
+                    $instance->entityType,
+                    $instance->bundle,
+                ));
+            }
+
+            $storageKey = $instance->entityType . '.' . $instance->fieldName;
+            $storage = $mergedStorages[$storageKey] ?? null;
+            if ($storage === null) {
+                throw new SchemaConflictException(sprintf(
+                    'Cannot attach field instance "%s.%s.%s": field storage "%s.%s" does not exist.',
+                    $instance->entityType,
+                    $instance->bundle,
+                    $instance->fieldName,
+                    $instance->entityType,
+                    $instance->fieldName,
+                ));
+            }
+
+            $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $instance);
+        }
+
+        /** @var array<string, array<string, mixed>> $configs */
+        $configs = [];
+
+        foreach ($incomingEntityTypes as $entityType) {
+            $configs[self::entityTypeConfigName($entityType->id)] = $entityType->toArray();
+        }
+
+        foreach ($incomingBundles as $bundle) {
+            $configs[self::bundleConfigName($bundle->entityType, $bundle->id)] = $bundle->toArray();
+        }
+
+        foreach ($incomingStorages as $storage) {
+            $configs[self::fieldStorageConfigName($storage->entityType, $storage->name)] = $storage->toArray();
+        }
+
+        foreach ($incomingInstances as $instance) {
+            $configs[self::fieldInstanceConfigName($instance->entityType, $instance->bundle, $instance->fieldName)] = $instance->toArray();
+        }
+
+        try {
+            $mutation = $this->configManager->import(
+                configs: $configs,
+                actorId: $actorId ?? $this->actorId,
+                dryRun: $dryRun,
+                deleteMissing: false,
+                reason: 'schema.apply',
+            );
+        } catch (ConfigException $e) {
+            throw new EntityException(
+                sprintf('Failed to apply schema batch: %s', $e->getMessage()),
+                (int) $e->getCode(),
+                $e,
+            );
+        }
+
+        $created = [];
+        $changedNames = [];
+        foreach ($mutation->diff->created as $change) {
+            $created[] = $change->name;
+            $changedNames[$change->name] = true;
+        }
+
+        $updated = [];
+        foreach ($mutation->diff->updated as $change) {
+            $updated[] = $change->name;
+            $changedNames[$change->name] = true;
+        }
+
+        $unchanged = [];
+        foreach (array_keys($configs) as $configName) {
+            if (!isset($changedNames[$configName])) {
+                $unchanged[] = $configName;
+            }
+        }
+
+        sort($unchanged, SORT_STRING);
+
+        return new SchemaApplyResult(
+            mutation: $mutation,
+            entityTypeCount: count($incomingEntityTypes),
+            bundleCount: count($incomingBundles),
+            fieldStorageCount: count($incomingStorages),
+            fieldInstanceCount: count($incomingInstances),
+            created: $created,
+            updated: $updated,
+            unchanged: $unchanged,
+        );
+    }
+
+    /**
+     * @param array<string, FieldInstanceDefinition> $instances
+     *
+     * @return list<string>
+     */
+    private static function attachedBundlesForStorage(array $instances, string $entityType, string $fieldName): array
+    {
+        $bundles = [];
+
+        foreach ($instances as $instance) {
+            if ($instance->entityType === $entityType && $instance->fieldName === $fieldName) {
+                $bundles[] = $instance->bundle;
+            }
+        }
+
+        sort($bundles, SORT_STRING);
+
+        return $bundles;
+    }
+
+    /**
      * @return list<string>
      *
      * @throws EntityException

@@ -1,0 +1,1322 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Tests\Operation;
+
+use DateTimeZone;
+use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\ConfigDiffer;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\ConfigModule;
+use PhrameCms\Config\Contract\ConfigStorageInterface;
+use PhrameCms\Config\Event\ConfigChangedEvent;
+use PhrameCms\Config\Exception\ConfigException;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\AuditLoggerInterface;
+use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\EventSubscriberInterface;
+use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Event\EventDispatcher;
+use PhrameCms\Core\Event\EventSubscription;
+use PhrameCms\Core\Event\ListenerProvider;
+use PhrameCms\Core\Exception\AuthorizationException;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Operation\SchemaApplyOperation;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Workflow\WorkflowState;
+use Psr\Container\ContainerInterface;
+
+final class SchemaApplyOperationTest extends TestCase
+{
+    public function testHappyPathScaffoldsFullContentModelAtomicallyWithSingleSnapshotEventAndAuditRecord(): void
+    {
+        [$kernel, $bus, $configManager, $auditLogger, $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify', 'schema.read']);
+
+        $payload = $this->blogScaffoldPayload();
+
+        $result = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $payload,
+            context: new ExecutionContext($actor, 'apply-1'),
+        ));
+
+        self::assertFalse($result->dryRun);
+        self::assertSame('schema', $result->target);
+        self::assertNotNull($result->beforeHash);
+        self::assertNotNull($result->afterHash);
+        self::assertNotSame($result->beforeHash, $result->afterHash);
+        self::assertTrue($result->data['changed']);
+
+        $snapshotId = $result->data['snapshot_id'];
+        self::assertIsString($snapshotId);
+        self::assertNotSame('', $snapshotId);
+
+        $summary = self::requireMap($result->data['summary']);
+        self::assertSame(2, $summary['entity_types']);
+        self::assertSame(3, $summary['bundles']);
+        self::assertSame(5, $summary['field_storages']);
+        self::assertSame(6, $summary['field_instances']);
+        self::assertSame($this->expectedBlogCreatedKeys(), $summary['created']);
+        self::assertSame([], $summary['updated']);
+        self::assertSame([], $summary['unchanged']);
+
+        $diff = self::requireMap($result->data['diff']);
+        self::assertSame($diff, $result->diff);
+        $added = self::requireList($diff['added']);
+        self::assertCount(count($this->expectedBlogCreatedKeys()), $added);
+        self::assertSame([], $diff['modified']);
+        self::assertSame([], $diff['removed']);
+
+        // Exactly 1 ConfigSnapshot created with actorId and reason 'schema.apply'.
+        $snapshots = $configManager->snapshots();
+        self::assertCount(1, $snapshots);
+        self::assertSame($snapshotId, $snapshots[0]->id);
+        self::assertSame('architect', $snapshots[0]->actorId);
+        self::assertSame('schema.apply', $snapshots[0]->reason);
+
+        // Exactly 1 ConfigChangedEvent fired.
+        self::assertCount(1, $configEvents->events);
+        self::assertSame('import', $configEvents->events[0]->operation);
+        self::assertSame('architect', $configEvents->events[0]->actorId);
+        self::assertSame($snapshotId, $configEvents->events[0]->snapshotId);
+
+        // Exactly 1 OperationBus AuditRecord emitted.
+        $auditRecords = $auditLogger->all();
+        self::assertCount(1, $auditRecords);
+        self::assertSame('schema.apply', $auditRecords[0]->operation);
+        self::assertSame('schema', $auditRecords[0]->target);
+        self::assertFalse($auditRecords[0]->dryRun);
+
+        // BundleSchemaCompiler::compile() succeeds immediately for all scaffolded bundles.
+        $compiler = $kernel->container()->get(BundleSchemaCompilerInterface::class);
+        self::assertInstanceOf(BundleSchemaCompilerInterface::class, $compiler);
+
+        $categorySchema = $compiler->compile('taxonomy', 'category');
+        self::assertSame('Category', $categorySchema['title']);
+        self::assertSame(['name', 'slug'], $categorySchema['required']);
+
+        $articleSchema = $compiler->compile('content', 'article');
+        self::assertSame('Article', $articleSchema['title']);
+        self::assertSame('{title}', $articleSchema['x-phrame-label-template']);
+        self::assertSame(['title'], $articleSchema['required']);
+        $articleProps = self::requireMap($articleSchema['properties']);
+        self::assertArrayHasKey('title', $articleProps);
+        self::assertArrayHasKey('body', $articleProps);
+        self::assertArrayHasKey('categories', $articleProps);
+
+        $pageSchema = $compiler->compile('content', 'page');
+        self::assertSame('Page', $pageSchema['title']);
+        self::assertSame(['title'], $pageSchema['required']);
+        $pageProps = self::requireMap($pageSchema['properties']);
+        self::assertArrayHasKey('title', $pageProps);
+        self::assertArrayNotHasKey('categories', $pageProps);
+
+        // Entity creation works immediately against the compiled schema (including entity_reference).
+        $editor = $this->actor('editor', [
+            'entity.taxonomy.category.create',
+            'entity.content.article.create',
+        ]);
+        $cat = $bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'taxonomy',
+                'bundle' => 'category',
+                'id' => 'cat_php',
+                'fields' => ['name' => 'PHP', 'slug' => 'php'],
+            ],
+            new ExecutionContext($editor, 'create-cat'),
+        ));
+        self::assertSame('cat_php', $cat->target);
+
+        $article = $bus->execute(new OperationRequest(
+            'entity.create',
+            [
+                'entity_type' => 'content',
+                'bundle' => 'article',
+                'fields' => ['title' => 'Atomic Schemas', 'body' => 'Hello!', 'categories' => ['cat_php']],
+            ],
+            new ExecutionContext($editor, 'create-art'),
+        ));
+        $articleRecord = self::requireMap($article->data['entity']);
+        self::assertSame('Atomic Schemas', $articleRecord['displayLabel']);
+    }
+
+    public function testIdempotentReplayAndEmptyPayloadAreNoOpsWithoutSnapshots(): void
+    {
+        [, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+
+        // Empty payload {} is a clean no-op with zero snapshots/events.
+        $emptyResult = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [],
+            context: new ExecutionContext($actor, 'empty-1'),
+        ));
+        self::assertFalse($emptyResult->data['changed']);
+        self::assertNull($emptyResult->data['snapshot_id']);
+        self::assertSame($emptyResult->beforeHash, $emptyResult->afterHash);
+        self::assertSame([
+            'entity_types' => 0,
+            'bundles' => 0,
+            'field_storages' => 0,
+            'field_instances' => 0,
+            'created' => [],
+            'updated' => [],
+            'unchanged' => [],
+        ], $emptyResult->data['summary']);
+        self::assertSame(['added' => [], 'modified' => [], 'removed' => []], $emptyResult->data['diff']);
+        self::assertCount(0, $configManager->snapshots());
+        self::assertCount(0, $configEvents->events);
+
+        // Apply full scaffold once.
+        $payload = $this->blogScaffoldPayload();
+        $first = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $payload,
+            context: new ExecutionContext($actor, 'idem-1'),
+        ));
+        self::assertTrue($first->data['changed']);
+        self::assertIsString($first->data['snapshot_id']);
+        self::assertCount(1, $configManager->snapshots());
+        self::assertCount(1, $configEvents->events);
+
+        // Replay exact same payload -> changed: false, snapshot_id: null, zero new snapshots or events.
+        $second = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $payload,
+            context: new ExecutionContext($actor, 'idem-2'),
+        ));
+        self::assertFalse($second->data['changed']);
+        self::assertNull($second->data['snapshot_id']);
+        self::assertSame($second->beforeHash, $second->afterHash);
+        self::assertSame(['added' => [], 'modified' => [], 'removed' => []], $second->data['diff']);
+
+        $summary = self::requireMap($second->data['summary']);
+        self::assertSame(2, $summary['entity_types']);
+        self::assertSame(3, $summary['bundles']);
+        self::assertSame(5, $summary['field_storages']);
+        self::assertSame(6, $summary['field_instances']);
+        self::assertSame([], $summary['created']);
+        self::assertSame([], $summary['updated']);
+        self::assertSame($this->expectedBlogCreatedKeys(), $summary['unchanged']);
+
+        self::assertCount(1, $configManager->snapshots());
+        self::assertCount(1, $configEvents->events);
+    }
+
+    public function testAdditiveUpdatePreservesOmittedObjectsAndOmittedProperties(): void
+    {
+        [$kernel, $bus, $configManager] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $this->blogScaffoldPayload(),
+            context: new ExecutionContext($actor, 'add-1'),
+        ));
+
+        // Second apply:
+        // - updates article bundle label ONLY (must preserve description, default_state, label_template)
+        // - adds a new 'featured' boolean field on content + attaches to article
+        // - attaches existing 'body' storage (which has settings format=markdown) to 'page' WITHOUT re-passing settings (must preserve storage settings!)
+        // - re-declares entity type 'content' identically (unchanged)
+        // - completely omits 'taxonomy', 'category', 'name', 'slug', 'title', 'categories' (all must remain intact)
+        $updateResult = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [
+                    ['id' => 'content', 'label' => 'Content'],
+                ],
+                'bundles' => [
+                    ['entity_type' => 'content', 'id' => 'article', 'label' => 'Editorial Article'],
+                ],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'body',
+                        'type' => 'text',
+                        'instances' => [
+                            ['bundle' => 'page', 'label' => 'Page Body'],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'featured',
+                        'type' => 'boolean',
+                        'instances' => [
+                            [
+                                'bundle' => 'article',
+                                'label' => 'Featured',
+                                'default_value' => false,
+                                'api_visible' => true,
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'add-2'),
+        ));
+
+        self::assertTrue($updateResult->data['changed']);
+        self::assertIsString($updateResult->data['snapshot_id']);
+        self::assertCount(2, $configManager->snapshots());
+
+        $summary = self::requireMap($updateResult->data['summary']);
+        self::assertSame(1, $summary['entity_types']);
+        self::assertSame(1, $summary['bundles']);
+        self::assertSame(2, $summary['field_storages']);
+        self::assertSame(2, $summary['field_instances']);
+        self::assertSame([
+            'field.instance.content.article.featured',
+            'field.instance.content.page.body',
+            'field.storage.content.featured',
+        ], $summary['created']);
+        self::assertSame([
+            'entity.bundle.content.article',
+        ], $summary['updated']);
+        self::assertSame([
+            'entity.type.content',
+            'field.storage.content.body',
+        ], $summary['unchanged']);
+
+        $diff = self::requireMap($updateResult->data['diff']);
+        self::assertCount(3, self::requireList($diff['added']));
+        self::assertCount(1, self::requireList($diff['modified']));
+        self::assertSame([], $diff['removed']);
+
+        // Verify omitted properties on updated bundle were preserved.
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+
+        $article = $registry->getBundle('content', 'article');
+        self::assertNotNull($article);
+        self::assertSame('Editorial Article', $article->label);
+        self::assertSame('Editorial articles', $article->description);
+        self::assertSame(WorkflowState::InReview, $article->defaultState);
+        self::assertSame('{title}', $article->labelTemplate);
+
+        // Verify omitted storage settings on 'content.body' were preserved.
+        $bodyStorage = $registry->getFieldStorage('content', 'body');
+        self::assertNotNull($bodyStorage);
+        self::assertSame(['format' => 'markdown'], $bodyStorage->settings);
+
+        // Verify all omitted types, bundles, storages, and instances remain completely intact.
+        self::assertNotNull($registry->getEntityType('taxonomy'));
+        self::assertNotNull($registry->getBundle('taxonomy', 'category'));
+        self::assertNotNull($registry->getBundle('content', 'page'));
+        self::assertNotNull($registry->getFieldStorage('taxonomy', 'name'));
+        self::assertNotNull($registry->getFieldStorage('taxonomy', 'slug'));
+        self::assertNotNull($registry->getFieldStorage('content', 'title'));
+        self::assertNotNull($registry->getFieldStorage('content', 'categories'));
+        self::assertNotNull($registry->getFieldInstance('content', 'article', 'title'));
+        self::assertNotNull($registry->getFieldInstance('content', 'article', 'categories'));
+        self::assertNotNull($registry->getFieldInstance('content', 'page', 'body'));
+
+        // Explicit updates & explicit null clears work on entity types, bundles, storages, and instances.
+        $explicitUpdate = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [
+                    [
+                        'id' => 'content',
+                        'label' => 'Content',
+                        'description' => 'Updated content type',
+                        'revisionable' => false,
+                        'translatable' => true,
+                    ],
+                ],
+                'bundles' => [
+                    [
+                        'entity_type' => 'content',
+                        'id' => 'article',
+                        'label' => 'Editorial Article',
+                        'description' => 'Updated desc',
+                        'default_state' => 'draft',
+                        'label_template' => null,
+                    ],
+                ],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'featured',
+                        'type' => 'boolean',
+                        'instances' => [
+                            [
+                                'bundle' => 'article',
+                                'label' => 'Is Featured',
+                                'description' => 'Pin to homepage',
+                                'required' => true,
+                                'default_value' => null,
+                                'constraints' => [],
+                                'api_visible' => false,
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'add-3'),
+        ));
+        self::assertTrue($explicitUpdate->data['changed']);
+
+        $updatedContentType = $registry->getEntityType('content');
+        self::assertNotNull($updatedContentType);
+        self::assertSame('Updated content type', $updatedContentType->description);
+        self::assertFalse($updatedContentType->revisionable);
+        self::assertTrue($updatedContentType->translatable);
+
+        $clearedBundle = $registry->getBundle('content', 'article');
+        self::assertNotNull($clearedBundle);
+        self::assertSame('Updated desc', $clearedBundle->description);
+        self::assertSame(WorkflowState::Draft, $clearedBundle->defaultState);
+        self::assertNull($clearedBundle->labelTemplate);
+
+        $updatedInstance = $registry->getFieldInstance('content', 'article', 'featured');
+        self::assertNotNull($updatedInstance);
+        self::assertSame('Is Featured', $updatedInstance->label);
+        self::assertSame('Pin to homepage', $updatedInstance->description);
+        self::assertTrue($updatedInstance->required);
+        self::assertNull($updatedInstance->defaultValue);
+        self::assertFalse($updatedInstance->apiVisible);
+    }
+
+    public function testDryRunPreviewsAccurateDiffWithoutWritingOrCreatingSnapshots(): void
+    {
+        [$kernel, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $payload = $this->blogScaffoldPayload();
+
+        $dryRun = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $payload,
+            context: new ExecutionContext($actor, 'dry-1', dryRun: true),
+        ));
+
+        self::assertTrue($dryRun->dryRun);
+        self::assertTrue($dryRun->data['changed']);
+        self::assertNull($dryRun->data['snapshot_id']);
+        self::assertNotSame($dryRun->beforeHash, $dryRun->afterHash);
+
+        $summary = self::requireMap($dryRun->data['summary']);
+        self::assertSame(2, $summary['entity_types']);
+        self::assertSame(3, $summary['bundles']);
+        self::assertSame(5, $summary['field_storages']);
+        self::assertSame(6, $summary['field_instances']);
+        self::assertSame($this->expectedBlogCreatedKeys(), $summary['created']);
+        self::assertSame([], $summary['updated']);
+        self::assertSame([], $summary['unchanged']);
+
+        $diff = self::requireMap($dryRun->data['diff']);
+        self::assertCount(count($this->expectedBlogCreatedKeys()), self::requireList($diff['added']));
+        self::assertSame([], $diff['modified']);
+        self::assertSame([], $diff['removed']);
+
+        // Zero DB/config mutations, zero snapshots, zero ConfigChangedEvents.
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listBundles());
+        self::assertSame([], $registry->listFieldStorages());
+        self::assertCount(0, $configManager->snapshots());
+        self::assertCount(0, $configEvents->events);
+
+        // Apply live, then dry-run an update to verify updated + unchanged preview without modifying stored config.
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $payload,
+            context: new ExecutionContext($actor, 'dry-2'),
+        ));
+        self::assertCount(1, $configManager->snapshots());
+
+        $dryUpdate = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Preview Label']],
+            ],
+            context: new ExecutionContext($actor, 'dry-3', dryRun: true),
+        ));
+
+        self::assertTrue($dryUpdate->dryRun);
+        self::assertTrue($dryUpdate->data['changed']);
+        self::assertNull($dryUpdate->data['snapshot_id']);
+        $dryUpdateSummary = self::requireMap($dryUpdate->data['summary']);
+        self::assertSame([], $dryUpdateSummary['created']);
+        self::assertSame(['entity.bundle.content.article'], $dryUpdateSummary['updated']);
+        self::assertSame(['entity.type.content'], $dryUpdateSummary['unchanged']);
+
+        // Live bundle label must remain untouched and still only 1 snapshot.
+        self::assertSame('Article', $registry->getBundle('content', 'article')?->label);
+        self::assertCount(1, $configManager->snapshots());
+    }
+
+    public function testAtomicFailureLeavesZeroPartialWritesAndZeroSnapshots(): void
+    {
+        [$kernel, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $registry = $kernel->container()->get(ConfigEntitySchemaRegistry::class);
+        self::assertInstanceOf(ConfigEntitySchemaRegistry::class, $registry);
+
+        // 1. Valid entity_types + bundles followed by unknown field type -> fails atomically with UnknownFieldTypeException.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [
+                        ['id' => 'content', 'label' => 'Content'],
+                    ],
+                    'bundles' => [
+                        ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+                    ],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'bad_field',
+                            'type' => 'unknown_type',
+                            'instances' => [
+                                ['bundle' => 'article', 'label' => 'Bad Field'],
+                            ],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-unknown'),
+            ));
+            self::fail('Expected UnknownFieldTypeException.');
+        } catch (UnknownFieldTypeException $e) {
+            self::assertStringContainsString('unknown_type', $e->getMessage());
+            self::assertStringContainsString('Available field types:', $e->getMessage());
+        }
+
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listBundles());
+        self::assertSame([], $registry->listFieldStorages());
+        self::assertCount(0, $configManager->snapshots());
+        self::assertCount(0, $configEvents->events);
+
+        // 2. Missing parent entity type for bundle -> fails atomically.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'bundles' => [['entity_type' => 'missing_type', 'id' => 'article', 'label' => 'Article']],
+                ],
+                context: new ExecutionContext($actor, 'fail-missing-bundle-parent'),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing_type', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 3. Missing parent entity type for field storage -> fails atomically.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'fields' => [['entity_type' => 'missing_type', 'name' => 'title', 'type' => 'string']],
+                ],
+                context: new ExecutionContext($actor, 'fail-missing-storage-parent'),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing_type', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 4. Missing target bundle for field instance -> fails atomically.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'title',
+                            'type' => 'string',
+                            'instances' => [['bundle' => 'missing_bundle', 'label' => 'Title']],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-missing-bundle'),
+            ));
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing_bundle', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 5. Missing target field storage for field instance (via direct applySchemaBatch) -> fails atomically.
+        try {
+            $registry->applySchemaBatch(
+                entityTypes: [new EntityTypeDefinition('content', 'Content')],
+                bundles: [new BundleDefinition('content', 'article', 'Article')],
+                fieldInstances: [new FieldInstanceDefinition('content', 'article', 'missing_field', 'Missing')],
+                actorId: 'architect',
+            );
+            self::fail('Expected SchemaConflictException.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('missing_field', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 6. Malformed StringFieldType regex pattern on storage -> fails atomically with EntityException.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'code',
+                            'type' => 'string',
+                            'settings' => ['pattern' => '[unclosed'],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-bad-regex'),
+            ));
+            self::fail('Expected EntityException for invalid regex.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('[unclosed', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 7. Invalid entity_reference missing target_entity_type on instance -> fails atomically.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'ref',
+                            'type' => 'entity_reference',
+                            'instances' => [['bundle' => 'article', 'label' => 'Ref']],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-bad-ref'),
+            ));
+            self::fail('Expected EntityException for missing target_entity_type.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('target_entity_type', $e->getMessage());
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertCount(0, $configManager->snapshots());
+
+        // 8. Incompatible storage type change on already-attached field -> fails atomically with sorted bundles list.
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $this->blogScaffoldPayload(),
+            context: new ExecutionContext($actor, 'seed-ok'),
+        ));
+        self::assertCount(1, $configManager->snapshots());
+
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'brand_new', 'label' => 'Brand New']],
+                    'fields' => [
+                        ['entity_type' => 'content', 'name' => 'title', 'type' => 'integer'],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-type-change'),
+            ));
+            self::fail('Expected SchemaConflictException when changing type of attached field.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('Cannot change field storage "content.title"', $e->getMessage());
+            self::assertStringContainsString('article, page', $e->getMessage());
+        }
+
+        // Neither 'brand_new' nor storage type change persisted; snapshot count remains 1.
+        self::assertNull($registry->getEntityType('brand_new'));
+        self::assertSame('string', $registry->getFieldStorage('content', 'title')?->type);
+        self::assertCount(1, $configManager->snapshots());
+
+        // 9. Updating storage settings in a way that breaks an existing attached instance's constraints fails atomically.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'should_not_persist', 'label' => 'No']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'title',
+                            'type' => 'string',
+                            'settings' => ['maxLength' => 2],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'fail-conflict-constraint'),
+            ));
+            self::fail('Expected EntityException when updated storage maxLength conflicts with existing attached instance minLength.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minLength', $e->getMessage());
+        }
+        self::assertNull($registry->getEntityType('should_not_persist'));
+        self::assertCount(1, $configManager->snapshots());
+
+        // 9b. Updating storage maxLength AND lowering the existing attached instance's minLength in the SAME batch succeeds!
+        $coUpdated = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'title',
+                        'type' => 'string',
+                        'settings' => ['maxLength' => 2],
+                        'instances' => [
+                            [
+                                'bundle' => 'article',
+                                'label' => 'Article Title',
+                                'constraints' => ['minLength' => 1],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'co-update-constraint'),
+        ));
+        self::assertTrue($coUpdated->data['changed']);
+        self::assertSame(2, $registry->getFieldStorage('content', 'title')?->settings['maxLength'] ?? null);
+        self::assertSame(1, $registry->getFieldInstance('content', 'article', 'title')?->constraints['minLength'] ?? null);
+
+        // 10. Unattached field storage CAN change type cleanly and resets omitted settings from the old type.
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'scratch',
+                        'type' => 'string',
+                        'settings' => ['maxLength' => 50],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'unattached-1'),
+        ));
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'scratch',
+                        'type' => 'integer',
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'unattached-2'),
+        ));
+        $scratch = $registry->getFieldStorage('content', 'scratch');
+        self::assertNotNull($scratch);
+        self::assertSame('integer', $scratch->type);
+        self::assertSame([], $scratch->settings);
+    }
+
+    public function testDuplicateIdentifiersWithinSingleBatchAreRejectedAtomically(): void
+    {
+        [$kernel, $bus, $configManager] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+
+        $duplicateCases = [
+            'duplicate entity_type' => [
+                'input' => [
+                    'entity_types' => [
+                        ['id' => 'content', 'label' => 'Content'],
+                        ['id' => 'content', 'label' => 'Content Duplicate'],
+                    ],
+                ],
+                'needle' => 'Duplicate entity type "content"',
+            ],
+            'duplicate bundle' => [
+                'input' => [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'bundles' => [
+                        ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+                        ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article 2'],
+                    ],
+                ],
+                'needle' => 'Duplicate bundle "content.article"',
+            ],
+            'duplicate field storage' => [
+                'input' => [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'fields' => [
+                        ['entity_type' => 'content', 'name' => 'title', 'type' => 'string'],
+                        ['entity_type' => 'content', 'name' => 'title', 'type' => 'text'],
+                    ],
+                ],
+                'needle' => 'Duplicate field storage "content.title"',
+            ],
+            'duplicate field instance' => [
+                'input' => [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'title',
+                            'type' => 'string',
+                            'instances' => [
+                                ['bundle' => 'article', 'label' => 'Title'],
+                                ['bundle' => 'article', 'label' => 'Title 2'],
+                            ],
+                        ],
+                    ],
+                ],
+                'needle' => 'Duplicate field instance "content.article.title"',
+            ],
+        ];
+
+        foreach ($duplicateCases as $label => $case) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: $case['input'],
+                    context: new ExecutionContext($actor, 'dup-' . $label),
+                ));
+                self::fail(sprintf('Expected SchemaConflictException for %s.', $label));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString($case['needle'], $e->getMessage(), $label);
+            }
+
+            self::assertSame([], $registry->listEntityTypes(), $label . ' must not persist entity types.');
+            self::assertCount(0, $configManager->snapshots(), $label . ' must not create snapshots.');
+        }
+    }
+
+    public function testConfigManagerRollbackRestoresExactPreApplySchemaState(): void
+    {
+        [$kernel, $bus, $configManager] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+
+        // Apply initial scaffold -> snapshot 1 captures empty state.
+        $apply1 = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $this->blogScaffoldPayload(),
+            context: new ExecutionContext($actor, 'rb-1'),
+        ));
+        $snap1 = $apply1->data['snapshot_id'];
+        self::assertIsString($snap1);
+        self::assertCount(2, $registry->listEntityTypes());
+        self::assertCount(3, $registry->listBundles());
+
+        // Apply additive update -> snapshot 2 captures post-apply1 state.
+        $apply2 = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Modified Article']],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'subtitle',
+                        'type' => 'string',
+                        'instances' => [['bundle' => 'article', 'label' => 'Subtitle']],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'rb-2'),
+        ));
+        $snap2 = $apply2->data['snapshot_id'];
+        self::assertIsString($snap2);
+        self::assertSame('Modified Article', $registry->getBundle('content', 'article')?->label);
+        self::assertNotNull($registry->getFieldStorage('content', 'subtitle'));
+        self::assertNotNull($registry->getFieldInstance('content', 'article', 'subtitle'));
+
+        // Roll back snapshot 2 -> exact post-apply1 state restored.
+        $configManager->rollback($snap2, 'architect');
+        self::assertSame('Article', $registry->getBundle('content', 'article')->label);
+        self::assertNull($registry->getFieldStorage('content', 'subtitle'));
+        self::assertNull($registry->getFieldInstance('content', 'article', 'subtitle'));
+        self::assertCount(2, $registry->listEntityTypes());
+        self::assertCount(3, $registry->listBundles());
+
+        // Roll back snapshot 1 -> exact initial empty state restored.
+        $configManager->rollback($snap1, 'architect');
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listBundles());
+        self::assertSame([], $registry->listFieldStorages());
+    }
+
+    public function testRbacDeniesActorWithoutSchemaModifyPermission(): void
+    {
+        [, $bus, $configManager] = $this->bootEnvironment(enforcePolicy: true);
+
+        $readerOnly = $this->actor('reader', ['schema.read']);
+        foreach ([false, true] as $dryRun) {
+            $denied = false;
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: [
+                        'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    ],
+                    context: new ExecutionContext($readerOnly, 'rbac-' . ($dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                ));
+            } catch (AuthorizationException $e) {
+                $denied = true;
+                self::assertSame(['schema.modify'], $e->requiredPermissions());
+            }
+            self::assertTrue($denied);
+        }
+        self::assertCount(0, $configManager->snapshots());
+
+        $modifier = $this->actor('modifier', ['schema.modify']);
+        $ok = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: ['entity_types' => [['id' => 'content', 'label' => 'Content']]],
+            context: new ExecutionContext($modifier, 'rbac-ok'),
+        ));
+        self::assertTrue($ok->data['changed']);
+        self::assertCount(1, $configManager->snapshots());
+    }
+
+    public function testDirectExecutionGuardsAndConfigExceptionWrapping(): void
+    {
+        [$kernel] = $this->bootEnvironment();
+        $op = $kernel->container()->get(SchemaApplyOperation::class);
+        self::assertInstanceOf(SchemaApplyOperation::class, $op);
+        $actor = $this->actor('direct', ['schema.modify']);
+
+        $badDirectInputs = [
+            'non-list entity_types' => ['entity_types' => ['id' => 'content']],
+            'non-object entity_type item' => ['entity_types' => ['not-an-object']],
+            'list entity_type item' => ['entity_types' => [['a', 'b']]],
+            'non-bool revisionable' => ['entity_types' => [['id' => 'content', 'label' => 'Content', 'revisionable' => 'yes']]],
+            'invalid default_state' => ['bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'A', 'default_state' => 'bogus']]],
+            'non-int cardinality' => ['fields' => [['entity_type' => 'content', 'name' => 'title', 'type' => 'string', 'cardinality' => 'many']]],
+            'non-list instances' => ['fields' => [['entity_type' => 'content', 'name' => 'title', 'type' => 'string', 'instances' => ['bundle' => 'article']]]],
+        ];
+
+        foreach ($badDirectInputs as $label => $badInput) {
+            $threw = false;
+            try {
+                $op->execute($badInput, new ExecutionContext($actor, 'direct-' . $label));
+            } catch (EntityException) {
+                $threw = true;
+            }
+            self::assertTrue($threw, sprintf('Expected EntityException for direct input "%s".', $label));
+        }
+
+        // Verify ConfigException thrown during ConfigManager::import() is wrapped in EntityException.
+        $failingStorage = new class implements ConfigStorageInterface {
+            public function read(string $name): ?array
+            {
+                return null;
+            }
+
+            public function write(string $name, array $data): void
+            {
+                throw new ConfigException('Simulated storage write failure.', 42);
+            }
+
+            public function delete(string $name): void {}
+
+            public function exists(string $name): bool
+            {
+                return false;
+            }
+
+            public function listAll(string $prefix = ''): array
+            {
+                return [];
+            }
+
+            public function readAll(string $prefix = ''): array
+            {
+                return [];
+            }
+        };
+
+        $clock = new SystemClock(new DateTimeZone('UTC'));
+        $failingManager = new ConfigManager(
+            storage: $failingStorage,
+            snapshotStore: new InMemorySnapshotStore($clock),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            differ: new ConfigDiffer(),
+            eventDispatcher: new EventDispatcher(new ListenerProvider()),
+            clock: $clock,
+        );
+        $failingRegistry = new ConfigEntitySchemaRegistry($failingManager);
+
+        try {
+            $failingRegistry->applySchemaBatch(
+                entityTypes: [new EntityTypeDefinition('content', 'Content')],
+                actorId: 'architect',
+            );
+            self::fail('Expected EntityException wrapping ConfigException.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Failed to apply schema batch', $e->getMessage());
+            self::assertSame(42, $e->getCode());
+            self::assertInstanceOf(ConfigException::class, $e->getPrevious());
+        }
+
+        // Verify omitting $actorId on applySchemaBatch() falls back to the registry's configured actorId.
+        $customActorStorage = new InMemoryConfigStorage();
+        $customActorManager = new ConfigManager(
+            storage: $customActorStorage,
+            snapshotStore: new InMemorySnapshotStore($clock),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            differ: new ConfigDiffer(),
+            eventDispatcher: new EventDispatcher(new ListenerProvider()),
+            clock: $clock,
+        );
+        $customActorRegistry = new ConfigEntitySchemaRegistry($customActorManager, actorId: 'installer_bot');
+        $customResult = $customActorRegistry->applySchemaBatch(
+            entityTypes: [new EntityTypeDefinition('content', 'Content')],
+        );
+        self::assertTrue($customResult->changed());
+        self::assertCount(1, $customActorManager->snapshots());
+        self::assertSame('installer_bot', $customActorManager->snapshots()[0]->actorId);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function blogScaffoldPayload(): array
+    {
+        return [
+            'entity_types' => [
+                [
+                    'id' => 'taxonomy',
+                    'label' => 'Taxonomy',
+                    'description' => 'Classification terms',
+                    'revisionable' => false,
+                ],
+                [
+                    'id' => 'content',
+                    'label' => 'Content',
+                    'description' => 'Editorial content',
+                    'revisionable' => true,
+                    'translatable' => false,
+                ],
+            ],
+            'bundles' => [
+                [
+                    'entity_type' => 'taxonomy',
+                    'id' => 'category',
+                    'label' => 'Category',
+                    'description' => 'Topic categories',
+                    'default_state' => 'published',
+                ],
+                [
+                    'entity_type' => 'content',
+                    'id' => 'article',
+                    'label' => 'Article',
+                    'description' => 'Editorial articles',
+                    'default_state' => 'in_review',
+                    'label_template' => '{title}',
+                ],
+                [
+                    'entity_type' => 'content',
+                    'id' => 'page',
+                    'label' => 'Page',
+                    'description' => 'Static pages',
+                    'default_state' => 'draft',
+                ],
+            ],
+            'fields' => [
+                [
+                    'entity_type' => 'taxonomy',
+                    'name' => 'name',
+                    'type' => 'string',
+                    'settings' => ['maxLength' => 100],
+                    'instances' => [
+                        ['bundle' => 'category', 'label' => 'Name', 'required' => true],
+                    ],
+                ],
+                [
+                    'entity_type' => 'taxonomy',
+                    'name' => 'slug',
+                    'type' => 'slug',
+                    'instances' => [
+                        ['bundle' => 'category', 'label' => 'Slug', 'required' => true],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'title',
+                    'type' => 'string',
+                    'settings' => ['maxLength' => 255],
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Article Title',
+                            'required' => true,
+                            'constraints' => ['minLength' => 3],
+                        ],
+                        [
+                            'bundle' => 'page',
+                            'label' => 'Page Title',
+                            'required' => true,
+                        ],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'body',
+                    'type' => 'text',
+                    'settings' => ['format' => 'markdown'],
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Body'],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'categories',
+                    'type' => 'entity_reference',
+                    'cardinality' => -1,
+                    'settings' => [
+                        'target_entity_type' => 'taxonomy',
+                        'target_bundles' => ['category'],
+                    ],
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Categories'],
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function expectedBlogCreatedKeys(): array
+    {
+        return [
+            'entity.bundle.content.article',
+            'entity.bundle.content.page',
+            'entity.bundle.taxonomy.category',
+            'entity.type.content',
+            'entity.type.taxonomy',
+            'field.instance.content.article.body',
+            'field.instance.content.article.categories',
+            'field.instance.content.article.title',
+            'field.instance.content.page.title',
+            'field.instance.taxonomy.category.name',
+            'field.instance.taxonomy.category.slug',
+            'field.storage.content.body',
+            'field.storage.content.categories',
+            'field.storage.content.title',
+            'field.storage.taxonomy.name',
+            'field.storage.taxonomy.slug',
+        ];
+    }
+
+    /**
+     * @return array{0: Kernel, 1: OperationBus, 2: ConfigManager, 3: InMemoryAuditLogger, 4: object{events: list<ConfigChangedEvent>}}
+     */
+    private function bootEnvironment(bool $enforcePolicy = false): array
+    {
+        $auditLogger = new InMemoryAuditLogger();
+        $recorder = new class implements EventSubscriberInterface {
+            /** @var list<ConfigChangedEvent> */
+            public array $events = [];
+
+            public function subscriptions(): array
+            {
+                return [
+                    new EventSubscription(ConfigChangedEvent::class, 'onConfigChanged'),
+                ];
+            }
+
+            public function onConfigChanged(ConfigChangedEvent $event): void
+            {
+                $this->events[] = $event;
+            }
+        };
+
+        $modules = [
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+            new class ($auditLogger, $recorder) implements ModuleInterface {
+                public function __construct(
+                    private InMemoryAuditLogger $logger,
+                    private EventSubscriberInterface $subscriber,
+                ) {}
+
+                public function name(): string
+                {
+                    return 'test.schema_apply_hooks';
+                }
+
+                public function dependencies(): array
+                {
+                    return [];
+                }
+
+                public function register(ContainerBuilderInterface $builder): void
+                {
+                    $builder->singleton(AuditLoggerInterface::class, fn(): AuditLoggerInterface => $this->logger);
+                    $builder->singleton(
+                        'test.config_changed_subscriber',
+                        fn(): EventSubscriberInterface => $this->subscriber,
+                        [EventSubscriberInterface::SERVICE_TAG],
+                    );
+                }
+
+                public function boot(ContainerInterface $container): void {}
+            },
+        ];
+
+        if ($enforcePolicy) {
+            $enforcer = new class implements PolicyEnforcerInterface {
+                public function assertAllowed(
+                    ActorInterface $actor,
+                    string $operation,
+                    array $requiredPermissions,
+                    array $context = [],
+                ): void {
+                    $scopes = $actor->scopes();
+                    foreach ($requiredPermissions as $permission) {
+                        if (!in_array($permission, $scopes, true)) {
+                            throw AuthorizationException::denied(
+                                actorId: $actor->id(),
+                                operation: $operation,
+                                requiredPermissions: $requiredPermissions,
+                            );
+                        }
+                    }
+                }
+            };
+
+            $modules[] = new class ($enforcer) implements ModuleInterface {
+                public function __construct(private PolicyEnforcerInterface $enforcer) {}
+
+                public function name(): string
+                {
+                    return 'test.policy';
+                }
+
+                public function dependencies(): array
+                {
+                    return [];
+                }
+
+                public function register(ContainerBuilderInterface $builder): void
+                {
+                    $builder->singleton(PolicyEnforcerInterface::class, fn(): PolicyEnforcerInterface => $this->enforcer);
+                }
+
+                public function boot(ContainerInterface $container): void {}
+            };
+        }
+
+        $kernel = new Kernel($modules);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+
+        $configManager = $kernel->container()->get(ConfigManager::class);
+        self::assertInstanceOf(ConfigManager::class, $configManager);
+
+        return [$kernel, $bus, $configManager, $auditLogger, $recorder];
+    }
+
+    /**
+     * @param list<string> $scopes
+     */
+    private function actor(string $id, array $scopes): ActorInterface
+    {
+        return new class ($id, $scopes) implements ActorInterface {
+            /**
+             * @param list<string> $scopes
+             */
+            public function __construct(
+                private string $id,
+                private array $scopes,
+            ) {}
+
+            public function id(): string
+            {
+                return $this->id;
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function scopes(): array
+            {
+                return $this->scopes;
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    private static function requireMap(mixed $value): array
+    {
+        self::assertIsArray($value);
+
+        return $value;
+    }
+
+    /**
+     * @return list<mixed>
+     */
+    private static function requireList(mixed $value): array
+    {
+        self::assertIsArray($value);
+        self::assertTrue(array_is_list($value));
+
+        return $value;
+    }
+}

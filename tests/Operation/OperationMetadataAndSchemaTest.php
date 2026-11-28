@@ -88,7 +88,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
         };
     }
 
-    public function testAllThirteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
+    public function testAllFourteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
     {
         $expected = [
             'entity.schema' => ['perms' => ['schema.read'], 'discovery' => [], 'mutates' => false, 'dryRun' => false],
@@ -96,6 +96,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'bundle.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_storage.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_instance.attach' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'schema.apply' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'entity.list' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
             'entity.get' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
             'entity.create' => ['perms' => [], 'discovery' => ['entity.*.*.create'], 'mutates' => true, 'dryRun' => true],
@@ -154,6 +155,11 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'default_value' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
                 'constraints' => 'object',
                 'api_visible' => 'boolean',
+            ],
+            'schema.apply' => [
+                'entity_types' => 'array',
+                'bundles' => 'array',
+                'fields' => 'array',
             ],
             'entity.schema' => [
                 'entity_type' => 'string',
@@ -215,7 +221,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
         }
 
         // Schema creation tools must guide callers to inspect entity.schema first.
-        foreach (['entity_type.create', 'bundle.create', 'field_storage.create'] as $schemaOp) {
+        foreach (['entity_type.create', 'bundle.create', 'field_storage.create', 'schema.apply'] as $schemaOp) {
             self::assertStringContainsString(
                 'entity.schema',
                 $this->registry->get($schemaOp)->metadata()->description,
@@ -274,6 +280,24 @@ final class OperationMetadataAndSchemaTest extends TestCase
 
         $r4 = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'o-4')));
         $this->assertValidOutput('field_instance.attach', $r4->data);
+
+        $r4b = $this->bus->execute(new OperationRequest(
+            'schema.apply',
+            [
+                'entity_types' => [['id' => 'taxonomy', 'label' => 'Taxonomy']],
+                'bundles' => [['entity_type' => 'taxonomy', 'id' => 'tag', 'label' => 'Tag']],
+                'fields' => [
+                    [
+                        'entity_type' => 'taxonomy',
+                        'name' => 'name',
+                        'type' => 'string',
+                        'instances' => [['bundle' => 'tag', 'label' => 'Name', 'required' => true]],
+                    ],
+                ],
+            ],
+            new ExecutionContext($this->actor, 'o-4b'),
+        ));
+        $this->assertValidOutput('schema.apply', $r4b->data);
 
         $r5 = $this->bus->execute(new OperationRequest('entity.schema', ['entity_type' => 'node', 'bundle' => 'article'], new ExecutionContext($this->actor, 'o-5')));
         $this->assertValidOutput('entity.schema', $r5->data);
@@ -367,6 +391,30 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'constraints' => 'bad']],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'api_visible' => 'yes']],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'extra' => 1]],
+
+            // schema.apply
+            ['schema.apply', ['extra' => true]],
+            ['schema.apply', ['entity_types' => 'bad']],
+            ['schema.apply', ['entity_types' => [['id' => 'node']]]],
+            ['schema.apply', ['entity_types' => [['id' => 'Bad', 'label' => 'Node']]]],
+            ['schema.apply', ['entity_types' => [['id' => 'node', 'label' => '']]]],
+            ['schema.apply', ['entity_types' => [['id' => 'node', 'label' => 'Node', 'extra' => 1]]]],
+            ['schema.apply', ['bundles' => 'bad']],
+            ['schema.apply', ['bundles' => [['entity_type' => 'node', 'id' => 'article']]]],
+            ['schema.apply', ['bundles' => [['entity_type' => 'Bad', 'id' => 'article', 'label' => 'A']]]],
+            ['schema.apply', ['bundles' => [['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'default_state' => 'invalid']]]],
+            ['schema.apply', ['bundles' => [['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'label_template' => str_repeat('a', 256)]]]],
+            ['schema.apply', ['bundles' => [['entity_type' => 'node', 'id' => 'article', 'label' => 'A', 'extra' => 1]]]],
+            ['schema.apply', ['fields' => 'bad']],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title']]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'Bad', 'type' => 'string']]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => '']]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'cardinality' => -2]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'settings' => 'bad']]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'extra' => 1]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article']]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'Bad', 'label' => 'T']]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'extra' => 1]]]]]],
 
             // entity.list
             ['entity.list', ['bundle' => 'article']],

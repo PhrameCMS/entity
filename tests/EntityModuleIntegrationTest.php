@@ -90,6 +90,7 @@ final class EntityModuleIntegrationTest extends TestCase
             'bundle.create',
             'field_storage.create',
             'field_instance.attach',
+            'schema.apply',
             'entity.list',
             'entity.get',
             'entity.create',

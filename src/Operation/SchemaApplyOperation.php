@@ -1,0 +1,460 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Entity\Operation;
+
+use PhrameCms\Config\ConfigChange;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Schema\BundleDefinition;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
+use PhrameCms\Entity\Schema\EntityTypeDefinition;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Workflow\WorkflowState;
+
+final readonly class SchemaApplyOperation implements OperationInterface
+{
+    public function __construct(
+        private ConfigEntitySchemaRegistry $schemaRegistry,
+    ) {}
+
+    public function metadata(): OperationMetadata
+    {
+        $changeSchema = [
+            'type' => 'object',
+            'required' => ['name', 'before', 'after'],
+            'properties' => [
+                'name' => ['type' => 'string'],
+                'before' => ['type' => ['object', 'null']],
+                'after' => ['type' => ['object', 'null']],
+            ],
+            'additionalProperties' => false,
+        ];
+
+        return new OperationMetadata(
+            name: 'schema.apply',
+            description: 'Atomically create or update multiple entity types, bundles, field storages, and field instances in one additive batch with dry-run diff support and a single rollback snapshot. Never deletes omitted definitions. Inspect existing schemas via entity.schema first.',
+            inputSchema: [
+                'type' => 'object',
+                'properties' => [
+                    'entity_types' => [
+                        'type' => 'array',
+                        'description' => 'Optional list of entity type definitions to create or update.',
+                        'items' => [
+                            'type' => 'object',
+                            'required' => ['id', 'label'],
+                            'properties' => [
+                                'id' => [
+                                    'type' => 'string',
+                                    'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                    'description' => 'Machine name of the entity type (e.g. "content", "taxonomy").',
+                                ],
+                                'label' => [
+                                    'type' => 'string',
+                                    'minLength' => 1,
+                                    'description' => 'Human-readable display name for the entity type.',
+                                ],
+                                'description' => [
+                                    'type' => 'string',
+                                    'description' => 'Optional description of the entity type purpose.',
+                                ],
+                                'revisionable' => [
+                                    'type' => 'boolean',
+                                    'description' => 'Whether entities of this type keep immutable revision history (default: true).',
+                                ],
+                                'translatable' => [
+                                    'type' => 'boolean',
+                                    'description' => 'Whether entities of this type support translations (default: false).',
+                                ],
+                            ],
+                            'additionalProperties' => false,
+                        ],
+                    ],
+                    'bundles' => [
+                        'type' => 'array',
+                        'description' => 'Optional list of bundle definitions to create or update.',
+                        'items' => [
+                            'type' => 'object',
+                            'required' => ['entity_type', 'id', 'label'],
+                            'properties' => [
+                                'entity_type' => [
+                                    'type' => 'string',
+                                    'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                    'description' => 'Parent entity type machine name (existing or declared in entity_types).',
+                                ],
+                                'id' => [
+                                    'type' => 'string',
+                                    'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                    'description' => 'Machine name of the bundle (e.g. "article", "category").',
+                                ],
+                                'label' => [
+                                    'type' => 'string',
+                                    'minLength' => 1,
+                                    'description' => 'Human-readable display name for the bundle.',
+                                ],
+                                'description' => [
+                                    'type' => 'string',
+                                    'description' => 'Optional description of the bundle.',
+                                ],
+                                'default_state' => [
+                                    'type' => 'string',
+                                    'enum' => WorkflowState::values(),
+                                    'description' => 'Default workflow state for newly created entities (default: "draft").',
+                                ],
+                                'label_template' => [
+                                    'type' => ['string', 'null'],
+                                    'maxLength' => BundleDefinition::MAX_LABEL_TEMPLATE_LENGTH,
+                                    'description' => 'Optional display-label template using {field_name} or metadata placeholders (e.g. "{title}"). Pass null to clear.',
+                                ],
+                            ],
+                            'additionalProperties' => false,
+                        ],
+                    ],
+                    'fields' => [
+                        'type' => 'array',
+                        'description' => 'Optional list of reusable field storage definitions with optional bundle instance attachments.',
+                        'items' => [
+                            'type' => 'object',
+                            'required' => ['entity_type', 'name', 'type'],
+                            'properties' => [
+                                'entity_type' => [
+                                    'type' => 'string',
+                                    'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                    'description' => 'Parent entity type machine name (existing or declared in entity_types).',
+                                ],
+                                'name' => [
+                                    'type' => 'string',
+                                    'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                    'description' => 'Field machine name shared across bundles of this entity type.',
+                                ],
+                                'type' => [
+                                    'type' => 'string',
+                                    'minLength' => 1,
+                                    'description' => 'Registered field type machine name (e.g. "string", "text", "integer", "float", "boolean", "datetime", "json", "slug", "entity_reference").',
+                                ],
+                                'cardinality' => [
+                                    'type' => 'integer',
+                                    'minimum' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+                                    'description' => 'Max values per entity: 1 for single value (default), -1 for unlimited array, or >1 for a fixed-size array (0 is invalid).',
+                                ],
+                                'settings' => [
+                                    'type' => 'object',
+                                    'description' => 'Optional field-type settings (e.g. {"target_entity_type": "taxonomy", "target_bundles": ["category"]} for entity_reference).',
+                                ],
+                                'instances' => [
+                                    'type' => 'array',
+                                    'description' => 'Optional list of bundle attachments for this field storage.',
+                                    'items' => [
+                                        'type' => 'object',
+                                        'required' => ['bundle', 'label'],
+                                        'properties' => [
+                                            'bundle' => [
+                                                'type' => 'string',
+                                                'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
+                                                'description' => 'Target bundle machine name (existing or declared in bundles).',
+                                            ],
+                                            'label' => [
+                                                'type' => 'string',
+                                                'minLength' => 1,
+                                                'description' => 'Human-readable field label shown in forms and schemas.',
+                                            ],
+                                            'description' => [
+                                                'type' => 'string',
+                                                'description' => 'Optional help text describing the field.',
+                                            ],
+                                            'required' => [
+                                                'type' => 'boolean',
+                                                'description' => 'Whether a non-null value is required on entity creation/update (default: false).',
+                                            ],
+                                            'default_value' => [
+                                                'type' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
+                                                'description' => 'Optional default value matching the field type schema.',
+                                            ],
+                                            'constraints' => [
+                                                'type' => 'object',
+                                                'description' => 'Optional per-bundle validation overrides (e.g. minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
+                                            ],
+                                            'api_visible' => [
+                                                'type' => 'boolean',
+                                                'description' => 'Whether this field is exposed in public API schemas and responses (default: true).',
+                                            ],
+                                        ],
+                                        'additionalProperties' => false,
+                                    ],
+                                ],
+                            ],
+                            'additionalProperties' => false,
+                        ],
+                    ],
+                ],
+                'additionalProperties' => false,
+            ],
+            outputSchema: [
+                'type' => 'object',
+                'required' => ['changed', 'snapshot_id', 'summary', 'diff'],
+                'properties' => [
+                    'changed' => ['type' => 'boolean'],
+                    'snapshot_id' => ['type' => ['string', 'null']],
+                    'summary' => [
+                        'type' => 'object',
+                        'required' => [
+                            'entity_types',
+                            'bundles',
+                            'field_storages',
+                            'field_instances',
+                            'created',
+                            'updated',
+                            'unchanged',
+                        ],
+                        'properties' => [
+                            'entity_types' => ['type' => 'integer', 'minimum' => 0],
+                            'bundles' => ['type' => 'integer', 'minimum' => 0],
+                            'field_storages' => ['type' => 'integer', 'minimum' => 0],
+                            'field_instances' => ['type' => 'integer', 'minimum' => 0],
+                            'created' => [
+                                'type' => 'array',
+                                'items' => ['type' => 'string'],
+                            ],
+                            'updated' => [
+                                'type' => 'array',
+                                'items' => ['type' => 'string'],
+                            ],
+                            'unchanged' => [
+                                'type' => 'array',
+                                'items' => ['type' => 'string'],
+                            ],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                    'diff' => [
+                        'type' => 'object',
+                        'required' => ['added', 'modified', 'removed'],
+                        'properties' => [
+                            'added' => [
+                                'type' => 'array',
+                                'items' => $changeSchema,
+                            ],
+                            'modified' => [
+                                'type' => 'array',
+                                'items' => $changeSchema,
+                            ],
+                            'removed' => [
+                                'type' => 'array',
+                                'items' => $changeSchema,
+                            ],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                ],
+                'additionalProperties' => false,
+            ],
+            requiredPermissions: ['schema.modify'],
+            mutatesState: true,
+            supportsDryRun: true,
+        );
+    }
+
+    public function execute(array $input, ExecutionContext $context): OperationResult
+    {
+        $rawEntityTypes = self::optionalListOfObjects($input, 'entity_types');
+        $rawBundles = self::optionalListOfObjects($input, 'bundles');
+        $rawFields = self::optionalListOfObjects($input, 'fields');
+
+        $entityTypes = [];
+        foreach ($rawEntityTypes as $item) {
+            $id = EntityOperationSchemas::requireString($item, 'id');
+            $label = EntityOperationSchemas::requireString($item, 'label');
+            $existing = $this->schemaRegistry->getEntityType($id);
+
+            $description = array_key_exists('description', $item)
+                ? EntityOperationSchemas::requireString($item, 'description')
+                : ($existing !== null ? $existing->description : '');
+            $revisionable = array_key_exists('revisionable', $item)
+                ? EntityOperationSchemas::requireBool($item, 'revisionable')
+                : ($existing !== null ? $existing->revisionable : true);
+            $translatable = array_key_exists('translatable', $item)
+                ? EntityOperationSchemas::requireBool($item, 'translatable')
+                : ($existing !== null ? $existing->translatable : false);
+
+            $entityTypes[] = new EntityTypeDefinition(
+                id: $id,
+                label: $label,
+                description: $description,
+                revisionable: $revisionable,
+                translatable: $translatable,
+            );
+        }
+
+        $bundles = [];
+        foreach ($rawBundles as $item) {
+            $entityType = EntityOperationSchemas::requireString($item, 'entity_type');
+            $id = EntityOperationSchemas::requireString($item, 'id');
+            $label = EntityOperationSchemas::requireString($item, 'label');
+            $existing = $this->schemaRegistry->getBundle($entityType, $id);
+
+            $description = array_key_exists('description', $item)
+                ? EntityOperationSchemas::requireString($item, 'description')
+                : ($existing !== null ? $existing->description : '');
+
+            if (array_key_exists('default_state', $item)) {
+                $defaultStateRaw = EntityOperationSchemas::requireString($item, 'default_state');
+                $defaultState = WorkflowState::tryFrom($defaultStateRaw);
+                if ($defaultState === null) {
+                    throw new EntityException(sprintf('Invalid default_state "%s".', $defaultStateRaw));
+                }
+            } else {
+                $defaultState = $existing !== null ? $existing->defaultState : WorkflowState::Draft;
+            }
+
+            $labelTemplate = array_key_exists('label_template', $item)
+                ? EntityOperationSchemas::optionalNullableString($item, 'label_template')
+                : ($existing !== null ? $existing->labelTemplate : null);
+
+            $bundles[] = new BundleDefinition(
+                entityType: $entityType,
+                id: $id,
+                label: $label,
+                description: $description,
+                defaultState: $defaultState,
+                labelTemplate: $labelTemplate,
+            );
+        }
+
+        $fieldStorages = [];
+        $fieldInstances = [];
+        foreach ($rawFields as $item) {
+            $entityType = EntityOperationSchemas::requireString($item, 'entity_type');
+            $name = EntityOperationSchemas::requireString($item, 'name');
+            $type = EntityOperationSchemas::requireString($item, 'type');
+            $existingStorage = $this->schemaRegistry->getFieldStorage($entityType, $name);
+
+            if (array_key_exists('cardinality', $item)) {
+                if (!is_int($item['cardinality'])) {
+                    throw new EntityException('Input "cardinality" must be an integer.');
+                }
+                $cardinality = $item['cardinality'];
+            } else {
+                $cardinality = $existingStorage !== null ? $existingStorage->cardinality : 1;
+            }
+
+            $settings = array_key_exists('settings', $item)
+                ? EntityOperationSchemas::requireObject($item, 'settings')
+                : ($existingStorage !== null && $existingStorage->type === $type ? $existingStorage->settings : []);
+
+            $fieldStorages[] = new FieldStorageDefinition(
+                entityType: $entityType,
+                name: $name,
+                type: $type,
+                cardinality: $cardinality,
+                settings: $settings,
+            );
+
+            $rawInstances = self::optionalListOfObjects($item, 'instances');
+            foreach ($rawInstances as $instanceItem) {
+                $bundle = EntityOperationSchemas::requireString($instanceItem, 'bundle');
+                $label = EntityOperationSchemas::requireString($instanceItem, 'label');
+                $existingInstance = $this->schemaRegistry->getFieldInstance($entityType, $bundle, $name);
+
+                $description = array_key_exists('description', $instanceItem)
+                    ? EntityOperationSchemas::requireString($instanceItem, 'description')
+                    : ($existingInstance !== null ? $existingInstance->description : '');
+                $required = array_key_exists('required', $instanceItem)
+                    ? EntityOperationSchemas::requireBool($instanceItem, 'required')
+                    : ($existingInstance !== null ? $existingInstance->required : false);
+                $defaultValue = array_key_exists('default_value', $instanceItem)
+                    ? $instanceItem['default_value']
+                    : ($existingInstance !== null ? $existingInstance->defaultValue : null);
+                $constraints = array_key_exists('constraints', $instanceItem)
+                    ? EntityOperationSchemas::requireObject($instanceItem, 'constraints')
+                    : ($existingInstance !== null ? $existingInstance->constraints : []);
+                $apiVisible = array_key_exists('api_visible', $instanceItem)
+                    ? EntityOperationSchemas::requireBool($instanceItem, 'api_visible')
+                    : ($existingInstance !== null ? $existingInstance->apiVisible : true);
+
+                $fieldInstances[] = new FieldInstanceDefinition(
+                    entityType: $entityType,
+                    bundle: $bundle,
+                    fieldName: $name,
+                    label: $label,
+                    description: $description,
+                    required: $required,
+                    defaultValue: $defaultValue,
+                    constraints: $constraints,
+                    apiVisible: $apiVisible,
+                );
+            }
+        }
+
+        $applyResult = $this->schemaRegistry->applySchemaBatch(
+            entityTypes: $entityTypes,
+            bundles: $bundles,
+            fieldStorages: $fieldStorages,
+            fieldInstances: $fieldInstances,
+            actorId: $context->actor->id(),
+            dryRun: $context->dryRun,
+        );
+
+        $serialize = static fn(ConfigChange $change): array => $change->toArray();
+        $diff = [
+            'added' => array_map($serialize, $applyResult->mutation->diff->created),
+            'modified' => array_map($serialize, $applyResult->mutation->diff->updated),
+            'removed' => array_map($serialize, $applyResult->mutation->diff->deleted),
+        ];
+
+        return new OperationResult(
+            data: [
+                'changed' => $applyResult->changed(),
+                'snapshot_id' => $applyResult->mutation->snapshotId,
+                'summary' => [
+                    'entity_types' => $applyResult->entityTypeCount,
+                    'bundles' => $applyResult->bundleCount,
+                    'field_storages' => $applyResult->fieldStorageCount,
+                    'field_instances' => $applyResult->fieldInstanceCount,
+                    'created' => $applyResult->created,
+                    'updated' => $applyResult->updated,
+                    'unchanged' => $applyResult->unchanged,
+                ],
+                'diff' => $diff,
+            ],
+            dryRun: $applyResult->mutation->dryRun,
+            diff: $diff,
+            target: 'schema',
+            beforeHash: $applyResult->mutation->beforeHash,
+            afterHash: $applyResult->mutation->afterHash,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     *
+     * @return list<array<string, mixed>>
+     *
+     * @throws EntityException
+     */
+    private static function optionalListOfObjects(array $input, string $key): array
+    {
+        if (!array_key_exists($key, $input)) {
+            return [];
+        }
+
+        $raw = $input[$key];
+        if (!is_array($raw) || !array_is_list($raw)) {
+            throw new EntityException(sprintf('Input "%s" must be an array.', $key));
+        }
+
+        $items = [];
+        foreach ($raw as $index => $item) {
+            if (!is_array($item) || ($item !== [] && array_is_list($item))) {
+                throw new EntityException(sprintf('Input "%s[%d]" must be an object/associative array.', $key, $index));
+            }
+            $items[] = EntityOperationSchemas::normalizeObject($item);
+        }
+
+        return $items;
+    }
+}

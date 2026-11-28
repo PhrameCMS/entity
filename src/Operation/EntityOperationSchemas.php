@@ -201,6 +201,21 @@ final class EntityOperationSchemas
      *
      * @throws EntityException
      */
+    public static function requireBool(array $input, string $key): bool
+    {
+        $value = $input[$key] ?? null;
+        if (!is_bool($value)) {
+            throw new EntityException(sprintf('Input "%s" must be a boolean.', $key));
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     *
+     * @throws EntityException
+     */
     public static function optionalBool(array $input, string $key, bool $default): bool
     {
         if (!array_key_exists($key, $input)) {

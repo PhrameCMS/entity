@@ -48,6 +48,7 @@ use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
 use PhrameCms\Entity\Operation\EntityUpdateOperation;
 use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Operation\SchemaApplyOperation;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
@@ -286,6 +287,14 @@ final class EntityModule implements ModuleInterface
             static fn(ContainerInterface $container): FieldInstanceAttachOperation => new FieldInstanceAttachOperation(
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
                 fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            SchemaApplyOperation::class,
+            static fn(ContainerInterface $container): SchemaApplyOperation => new SchemaApplyOperation(
+                schemaRegistry: self::resolveTyped($container, ConfigEntitySchemaRegistry::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
