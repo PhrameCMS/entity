@@ -6,11 +6,13 @@ namespace PhrameCms\Entity\Operation;
 
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Workflow\WorkflowState;
 
 final readonly class EntityGetOperation implements OperationInterface
 {
@@ -47,7 +49,7 @@ final readonly class EntityGetOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: false,
             supportsDryRun: false,
-            discoveryPermissionPatterns: ['entity.*.*.read'],
+            discoveryPermissionPatterns: ['entity.*.*.read', 'entity.*.*.read_published'],
         );
     }
 
@@ -60,19 +62,41 @@ final readonly class EntityGetOperation implements OperationInterface
             throw EntityNotFoundException::forId($id);
         }
 
-        $permission = sprintf('entity.%s.%s.read', $record->entityType, $record->bundle);
-        $this->policyEnforcer->assertAllowed(
-            actor: $context->actor,
-            operation: $this->metadata()->name,
-            requiredPermissions: [$permission],
-            context: [
-                'input' => $input,
-                'dryRun' => $context->dryRun,
-                'correlationId' => $context->correlationId,
-                'entity_type' => $record->entityType,
-                'bundle' => $record->bundle,
-            ],
-        );
+        $readPermission = sprintf('entity.%s.%s.read', $record->entityType, $record->bundle);
+        $readPublishedPermission = sprintf('entity.%s.%s.read_published', $record->entityType, $record->bundle);
+        $policyContext = [
+            'input' => $input,
+            'dryRun' => $context->dryRun,
+            'correlationId' => $context->correlationId,
+            'entity_type' => $record->entityType,
+            'bundle' => $record->bundle,
+        ];
+
+        $publishedOnly = false;
+        try {
+            $this->policyEnforcer->assertAllowed(
+                actor: $context->actor,
+                operation: $this->metadata()->name,
+                requiredPermissions: [$readPermission],
+                context: $policyContext,
+            );
+        } catch (AuthorizationException $readDenied) {
+            try {
+                $this->policyEnforcer->assertAllowed(
+                    actor: $context->actor,
+                    operation: $this->metadata()->name,
+                    requiredPermissions: [$readPublishedPermission],
+                    context: $policyContext,
+                );
+                $publishedOnly = true;
+            } catch (AuthorizationException) {
+                throw $readDenied;
+            }
+        }
+
+        if ($publishedOnly && $record->state !== WorkflowState::Published) {
+            throw EntityNotFoundException::forId($id);
+        }
 
         $serialized = $record->toArray();
 

@@ -515,6 +515,393 @@ final class EntityPermissionEnforcementTest extends TestCase
         ));
     }
 
+    public function testReadPublishedOnlyActorInEntityListSeesOnlyPublishedAndCannotBypassState(): void
+    {
+        $editor = $this->actor('editor', [
+            'entity.node.article.create',
+            'entity.node.article.read',
+            'entity.node.article.update',
+            'entity.node.article.publish',
+        ]);
+
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_draft', 'fields' => ['title' => 'Draft Article'], 'state' => 'draft'],
+            new ExecutionContext($editor, 'rp-seed-1'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_review', 'fields' => ['title' => 'In Review Article'], 'state' => 'in_review'],
+            new ExecutionContext($editor, 'rp-seed-2'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_pub_1', 'fields' => ['title' => 'Published One'], 'state' => 'published'],
+            new ExecutionContext($editor, 'rp-seed-3'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_pub_2', 'fields' => ['title' => 'Published Two'], 'state' => 'published'],
+            new ExecutionContext($editor, 'rp-seed-4'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_archived', 'fields' => ['title' => 'Archived Article'], 'state' => 'archived'],
+            new ExecutionContext($editor, 'rp-seed-5'),
+        ));
+
+        // Full .read actor retains exact behavior across all workflow states.
+        $fullReader = $this->actor('full_reader', ['entity.node.article.read']);
+        $allResult = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($fullReader, 'rp-full-1'),
+        ));
+        self::assertSame(5, $allResult->data['total']);
+        $allItems = $allResult->data['items'];
+        self::assertIsArray($allItems);
+        self::assertCount(5, $allItems);
+
+        $fullDraftResult = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article', 'state' => 'draft'],
+            new ExecutionContext($fullReader, 'rp-full-2'),
+        ));
+        self::assertSame(1, $fullDraftResult->data['total']);
+
+        $fullArchivedFilter = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article', 'filters' => ['state' => 'archived']],
+            new ExecutionContext($fullReader, 'rp-full-3'),
+        ));
+        self::assertSame(1, $fullArchivedFilter->data['total']);
+
+        // .read_published-only actor: omitted state returns ONLY published entities and excludes drafts from total.
+        $pubReader = $this->actor('pub_reader', ['entity.node.article.read_published']);
+        $this->policyChecks = [];
+        $listInput = ['entity_type' => 'node', 'bundle' => 'article'];
+        $pubOmitted = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            $listInput,
+            new ExecutionContext($pubReader, 'rp-list-omitted'),
+        ));
+        self::assertSame(2, $pubOmitted->data['total']);
+        $pubItems = $pubOmitted->data['items'];
+        self::assertIsArray($pubItems);
+        self::assertCount(2, $pubItems);
+        $pubIds = [];
+        foreach ($pubItems as $item) {
+            self::assertIsArray($item);
+            self::assertSame('published', $item['state']);
+            self::assertIsString($item['id']);
+            $pubIds[] = $item['id'];
+        }
+        self::assertSame(['art_pub_1', 'art_pub_2'], $pubIds);
+
+        // Verify fallback policy check context for .read_published.
+        $entityChecks = $this->entityScopedPolicyChecks();
+        self::assertCount(2, $entityChecks);
+        self::assertSame(['entity.node.article.read'], $entityChecks[0]['permissions']);
+        self::assertSame(['entity.node.article.read_published'], $entityChecks[1]['permissions']);
+        self::assertSame('entity.list', $entityChecks[1]['operation']);
+        self::assertSame('node', $entityChecks[1]['context']['entity_type'] ?? null);
+        self::assertSame('article', $entityChecks[1]['context']['bundle'] ?? null);
+        self::assertSame('rp-list-omitted', $entityChecks[1]['context']['correlationId'] ?? null);
+        self::assertFalse($entityChecks[1]['context']['dryRun'] ?? null);
+        self::assertSame($listInput, $entityChecks[1]['context']['input'] ?? null);
+
+        // Explicit state: 'published' succeeds.
+        $pubExplicit = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article', 'state' => 'published'],
+            new ExecutionContext($pubReader, 'rp-list-explicit'),
+        ));
+        self::assertSame(2, $pubExplicit->data['total']);
+
+        // Explicit filters['state'] === 'published' succeeds and still returns only published entities.
+        $pubFilterPublished = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article', 'filters' => ['state' => 'published']],
+            new ExecutionContext($pubReader, 'rp-list-filter-pub'),
+        ));
+        self::assertSame(2, $pubFilterPublished->data['total']);
+
+        // Regular field filters continue to work alongside published-only enforcement.
+        $pubFilterTitle = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            ['entity_type' => 'node', 'bundle' => 'article', 'filters' => ['title' => 'Published One']],
+            new ExecutionContext($pubReader, 'rp-list-filter-title'),
+        ));
+        self::assertSame(1, $pubFilterTitle->data['total']);
+        $titleItems = $pubFilterTitle->data['items'];
+        self::assertIsArray($titleItems);
+        self::assertIsArray($titleItems[0] ?? null);
+        self::assertSame('art_pub_1', $titleItems[0]['id']);
+
+        // Non-published explicit states throw AuthorizationException.
+        foreach (['draft', 'in_review', 'archived'] as $forbiddenState) {
+            $caught = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    ['entity_type' => 'node', 'bundle' => 'article', 'state' => $forbiddenState],
+                    new ExecutionContext($pubReader, 'rp-list-state-' . $forbiddenState),
+                ));
+            } catch (AuthorizationException $e) {
+                $caught = true;
+                self::assertSame('pub_reader', $e->actorId());
+                self::assertSame('entity.list', $e->operation());
+                self::assertSame(['entity.node.article.read'], $e->requiredPermissions());
+                self::assertStringContainsString($forbiddenState, $e->getMessage());
+            }
+            self::assertTrue($caught, sprintf('Expected AuthorizationException for state "%s".', $forbiddenState));
+        }
+
+        // filters['state'] bypass attempts throw AuthorizationException.
+        $bypassFilters = [
+            'scalar_draft' => ['state' => 'draft'],
+            'scalar_in_review' => ['state' => 'in_review'],
+            'scalar_archived' => ['state' => 'archived'],
+            'op_eq_draft' => ['state' => ['eq' => 'draft']],
+            'op_neq_published' => ['state' => ['neq' => 'published']],
+            'op_bang_eq_archived' => ['state' => ['!=' => 'archived']],
+            'op_in_mixed' => ['state' => ['in' => ['draft', 'published']]],
+            'list_shorthand' => ['state' => ['draft', 'published']],
+            'op_contains' => ['state' => ['contains' => 'draft']],
+            'null_value' => ['state' => null],
+        ];
+        foreach ($bypassFilters as $case => $filters) {
+            $caught = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    ['entity_type' => 'node', 'bundle' => 'article', 'filters' => $filters],
+                    new ExecutionContext($pubReader, 'rp-list-bypass-' . $case),
+                ));
+            } catch (AuthorizationException $e) {
+                $caught = true;
+                self::assertSame('pub_reader', $e->actorId());
+                self::assertSame('entity.list', $e->operation());
+                self::assertSame(['entity.node.article.read'], $e->requiredPermissions());
+                self::assertStringContainsString('non-published', $e->getMessage());
+            }
+            self::assertTrue($caught, sprintf('Expected AuthorizationException for filters bypass case "%s".', $case));
+        }
+
+        // Cross-bundle isolation: article.read_published does not grant page.list.
+        $crossBundleDenied = false;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.list',
+                ['entity_type' => 'node', 'bundle' => 'page'],
+                new ExecutionContext($pubReader, 'rp-list-cross-bundle'),
+            ));
+        } catch (AuthorizationException $e) {
+            $crossBundleDenied = true;
+            self::assertSame(['entity.node.page.read'], $e->requiredPermissions());
+        }
+        self::assertTrue($crossBundleDenied);
+
+        // No-permission actor is rejected for both omitted and explicit published state.
+        $nobody = $this->actor('nobody', []);
+        foreach (
+            [
+                ['entity_type' => 'node', 'bundle' => 'article'],
+                ['entity_type' => 'node', 'bundle' => 'article', 'state' => 'published'],
+            ] as $idx => $input
+        ) {
+            $denied = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    $input,
+                    new ExecutionContext($nobody, 'rp-list-nobody-' . $idx),
+                ));
+            } catch (AuthorizationException $e) {
+                $denied = true;
+                self::assertSame(['entity.node.article.read'], $e->requiredPermissions());
+            }
+            self::assertTrue($denied);
+        }
+    }
+
+    public function testReadPublishedOnlyActorInEntityGetReturnsPublishedAndHidesNonPublishedWithoutOracle(): void
+    {
+        $editor = $this->actor('editor', [
+            'entity.node.article.create',
+            'entity.node.article.publish',
+            'entity.node.page.create',
+            'entity.node.page.publish',
+        ]);
+
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'get_draft', 'fields' => ['title' => 'Draft'], 'state' => 'draft'],
+            new ExecutionContext($editor, 'rp-get-seed-1'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'get_review', 'fields' => ['title' => 'Review'], 'state' => 'in_review'],
+            new ExecutionContext($editor, 'rp-get-seed-2'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'get_pub', 'fields' => ['title' => 'Published'], 'state' => 'published'],
+            new ExecutionContext($editor, 'rp-get-seed-3'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'get_archived', 'fields' => ['title' => 'Archived'], 'state' => 'archived'],
+            new ExecutionContext($editor, 'rp-get-seed-4'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'page', 'id' => 'get_page_pub', 'fields' => ['title' => 'Page Published'], 'state' => 'published'],
+            new ExecutionContext($editor, 'rp-get-seed-5'),
+        ));
+
+        // Full .read actor gets draft, in_review, published, and archived entities.
+        $fullReader = $this->actor('full_reader', ['entity.node.article.read']);
+        foreach (['get_draft' => 'draft', 'get_review' => 'in_review', 'get_pub' => 'published', 'get_archived' => 'archived'] as $id => $expectedState) {
+            $res = $this->bus->execute(new OperationRequest(
+                'entity.get',
+                ['id' => $id],
+                new ExecutionContext($fullReader, 'rp-get-full-' . $id),
+            ));
+            $entity = $res->data['entity'];
+            self::assertIsArray($entity);
+            self::assertSame($id, $entity['id']);
+            self::assertSame($expectedState, $entity['state']);
+        }
+
+        // .read_published-only actor gets published entity.
+        $pubReader = $this->actor('pub_reader', ['entity.node.article.read_published']);
+        $this->policyChecks = [];
+        $getInput = ['id' => 'get_pub'];
+        $pubRes = $this->bus->execute(new OperationRequest(
+            'entity.get',
+            $getInput,
+            new ExecutionContext($pubReader, 'rp-get-pub'),
+        ));
+        $pubEntity = $pubRes->data['entity'];
+        self::assertIsArray($pubEntity);
+        self::assertSame('get_pub', $pubEntity['id']);
+        self::assertSame('published', $pubEntity['state']);
+
+        // Verify fallback policy check context for .read_published.
+        $entityChecks = $this->entityScopedPolicyChecks();
+        self::assertCount(2, $entityChecks);
+        self::assertSame(['entity.node.article.read'], $entityChecks[0]['permissions']);
+        self::assertSame(['entity.node.article.read_published'], $entityChecks[1]['permissions']);
+        self::assertSame('entity.get', $entityChecks[1]['operation']);
+        self::assertSame('node', $entityChecks[1]['context']['entity_type'] ?? null);
+        self::assertSame('article', $entityChecks[1]['context']['bundle'] ?? null);
+        self::assertSame('rp-get-pub', $entityChecks[1]['context']['correlationId'] ?? null);
+        self::assertFalse($entityChecks[1]['context']['dryRun'] ?? null);
+        self::assertSame($getInput, $entityChecks[1]['context']['input'] ?? null);
+
+        // Nonexistent ID baseline error message.
+        $missingMessage = null;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.get',
+                ['id' => 'get_nonexistent'],
+                new ExecutionContext($pubReader, 'rp-get-missing'),
+            ));
+        } catch (EntityNotFoundException $e) {
+            $missingMessage = $e->getMessage();
+        }
+        self::assertSame('Entity "get_nonexistent" was not found.', $missingMessage);
+
+        // Draft, in_review, and archived IDs throw the exact same EntityNotFoundException shape (no existence oracle).
+        foreach (['get_draft', 'get_review', 'get_archived'] as $hiddenId) {
+            $caughtNotFound = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.get',
+                    ['id' => $hiddenId],
+                    new ExecutionContext($pubReader, 'rp-get-hidden-' . $hiddenId),
+                ));
+            } catch (EntityNotFoundException $e) {
+                $caughtNotFound = true;
+                self::assertSame(sprintf('Entity "%s" was not found.', $hiddenId), $e->getMessage());
+            }
+            self::assertTrue($caughtNotFound, sprintf('Expected EntityNotFoundException for hidden entity "%s".', $hiddenId));
+        }
+
+        // Cross-bundle isolation: article.read_published does not grant page.get.
+        $crossBundleDenied = false;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.get',
+                ['id' => 'get_page_pub'],
+                new ExecutionContext($pubReader, 'rp-get-cross-bundle'),
+            ));
+        } catch (AuthorizationException $e) {
+            $crossBundleDenied = true;
+            self::assertSame(['entity.node.page.read'], $e->requiredPermissions());
+        }
+        self::assertTrue($crossBundleDenied);
+
+        // No-permission actor receives AuthorizationException on both published and draft entities.
+        $nobody = $this->actor('nobody', []);
+        foreach (['get_pub', 'get_draft'] as $id) {
+            $denied = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.get',
+                    ['id' => $id],
+                    new ExecutionContext($nobody, 'rp-get-nobody-' . $id),
+                ));
+            } catch (AuthorizationException $e) {
+                $denied = true;
+                self::assertSame(['entity.node.article.read'], $e->requiredPermissions());
+            }
+            self::assertTrue($denied, sprintf('Expected AuthorizationException for nobody on "%s".', $id));
+        }
+    }
+
+    public function testReadPublishedPermissionIsRejectedByRevisionsReferencesAndAllMutations(): void
+    {
+        $editor = $this->actor('editor', [
+            'entity.node.article.create',
+            'entity.node.article.publish',
+        ]);
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'pub_only_target', 'fields' => ['title' => 'Published Target'], 'state' => 'published'],
+            new ExecutionContext($editor, 'rp-nonleak-seed'),
+        ));
+
+        $pubReader = $this->actor('pub_reader', ['entity.node.article.read_published']);
+
+        $rejectedCalls = [
+            ['entity.revisions', ['id' => 'pub_only_target'], ['entity.node.article.read']],
+            ['entity.references', ['id' => 'pub_only_target'], ['entity.node.article.read']],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Nope'], 'state' => 'draft'], ['entity.node.article.create']],
+            ['entity.create', ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['title' => 'Nope'], 'state' => 'published'], ['entity.node.article.create', 'entity.node.article.publish']],
+            ['entity.update', ['id' => 'pub_only_target', 'fields' => ['title' => 'Mutated']], ['entity.node.article.update']],
+            ['entity.delete', ['id' => 'pub_only_target'], ['entity.node.article.delete']],
+            ['entity.transition', ['id' => 'pub_only_target', 'state' => 'archived'], ['entity.node.article.update']],
+            ['entity.transition', ['id' => 'pub_only_target', 'state' => 'published'], ['entity.node.article.publish']],
+        ];
+
+        foreach ($rejectedCalls as $idx => [$operation, $input, $expectedPermissions]) {
+            $caught = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    $operation,
+                    $input,
+                    new ExecutionContext($pubReader, 'rp-nonleak-' . $idx),
+                ));
+            } catch (AuthorizationException $e) {
+                $caught = true;
+                self::assertSame($expectedPermissions, $e->requiredPermissions(), sprintf('Unexpected required permissions for %s.', $operation));
+            }
+            self::assertTrue($caught, sprintf('Operation "%s" must reject .read_published-only actors.', $operation));
+        }
+    }
+
     private function assertNoEntityScopedPolicyChecks(): void
     {
         foreach ($this->policyChecks as $check) {
@@ -524,6 +911,17 @@ final class EntityPermissionEnforcementTest extends TestCase
                 'Operation-level entity RBAC must not run on scope mismatch.',
             );
         }
+    }
+
+    /**
+     * @return list<array{actor: string, operation: string, permissions: list<string>, context: array<string, mixed>}>
+     */
+    private function entityScopedPolicyChecks(): array
+    {
+        return array_values(array_filter(
+            $this->policyChecks,
+            static fn(array $check): bool => $check['permissions'] !== [],
+        ));
     }
 
     /**

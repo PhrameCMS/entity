@@ -7,11 +7,13 @@ namespace PhrameCms\Entity\Tests\Operation;
 use PhrameCms\Config\ConfigModule;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\OperationVisibilityEnforcerInterface;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Schema\ValidationResult;
@@ -94,8 +96,8 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'bundle.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_storage.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_instance.attach' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
-            'entity.list' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
-            'entity.get' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
+            'entity.list' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
+            'entity.get' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
             'entity.create' => ['perms' => [], 'discovery' => ['entity.*.*.create'], 'mutates' => true, 'dryRun' => true],
             'entity.update' => ['perms' => [], 'discovery' => ['entity.*.*.update'], 'mutates' => true, 'dryRun' => true],
             'entity.delete' => ['perms' => [], 'discovery' => ['entity.*.*.delete'], 'mutates' => true, 'dryRun' => true],
@@ -583,6 +585,81 @@ final class OperationMetadataAndSchemaTest extends TestCase
         $emptyTypeSchema = $emptyProps['type'] ?? null;
         self::assertIsArray($emptyTypeSchema);
         self::assertArrayNotHasKey('enum', $emptyTypeSchema);
+    }
+
+    public function testOperationVisibilityEnforcerDiscoversOnlyListAndGetForReadPublishedActor(): void
+    {
+        $visibilityEnforcer = new class implements OperationVisibilityEnforcerInterface {
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {}
+
+            public function canDiscover(ActorInterface $actor, OperationMetadata $metadata): bool
+            {
+                $scopes = $actor->scopes();
+
+                foreach ($metadata->requiredPermissions as $required) {
+                    if (!in_array($required, $scopes, true)) {
+                        return false;
+                    }
+                }
+
+                if ($metadata->discoveryPermissionPatterns === []) {
+                    return true;
+                }
+
+                foreach ($metadata->discoveryPermissionPatterns as $pattern) {
+                    $regex = '/^' . str_replace('\*', '[^.]+', preg_quote($pattern, '/')) . '$/';
+                    foreach ($scopes as $scope) {
+                        if (preg_match($regex, $scope) === 1) {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+        };
+
+        $readPublishedActor = new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'public_reader';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function scopes(): array
+            {
+                return ['entity.node.article.read_published'];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+
+        $discoverable = [];
+        foreach ($this->registry->all() as $operation) {
+            if ($visibilityEnforcer->canDiscover($readPublishedActor, $operation->metadata())) {
+                $discoverable[] = $operation->metadata()->name;
+            }
+        }
+        sort($discoverable);
+
+        self::assertSame(['entity.get', 'entity.list'], $discoverable);
     }
 
     /**

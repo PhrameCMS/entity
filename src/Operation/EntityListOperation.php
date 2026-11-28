@@ -6,6 +6,7 @@ namespace PhrameCms\Entity\Operation;
 
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
@@ -96,7 +97,7 @@ final readonly class EntityListOperation implements OperationInterface
             requiredPermissions: [],
             mutatesState: false,
             supportsDryRun: false,
-            discoveryPermissionPatterns: ['entity.*.*.read'],
+            discoveryPermissionPatterns: ['entity.*.*.read', 'entity.*.*.read_published'],
         );
     }
 
@@ -105,19 +106,37 @@ final readonly class EntityListOperation implements OperationInterface
         $entityType = EntityOperationSchemas::requireString($input, 'entity_type');
         $bundle = EntityOperationSchemas::requireString($input, 'bundle');
 
-        $permission = sprintf('entity.%s.%s.read', $entityType, $bundle);
-        $this->policyEnforcer->assertAllowed(
-            actor: $context->actor,
-            operation: $this->metadata()->name,
-            requiredPermissions: [$permission],
-            context: [
-                'input' => $input,
-                'dryRun' => $context->dryRun,
-                'correlationId' => $context->correlationId,
-                'entity_type' => $entityType,
-                'bundle' => $bundle,
-            ],
-        );
+        $readPermission = sprintf('entity.%s.%s.read', $entityType, $bundle);
+        $readPublishedPermission = sprintf('entity.%s.%s.read_published', $entityType, $bundle);
+        $policyContext = [
+            'input' => $input,
+            'dryRun' => $context->dryRun,
+            'correlationId' => $context->correlationId,
+            'entity_type' => $entityType,
+            'bundle' => $bundle,
+        ];
+
+        $publishedOnly = false;
+        try {
+            $this->policyEnforcer->assertAllowed(
+                actor: $context->actor,
+                operation: $this->metadata()->name,
+                requiredPermissions: [$readPermission],
+                context: $policyContext,
+            );
+        } catch (AuthorizationException $readDenied) {
+            try {
+                $this->policyEnforcer->assertAllowed(
+                    actor: $context->actor,
+                    operation: $this->metadata()->name,
+                    requiredPermissions: [$readPublishedPermission],
+                    context: $policyContext,
+                );
+                $publishedOnly = true;
+            } catch (AuthorizationException) {
+                throw $readDenied;
+            }
+        }
 
         $state = null;
         if (array_key_exists('state', $input)) {
@@ -129,6 +148,31 @@ final readonly class EntityListOperation implements OperationInterface
         }
 
         $filters = EntityOperationSchemas::optionalObject($input, 'filters');
+
+        if ($publishedOnly) {
+            if ($state !== null && $state !== WorkflowState::Published) {
+                throw AuthorizationException::denied(
+                    actorId: $context->actor->id(),
+                    operation: $this->metadata()->name,
+                    requiredPermissions: [$readPermission],
+                    reason: sprintf(
+                        'Published-only read access cannot query workflow state "%s".',
+                        $state->value,
+                    ),
+                );
+            }
+
+            if (array_key_exists('state', $filters) && $filters['state'] !== WorkflowState::Published->value) {
+                throw AuthorizationException::denied(
+                    actorId: $context->actor->id(),
+                    operation: $this->metadata()->name,
+                    requiredPermissions: [$readPermission],
+                    reason: 'Published-only read access cannot filter on non-published workflow states.',
+                );
+            }
+
+            $state = WorkflowState::Published;
+        }
 
         /** @var list<array{field: string, direction: 'asc'|'desc'}> $sort */
         $sort = [];
