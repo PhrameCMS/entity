@@ -6,6 +6,7 @@ namespace PhrameCms\Entity\Tests\Event;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\Storage\InMemoryConfigStorage;
@@ -21,6 +22,7 @@ use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Database\Exception\TransactionException;
 use PhrameCms\Entity\Event\EntityPostDeleteEvent;
@@ -37,7 +39,9 @@ use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Storage\DatabaseEntityRepository;
+use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 use PhrameCms\Entity\Workflow\WorkflowState;
+use RuntimeException;
 use Throwable;
 
 final class EntityLifecycleEventsTest extends TestCase
@@ -603,6 +607,469 @@ final class EntityLifecycleEventsTest extends TestCase
         $repository->delete($published->id);
 
         self::assertNull($repository->findById('ent_null_1'));
+
+        // Also ensure null dispatcher inside an outer transaction commits cleanly.
+        $connection->transactional(static function () use ($repository): void {
+            $nested = $repository->create('content', 'article', ['title' => 'Nested Null', 'slug' => 'nested-null'], 'usr_1', ActorType::Human, id: 'ent_null_2');
+            $repository->update($nested->id, ['title' => 'Nested Null Updated'], 'usr_1', ActorType::Human);
+            $repository->transition($nested->id, WorkflowState::Published, 'usr_1', ActorType::Human);
+            $repository->delete($nested->id);
+        });
+
+        self::assertNull($repository->findById('ent_null_2'));
+    }
+
+    /**
+     * @return iterable<string, array{0: string}>
+     */
+    public static function connectionDriverProvider(): iterable
+    {
+        yield 'memory' => ['memory'];
+        yield 'sqlite' => ['sqlite'];
+    }
+
+    #[DataProvider('connectionDriverProvider')]
+    public function testOuterTransactionalDefersPostCommitEventsUntilCommitInOrder(string $driver): void
+    {
+        $connection = $this->createConnectionForDriver($driver);
+        (new EntitySchemaInstaller($connection))->install();
+
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        /** @var list<object> $allEvents */
+        $allEvents = [];
+        /** @var list<object> $preEvents */
+        $preEvents = [];
+        /** @var list<object> $postEvents */
+        $postEvents = [];
+        /** @var list<bool> $inTransactionOnPreEvents */
+        $inTransactionOnPreEvents = [];
+        /** @var list<bool> $inTransactionOnPostEvents */
+        $inTransactionOnPostEvents = [];
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use (&$allEvents, &$preEvents, &$inTransactionOnPreEvents, $connection): void {
+            $allEvents[] = $event;
+            $preEvents[] = $event;
+            $inTransactionOnPreEvents[] = $connection->inTransaction();
+        });
+        $provider->addListener(EntityPreDeleteEvent::class, static function (EntityPreDeleteEvent $event) use (&$allEvents, &$preEvents, &$inTransactionOnPreEvents, $connection): void {
+            $allEvents[] = $event;
+            $preEvents[] = $event;
+            $inTransactionOnPreEvents[] = $connection->inTransaction();
+        });
+        $provider->addListener(EntityPostSaveEvent::class, static function (EntityPostSaveEvent $event) use (&$allEvents, &$postEvents, &$inTransactionOnPostEvents, $connection): void {
+            $allEvents[] = $event;
+            $postEvents[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+        });
+        $provider->addListener(EntityTransitionedEvent::class, static function (EntityTransitionedEvent $event) use (&$allEvents, &$postEvents, &$inTransactionOnPostEvents, $connection): void {
+            $allEvents[] = $event;
+            $postEvents[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+        });
+        $provider->addListener(EntityPostDeleteEvent::class, static function (EntityPostDeleteEvent $event) use (&$allEvents, &$postEvents, &$inTransactionOnPostEvents, $connection): void {
+            $allEvents[] = $event;
+            $postEvents[] = $event;
+            $inTransactionOnPostEvents[] = $connection->inTransaction();
+        });
+
+        $created = null;
+        $updated = null;
+        $published = null;
+
+        $connection->transactional(static function () use (
+            $repository,
+            &$created,
+            &$updated,
+            &$published,
+            &$preEvents,
+            &$postEvents,
+        ): void {
+            $created = $repository->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Deferred Create', 'slug' => 'deferred-create'],
+                actorId: 'usr_author',
+                actorType: ActorType::Human,
+                id: 'ent_outer_1',
+            );
+            self::assertCount(1, $preEvents);
+            self::assertSame([], $postEvents);
+
+            $updated = $repository->update(
+                entityId: 'ent_outer_1',
+                fields: ['title' => 'Deferred Update'],
+                actorId: 'agt_editor',
+                actorType: ActorType::Agent,
+            );
+            self::assertCount(2, $preEvents);
+            self::assertSame([], $postEvents);
+
+            $published = $repository->transition(
+                entityId: 'ent_outer_1',
+                target: WorkflowState::Published,
+                actorId: 'usr_publisher',
+                actorType: ActorType::Human,
+            );
+            self::assertCount(2, $preEvents);
+            self::assertSame([], $postEvents);
+
+            $repository->delete('ent_outer_1');
+            self::assertCount(3, $preEvents);
+            self::assertSame([], $postEvents);
+        });
+
+        self::assertFalse($connection->inTransaction());
+        self::assertNull($repository->findById('ent_outer_1'));
+        self::assertNotNull($created);
+        self::assertNotNull($updated);
+        self::assertNotNull($published);
+
+        // Pre-events ran synchronously inside the outer transaction; post-events ran strictly after commit.
+        self::assertSame([true, true, true], $inTransactionOnPreEvents);
+        self::assertSame([false, false, false, false], $inTransactionOnPostEvents);
+        self::assertCount(4, $postEvents);
+        self::assertCount(7, $allEvents);
+
+        self::assertInstanceOf(EntityPreSaveEvent::class, $allEvents[0]);
+        self::assertInstanceOf(EntityPreSaveEvent::class, $allEvents[1]);
+        self::assertInstanceOf(EntityPreDeleteEvent::class, $allEvents[2]);
+
+        self::assertInstanceOf(EntityPostSaveEvent::class, $postEvents[0]);
+        self::assertTrue($postEvents[0]->isNew);
+        self::assertNull($postEvents[0]->previousRecord);
+        self::assertSame($created->toArray(), $postEvents[0]->record->toArray());
+        self::assertSame('usr_author', $postEvents[0]->actorId);
+        self::assertSame(ActorType::Human, $postEvents[0]->actorType);
+
+        self::assertInstanceOf(EntityPostSaveEvent::class, $postEvents[1]);
+        self::assertFalse($postEvents[1]->isNew);
+        self::assertSame($created->toArray(), $postEvents[1]->previousRecord?->toArray());
+        self::assertSame($updated->toArray(), $postEvents[1]->record->toArray());
+        self::assertSame('agt_editor', $postEvents[1]->actorId);
+        self::assertSame(ActorType::Agent, $postEvents[1]->actorType);
+
+        self::assertInstanceOf(EntityTransitionedEvent::class, $postEvents[2]);
+        self::assertSame(WorkflowState::Draft, $postEvents[2]->fromState);
+        self::assertSame(WorkflowState::Published, $postEvents[2]->toState);
+        self::assertSame($published->toArray(), $postEvents[2]->record->toArray());
+        self::assertSame('usr_publisher', $postEvents[2]->actorId);
+        self::assertSame(ActorType::Human, $postEvents[2]->actorType);
+
+        self::assertInstanceOf(EntityPostDeleteEvent::class, $postEvents[3]);
+        self::assertSame($published->toArray(), $postEvents[3]->record->toArray());
+    }
+
+    #[DataProvider('connectionDriverProvider')]
+    public function testOuterTransactionRollbackDispatchesZeroPostCommitEventsForEachOperation(string $driver): void
+    {
+        $connection = $this->createConnectionForDriver($driver);
+        (new EntitySchemaInstaller($connection))->install();
+
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        $recorder = new class {
+            /** @var list<object> */
+            public array $preEvents = [];
+
+            /** @var list<object> */
+            public array $postEvents = [];
+
+            public function reset(): void
+            {
+                $this->preEvents = [];
+                $this->postEvents = [];
+            }
+        };
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use ($recorder): void {
+            $recorder->preEvents[] = $event;
+        });
+        $provider->addListener(EntityPreDeleteEvent::class, static function (EntityPreDeleteEvent $event) use ($recorder): void {
+            $recorder->preEvents[] = $event;
+        });
+        $provider->addListener(EntityPostSaveEvent::class, static function (EntityPostSaveEvent $event) use ($recorder): void {
+            $recorder->postEvents[] = $event;
+        });
+        $provider->addListener(EntityTransitionedEvent::class, static function (EntityTransitionedEvent $event) use ($recorder): void {
+            $recorder->postEvents[] = $event;
+        });
+        $provider->addListener(EntityPostDeleteEvent::class, static function (EntityPostDeleteEvent $event) use ($recorder): void {
+            $recorder->postEvents[] = $event;
+        });
+
+        // 1. Rollback after create()
+        $caughtCreate = null;
+        try {
+            $connection->transactional(static function () use ($repository, $recorder): void {
+                $repository->create('content', 'article', ['title' => 'Temp', 'slug' => 'temp'], 'usr_1', ActorType::Human, id: 'ent_outer_rb_create');
+                self::assertNotNull($repository->findById('ent_outer_rb_create'));
+                self::assertSame([], $recorder->postEvents);
+
+                throw new RuntimeException('Abort outer create');
+            });
+        } catch (RuntimeException $e) {
+            $caughtCreate = $e;
+        }
+        self::assertInstanceOf(RuntimeException::class, $caughtCreate);
+        self::assertSame('Abort outer create', $caughtCreate->getMessage());
+
+        self::assertFalse($connection->inTransaction());
+        self::assertNull($repository->findById('ent_outer_rb_create'));
+        self::assertCount(1, $recorder->preEvents);
+        self::assertSame([], $recorder->postEvents);
+
+        // Seed a committed entity for update/transition/delete rollback scenarios
+        $seeded = $repository->create('content', 'article', ['title' => 'Seeded', 'slug' => 'seeded'], 'usr_1', ActorType::Human, id: 'ent_outer_rb_seed');
+        self::assertCount(1, $recorder->postEvents);
+        $recorder->reset();
+
+        // 2. Rollback after update()
+        $caughtUpdate = null;
+        try {
+            $connection->transactional(static function () use ($repository, $recorder): void {
+                $repository->update('ent_outer_rb_seed', ['title' => 'Rolled Back Title'], 'usr_1', ActorType::Human);
+                self::assertSame([], $recorder->postEvents);
+
+                throw new RuntimeException('Abort outer update');
+            });
+        } catch (RuntimeException $e) {
+            $caughtUpdate = $e;
+        }
+        self::assertInstanceOf(RuntimeException::class, $caughtUpdate);
+        self::assertSame('Abort outer update', $caughtUpdate->getMessage());
+
+        $afterUpdateRollback = $repository->findById('ent_outer_rb_seed');
+        self::assertNotNull($afterUpdateRollback);
+        self::assertSame($seeded->toArray(), $afterUpdateRollback->toArray());
+        self::assertCount(1, $recorder->preEvents);
+        self::assertSame([], $recorder->postEvents);
+
+        // 3. Rollback after transition()
+        $recorder->reset();
+        $caughtTransition = null;
+        try {
+            $connection->transactional(static function () use ($repository, $recorder): void {
+                $repository->transition('ent_outer_rb_seed', WorkflowState::Published, 'usr_1', ActorType::Human);
+                self::assertSame([], $recorder->postEvents);
+
+                throw new RuntimeException('Abort outer transition');
+            });
+        } catch (RuntimeException $e) {
+            $caughtTransition = $e;
+        }
+        self::assertInstanceOf(RuntimeException::class, $caughtTransition);
+        self::assertSame('Abort outer transition', $caughtTransition->getMessage());
+
+        $afterTransitionRollback = $repository->findById('ent_outer_rb_seed');
+        self::assertNotNull($afterTransitionRollback);
+        self::assertSame(WorkflowState::Draft, $afterTransitionRollback->state);
+        self::assertSame([], $recorder->postEvents);
+
+        // 4. Rollback after delete()
+        $recorder->reset();
+        $caughtDelete = null;
+        try {
+            $connection->transactional(static function () use ($repository, $recorder): void {
+                $repository->delete('ent_outer_rb_seed');
+                self::assertNull($repository->findById('ent_outer_rb_seed'));
+                self::assertSame([], $recorder->postEvents);
+
+                throw new RuntimeException('Abort outer delete');
+            });
+        } catch (RuntimeException $e) {
+            $caughtDelete = $e;
+        }
+        self::assertInstanceOf(RuntimeException::class, $caughtDelete);
+        self::assertSame('Abort outer delete', $caughtDelete->getMessage());
+
+        self::assertNotNull($repository->findById('ent_outer_rb_seed'));
+        self::assertCount(1, $recorder->preEvents);
+        self::assertSame([], $recorder->postEvents);
+
+        // 5. Subsequent committed transaction fires only its own event (no stale queued callbacks leaked)
+        $recorder->reset();
+        $committedUpdate = $connection->transactional(static function () use ($repository): EntityRecord {
+            return $repository->update('ent_outer_rb_seed', ['title' => 'Committed After Rollbacks'], 'usr_2', ActorType::Human);
+        });
+
+        self::assertCount(1, $recorder->postEvents);
+        self::assertInstanceOf(EntityPostSaveEvent::class, $recorder->postEvents[0]);
+        self::assertSame($committedUpdate->toArray(), $recorder->postEvents[0]->record->toArray());
+        self::assertSame('Committed After Rollbacks', $repository->findById('ent_outer_rb_seed')->fields['title']);
+    }
+
+    #[DataProvider('connectionDriverProvider')]
+    public function testManualBeginTransactionAndNestedTransactionsDeferAndDiscardPostCommitEvents(string $driver): void
+    {
+        $connection = $this->createConnectionForDriver($driver);
+        (new EntitySchemaInstaller($connection))->install();
+
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        $postEvents = self::newEventList();
+        $inTransactionFlags = self::newBoolList();
+
+        $provider->addListener(EntityPostSaveEvent::class, static function (EntityPostSaveEvent $event) use (&$postEvents, &$inTransactionFlags, $connection): void {
+            $postEvents[] = $event;
+            $inTransactionFlags[] = $connection->inTransaction();
+        });
+
+        // 1. Manual beginTransaction() + commit()
+        $connection->beginTransaction();
+        $created = $repository->create('content', 'article', ['title' => 'Manual Commit', 'slug' => 'manual-commit'], 'usr_1', ActorType::Human, id: 'ent_manual_1');
+        self::assertEmptyEventList($postEvents);
+
+        $connection->commit();
+        self::assertCount(1, $postEvents);
+        self::assertSame([false], $inTransactionFlags);
+        self::assertInstanceOf(EntityPostSaveEvent::class, $postEvents[0]);
+        self::assertSame($created->toArray(), $postEvents[0]->record->toArray());
+
+        // 2. Manual beginTransaction() + rollback()
+        $postEvents = self::newEventList();
+        $inTransactionFlags = self::newBoolList();
+        $connection->beginTransaction();
+        $repository->update('ent_manual_1', ['title' => 'Manual Rollback'], 'usr_1', ActorType::Human);
+        self::assertEmptyEventList($postEvents);
+        $connection->rollback();
+        self::assertEmptyEventList($postEvents);
+        $afterManualRollback = $repository->findById('ent_manual_1');
+        self::assertNotNull($afterManualRollback);
+        self::assertSame('Manual Commit', $afterManualRollback->fields['title']);
+
+        // 3. Nested transactional(): inner commits, outer commits -> fires only after outermost commit
+        $postEvents = self::newEventList();
+        $inTransactionFlags = self::newBoolList();
+        $connection->transactional(static function () use ($connection, $repository, &$postEvents): void {
+            $connection->transactional(static function () use ($repository): void {
+                $repository->update('ent_manual_1', ['title' => 'Nested Committed'], 'usr_1', ActorType::Human);
+            });
+            // Inner transaction committed, but outer is still open -> must still be deferred!
+            self::assertEmptyEventList($postEvents);
+        });
+        self::assertCount(1, $postEvents);
+        self::assertSame([false], $inTransactionFlags);
+        $afterNestedCommit = $repository->findById('ent_manual_1');
+        self::assertNotNull($afterNestedCommit);
+        self::assertSame('Nested Committed', $afterNestedCommit->fields['title']);
+
+        // 4. Nested transactional(): inner commits, outer rolls back -> zero post-commit events
+        $postEvents = self::newEventList();
+        $caughtNested = null;
+        try {
+            $connection->transactional(static function () use ($connection, $repository, &$postEvents): void {
+                $connection->transactional(static function () use ($repository): void {
+                    $repository->update('ent_manual_1', ['title' => 'Nested Rolled Back'], 'usr_1', ActorType::Human);
+                });
+                self::assertEmptyEventList($postEvents);
+
+                throw new RuntimeException('Outer rollback after inner commit');
+            });
+        } catch (RuntimeException $e) {
+            $caughtNested = $e;
+        }
+        self::assertInstanceOf(RuntimeException::class, $caughtNested);
+        self::assertSame('Outer rollback after inner commit', $caughtNested->getMessage());
+
+        self::assertEmptyEventList($postEvents);
+        $afterNestedRollback = $repository->findById('ent_manual_1');
+        self::assertNotNull($afterNestedRollback);
+        self::assertSame('Nested Committed', $afterNestedRollback->fields['title']);
+    }
+
+    public function testStandaloneCallsOnSqliteFirePreAndPostEventsIdentically(): void
+    {
+        $connection = $this->createConnectionForDriver('sqlite');
+        $provider = new ListenerProvider();
+        $dispatcher = new EventDispatcher($provider);
+        $repository = $this->createArticleRepository($connection, $dispatcher);
+
+        /** @var list<class-string> $sequence */
+        $sequence = [];
+        /** @var list<bool> $inTransactionOnPost */
+        $inTransactionOnPost = [];
+
+        $provider->addListener(EntityPreSaveEvent::class, static function (EntityPreSaveEvent $event) use (&$sequence): void {
+            $sequence[] = $event::class;
+        });
+        $provider->addListener(EntityPostSaveEvent::class, static function (EntityPostSaveEvent $event) use (&$sequence, &$inTransactionOnPost, $connection, $repository): void {
+            $sequence[] = $event::class;
+            $inTransactionOnPost[] = $connection->inTransaction();
+            self::assertNotNull($repository->findById($event->record->id));
+        });
+        $provider->addListener(EntityTransitionedEvent::class, static function (EntityTransitionedEvent $event) use (&$sequence, &$inTransactionOnPost, $connection, $repository): void {
+            $sequence[] = $event::class;
+            $inTransactionOnPost[] = $connection->inTransaction();
+            self::assertSame($event->toState, $repository->findById($event->record->id)?->state);
+        });
+        $provider->addListener(EntityPreDeleteEvent::class, static function (EntityPreDeleteEvent $event) use (&$sequence): void {
+            $sequence[] = $event::class;
+        });
+        $provider->addListener(EntityPostDeleteEvent::class, static function (EntityPostDeleteEvent $event) use (&$sequence, &$inTransactionOnPost, $connection, $repository): void {
+            $sequence[] = $event::class;
+            $inTransactionOnPost[] = $connection->inTransaction();
+            self::assertNull($repository->findById($event->record->id));
+        });
+
+        $repository->create('content', 'article', ['title' => 'SQLite Standalone', 'slug' => 'sqlite-standalone'], 'usr_1', ActorType::Human, id: 'ent_sqlite_standalone');
+        $repository->update('ent_sqlite_standalone', ['title' => 'SQLite Updated'], 'usr_1', ActorType::Human);
+        $repository->transition('ent_sqlite_standalone', WorkflowState::Published, 'usr_1', ActorType::Human);
+        $repository->delete('ent_sqlite_standalone');
+
+        self::assertSame([
+            EntityPreSaveEvent::class,
+            EntityPostSaveEvent::class,
+            EntityPreSaveEvent::class,
+            EntityPostSaveEvent::class,
+            EntityTransitionedEvent::class,
+            EntityPreDeleteEvent::class,
+            EntityPostDeleteEvent::class,
+        ], $sequence);
+        self::assertSame([false, false, false, false], $inTransactionOnPost);
+    }
+
+    /**
+     * @return list<object>
+     */
+    private static function newEventList(): array
+    {
+        return [];
+    }
+
+    /**
+     * @return list<bool>
+     */
+    private static function newBoolList(): array
+    {
+        return [];
+    }
+
+    /**
+     * @param list<object> $events
+     */
+    private static function assertEmptyEventList(array $events): void
+    {
+        self::assertSame([], $events);
+    }
+
+    private function createConnectionForDriver(string $driver): ConnectionInterface
+    {
+        if ($driver === 'sqlite') {
+            if (!extension_loaded('pdo_sqlite')) {
+                self::markTestSkipped('ext-pdo_sqlite is not loaded in this PHP environment.');
+            }
+
+            return DbalConnection::fromDsn('sqlite::memory:');
+        }
+
+        return new InMemoryConnection();
     }
 
     private function createArticleRepository(

@@ -393,7 +393,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             ),
         );
 
-        $this->eventDispatcher?->dispatch(new EntityPostSaveEvent(
+        $this->dispatchAfterCommit(new EntityPostSaveEvent(
             record: $record,
             isNew: true,
             previousRecord: null,
@@ -520,7 +520,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             ),
         );
 
-        $this->eventDispatcher?->dispatch(new EntityPostSaveEvent(
+        $this->dispatchAfterCommit(new EntityPostSaveEvent(
             record: $updated,
             isNew: false,
             previousRecord: $existing,
@@ -618,7 +618,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             ),
         );
 
-        $this->eventDispatcher?->dispatch(new EntityTransitionedEvent(
+        $this->dispatchAfterCommit(new EntityTransitionedEvent(
             record: $transitioned,
             fromState: $existing->state,
             toState: $target,
@@ -659,7 +659,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->delete();
         });
 
-        $this->eventDispatcher?->dispatch(new EntityPostDeleteEvent($existing));
+        $this->dispatchAfterCommit(new EntityPostDeleteEvent($existing));
     }
 
     public function findReferencing(string $targetId, int $limit = 50): array
@@ -1195,6 +1195,22 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 $instance->fieldName,
             ));
         }
+    }
+
+    /**
+     * Dispatches a post-commit lifecycle event via ConnectionInterface::afterCommit()
+     * so listeners observe committed state even inside caller-managed outer transactions.
+     */
+    private function dispatchAfterCommit(object $event): void
+    {
+        $dispatcher = $this->eventDispatcher;
+        if ($dispatcher === null) {
+            return;
+        }
+
+        $this->connection->afterCommit(static function () use ($dispatcher, $event): void {
+            $dispatcher->dispatch($event);
+        });
     }
 
     /**
