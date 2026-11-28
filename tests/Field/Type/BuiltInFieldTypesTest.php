@@ -6,6 +6,7 @@ namespace PhrameCms\Entity\Tests\Field\Type;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Exception\EntityException;
@@ -106,6 +107,59 @@ final class BuiltInFieldTypesTest extends TestCase
                 self::fail('Expected EntityException for invalid string constraints.');
             } catch (EntityException) {
                 $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testStringFieldTypePatternValidationAcceptsDelimitersAndUnicodeAndRejectsMalformedRegex(): void
+    {
+        $type = new StringFieldType();
+
+        $validCases = [
+            'slash' => ['^[a-z]+/[a-z]+$', 'foo/bar', 'foo-bar'],
+            'escaped_slash' => ['^[a-z]+\/[a-z]+$', 'foo/bar', 'foo-bar'],
+            'hash' => ['^[a-z]+#[0-9]+$', 'item#42', 'item42'],
+            'tilde' => ['^[a-z]+~[0-9]+$', 'tag~1', 'tag1'],
+            'combined_delimiters' => ['^[a-z]+/[a-z]+#[0-9]+~[a-z]+$', 'a/b#1~c', 'a/b#1-c'],
+            'unicode_class' => ['^\p{L}+$', 'Æble', '123'],
+            'utf8_literal' => ['^café/[a-z]+$', 'café/latte', 'cafe/latte'],
+        ];
+
+        foreach ($validCases as $name => [$pattern, $matchingValue, $nonMatchingValue]) {
+            $storage = new FieldStorageDefinition('content', 'code', 'string', settings: ['pattern' => $pattern]);
+            $instance = new FieldInstanceDefinition('content', 'article', 'code', 'Code');
+            $schema = $type->jsonSchema($storage, $instance);
+            self::assertSame($pattern, $schema['pattern'], sprintf('Expected pattern preserved on storage for "%s".', $name));
+            self::assertTrue($type->validate($matchingValue, $storage, $instance)->isValid(), sprintf('Expected matching value for "%s".', $name));
+            self::assertFalse($type->validate($nonMatchingValue, $storage, $instance)->isValid(), sprintf('Expected non-matching value for "%s".', $name));
+
+            $overrideStorage = new FieldStorageDefinition('content', 'code', 'string');
+            $overrideInstance = new FieldInstanceDefinition('content', 'article', 'code', 'Code', constraints: ['pattern' => $pattern]);
+            $overrideSchema = $type->jsonSchema($overrideStorage, $overrideInstance);
+            self::assertSame($pattern, $overrideSchema['pattern'], sprintf('Expected pattern preserved on instance for "%s".', $name));
+            self::assertTrue($type->validate($matchingValue, $overrideStorage, $overrideInstance)->isValid());
+            self::assertFalse($type->validate($nonMatchingValue, $overrideStorage, $overrideInstance)->isValid());
+        }
+
+        $malformedPatterns = [
+            '[unclosed',
+            '(abc',
+            '*invalid',
+            'abc\\',
+        ];
+
+        foreach ($malformedPatterns as $badPattern) {
+            $storage = new FieldStorageDefinition('content', 'title', 'string');
+            $instance = new FieldInstanceDefinition('content', 'article', 'title', 'Title', constraints: ['pattern' => $badPattern]);
+
+            try {
+                $type->jsonSchema($storage, $instance);
+                self::fail(sprintf('Expected EntityException for malformed pattern "%s".', $badPattern));
+            } catch (EntityException $exception) {
+                self::assertStringContainsString('Constraint "pattern"', $exception->getMessage());
+                self::assertStringContainsString($badPattern, $exception->getMessage());
+                self::assertStringContainsString('content.title', $exception->getMessage());
+                self::assertInstanceOf(CoreException::class, $exception->getPrevious());
             }
         }
     }

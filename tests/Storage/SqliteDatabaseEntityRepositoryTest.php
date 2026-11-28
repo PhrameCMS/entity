@@ -98,6 +98,11 @@ final class SqliteDatabaseEntityRepositoryTest extends DatabaseEntityRepositoryT
                 return $this->inner->transactional($callback);
             }
 
+            public function afterCommit(callable $callback): void
+            {
+                $this->inner->afterCommit($callback);
+            }
+
             public function query(): QueryBuilderInterface
             {
                 return $this->inner->query();

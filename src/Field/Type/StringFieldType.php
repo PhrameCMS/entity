@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Field\Type;
 
+use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
@@ -49,6 +50,21 @@ final readonly class StringFieldType extends AbstractFieldType
                     $storage->entityType,
                     $storage->name,
                 ));
+            }
+
+            try {
+                $this->validateAgainstSchema('', ['pattern' => $pattern], $instance);
+            } catch (CoreException $exception) {
+                throw new EntityException(
+                    sprintf(
+                        'Constraint "pattern" (%s) on field "%s.%s" is not a valid regular expression: %s',
+                        $pattern,
+                        $storage->entityType,
+                        $storage->name,
+                        $exception->getMessage(),
+                    ),
+                    previous: $exception,
+                );
             }
 
             $schema['pattern'] = $pattern;

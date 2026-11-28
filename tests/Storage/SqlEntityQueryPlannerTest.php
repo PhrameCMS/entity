@@ -425,6 +425,11 @@ final class SqlEntityQueryPlannerTest extends TestCase
                 return $this->memory->transactional($callback);
             }
 
+            public function afterCommit(callable $callback): void
+            {
+                $this->memory->afterCommit($callback);
+            }
+
             public function query(): QueryBuilderInterface
             {
                 return $this->memory->query();

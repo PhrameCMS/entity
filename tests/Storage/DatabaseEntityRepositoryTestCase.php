@@ -12,13 +12,16 @@ use PhrameCms\Config\Storage\InMemoryConfigStorage;
 use PhrameCms\Config\Storage\InMemorySnapshotStore;
 use PhrameCms\Core\Event\EventDispatcher;
 use PhrameCms\Core\Event\ListenerProvider;
+use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
@@ -1575,6 +1578,174 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('field name');
         $repository->rebuildFieldIndex(fieldName: 'BadField');
+    }
+
+    public function testValidateAndNormalizeFieldsWrapsCoreExceptionAcrossValidatorAndFieldTypeBoundaries(): void
+    {
+        $registry = $this->createEmptyBundleRegistry();
+        $registry->saveFieldStorage(new FieldStorageDefinition('note', 'title', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('note', 'blank', 'title', 'Title'));
+
+        $alterState = new class {
+            public bool $injectBadPattern = true;
+        };
+        $listenerProvider = new ListenerProvider();
+        $listenerProvider->addListener(
+            BundleSchemaAlterEvent::class,
+            static function (BundleSchemaAlterEvent $event) use ($alterState): void {
+                if (!$alterState->injectBadPattern) {
+                    return;
+                }
+
+                /** @var array<string, mixed> $props */
+                $props = $event->schema['properties'];
+                $props['title'] = ['type' => 'string', 'pattern' => '[unclosed'];
+                $event->schema['properties'] = $props;
+            },
+        );
+
+        $connection = $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: FieldTypeRegistry::withBuiltInTypes(),
+            schemaCompiler: new BundleSchemaCompiler(
+                $registry,
+                FieldTypeRegistry::withBuiltInTypes(),
+                new EventDispatcher($listenerProvider),
+            ),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaInstaller: new EntitySchemaInstaller($connection),
+        );
+
+        // 1. Malformed regex injected via BundleSchemaAlterEvent triggers CoreException in JsonSchemaValidator,
+        //    which DatabaseEntityRepository must wrap as EntityException on create() and update().
+        try {
+            $repository->create('note', 'blank', ['title' => 'Hello'], 'usr_1', ActorType::Human, id: 'ent_wrap_1');
+            self::fail('Expected EntityException when schema validator throws CoreException on create.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Entity fields validation failed for "note.blank"', $e->getMessage());
+            self::assertInstanceOf(CoreException::class, $e->getPrevious());
+        }
+
+        $alterState->injectBadPattern = false;
+        $repository->create('note', 'blank', ['title' => 'Hello'], 'usr_1', ActorType::Human, id: 'ent_wrap_1');
+
+        $alterState->injectBadPattern = true;
+        try {
+            $repository->update('ent_wrap_1', ['title' => 'Updated'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException when schema validator throws CoreException on update.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Entity fields validation failed for "note.blank"', $e->getMessage());
+            self::assertInstanceOf(CoreException::class, $e->getPrevious());
+        }
+
+        // 2. FieldTypeInterface::validate() throwing CoreException (single and multi-value) wraps in EntityException,
+        //    while throwing EntityException propagates unchanged.
+        $coreCrashType = new class implements FieldTypeInterface {
+            public function type(): string
+            {
+                return 'core_crash';
+            }
+
+            public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+            {
+                return ['type' => 'string'];
+            }
+
+            public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
+            {
+                throw new CoreException('Custom core regex crash.');
+            }
+
+            public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+
+            public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+        };
+
+        $entityFailType = new class implements FieldTypeInterface {
+            public function type(): string
+            {
+                return 'entity_fail';
+            }
+
+            public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+            {
+                return ['type' => 'string'];
+            }
+
+            public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
+            {
+                throw new EntityException('Domain field failure.');
+            }
+
+            public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+
+            public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+        };
+
+        $customTypes = new FieldTypeRegistry([
+            ...array_values(FieldTypeRegistry::withBuiltInTypes()->all()),
+            $coreCrashType,
+            $entityFailType,
+        ]);
+        $customConfigManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $customRegistry = new ConfigEntitySchemaRegistry($customConfigManager, $customTypes);
+        $customRegistry->saveEntityType(new EntityTypeDefinition('note', 'Note'));
+        $customRegistry->saveBundle(new BundleDefinition('note', 'custom', 'Custom'));
+        $customRegistry->saveFieldStorage(new FieldStorageDefinition('note', 'single_bad', 'core_crash'));
+        $customRegistry->saveFieldStorage(new FieldStorageDefinition('note', 'multi_bad', 'core_crash', cardinality: 2));
+        $customRegistry->saveFieldStorage(new FieldStorageDefinition('note', 'entity_bad', 'entity_fail'));
+        $customRegistry->saveFieldInstance(new FieldInstanceDefinition('note', 'custom', 'single_bad', 'Single'));
+        $customRegistry->saveFieldInstance(new FieldInstanceDefinition('note', 'custom', 'multi_bad', 'Multi'));
+        $customRegistry->saveFieldInstance(new FieldInstanceDefinition('note', 'custom', 'entity_bad', 'Entity'));
+
+        $customRepo = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $customRegistry,
+            fieldTypeRegistry: $customTypes,
+        );
+
+        try {
+            $customRepo->create('note', 'custom', ['single_bad' => 'v'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException when single field validate throws CoreException.');
+        } catch (EntityException $e) {
+            self::assertSame('Field "single_bad" validation failed: Custom core regex crash.', $e->getMessage());
+            self::assertInstanceOf(CoreException::class, $e->getPrevious());
+        }
+
+        try {
+            $customRepo->create('note', 'custom', ['multi_bad' => ['v']], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException when multi-value field validate throws CoreException.');
+        } catch (EntityException $e) {
+            self::assertSame('Field "multi_bad[0]" validation failed: Custom core regex crash.', $e->getMessage());
+            self::assertInstanceOf(CoreException::class, $e->getPrevious());
+        }
+
+        try {
+            $customRepo->create('note', 'custom', ['entity_bad' => 'v'], 'usr_1', ActorType::Human);
+            self::fail('Expected EntityException rethrown unchanged.');
+        } catch (EntityException $e) {
+            self::assertSame('Domain field failure.', $e->getMessage());
+            self::assertNull($e->getPrevious());
+        }
     }
 
     /**

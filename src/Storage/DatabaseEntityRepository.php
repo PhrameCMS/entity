@@ -9,6 +9,7 @@ use DateTimeZone;
 use JsonException;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
+use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
@@ -18,6 +19,7 @@ use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Event\EntityPostDeleteEvent;
 use PhrameCms\Entity\Event\EntityPostSaveEvent;
@@ -1012,7 +1014,17 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     private function validateAndNormalizeFields(string $entityType, string $bundle, array $fields): array
     {
         $compiledSchema = $this->schemaCompiler->compile($entityType, $bundle);
-        $schemaResult = $this->schemaValidator->validate($fields, $compiledSchema);
+
+        try {
+            $schemaResult = $this->schemaValidator->validate($fields, $compiledSchema);
+        } catch (EntityException $exception) {
+            throw $exception;
+        } catch (CoreException $exception) {
+            throw new EntityException(
+                sprintf('Entity fields validation failed for "%s.%s": %s', $entityType, $bundle, $exception->getMessage()),
+                previous: $exception,
+            );
+        }
 
         if (!$schemaResult->isValid()) {
             $messages = [];
@@ -1060,20 +1072,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
                 $normalizedItems = [];
                 foreach ($rawValue as $index => $item) {
-                    $itemResult = $fieldType->validate($item, $storage, $instance);
-                    if (!$itemResult->isValid()) {
-                        $itemMessages = [];
-                        foreach ($itemResult->errors as $error) {
-                            $itemMessages[] = $error->message;
-                        }
-
-                        throw new EntityException(sprintf(
-                            'Field "%s[%d]" validation failed: %s',
-                            $fieldName,
-                            $index,
-                            implode('; ', $itemMessages),
-                        ));
-                    }
+                    $this->validateFieldValue($fieldType, $item, $storage, $instance, sprintf('%s[%d]', $fieldName, $index));
 
                     $normalizedItem = $fieldType->normalize($item, $storage);
                     if ($storage->type === 'entity_reference') {
@@ -1087,19 +1086,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 continue;
             }
 
-            $fieldResult = $fieldType->validate($rawValue, $storage, $instance);
-            if (!$fieldResult->isValid()) {
-                $fieldMessages = [];
-                foreach ($fieldResult->errors as $error) {
-                    $fieldMessages[] = $error->message;
-                }
-
-                throw new EntityException(sprintf(
-                    'Field "%s" validation failed: %s',
-                    $fieldName,
-                    implode('; ', $fieldMessages),
-                ));
-            }
+            $this->validateFieldValue($fieldType, $rawValue, $storage, $instance, $fieldName);
 
             $normalizedValue = $fieldType->normalize($rawValue, $storage);
             if ($storage->type === 'entity_reference') {
@@ -1110,6 +1097,41 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         }
 
         return $normalized;
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private function validateFieldValue(
+        FieldTypeInterface $fieldType,
+        mixed $value,
+        FieldStorageDefinition $storage,
+        FieldInstanceDefinition $instance,
+        string $fieldLabel,
+    ): void {
+        try {
+            $result = $fieldType->validate($value, $storage, $instance);
+        } catch (EntityException $exception) {
+            throw $exception;
+        } catch (CoreException $exception) {
+            throw new EntityException(
+                sprintf('Field "%s" validation failed: %s', $fieldLabel, $exception->getMessage()),
+                previous: $exception,
+            );
+        }
+
+        if (!$result->isValid()) {
+            $messages = [];
+            foreach ($result->errors as $error) {
+                $messages[] = $error->message;
+            }
+
+            throw new EntityException(sprintf(
+                'Field "%s" validation failed: %s',
+                $fieldLabel,
+                implode('; ', $messages),
+            ));
+        }
     }
 
     /**

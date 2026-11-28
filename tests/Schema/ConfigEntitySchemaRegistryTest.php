@@ -674,6 +674,54 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $registry->getBundle('content', 'corrupt_tpl');
     }
 
+    public function testSaveFieldStorageAndFieldInstanceRejectMalformedStringPatternsWithoutPersisting(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+
+        // Malformed pattern on new field storage fails without writing config.
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'string', settings: ['pattern' => '[unclosed']));
+            self::fail('Expected EntityException for malformed pattern on saveFieldStorage.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('[unclosed', $e->getMessage());
+        }
+        self::assertFalse($storage->exists('field.storage.content.code'));
+
+        // Save valid storage, then verify update with malformed pattern fails without overwriting.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'string', settings: ['pattern' => '^[a-z]+/[0-9]+$']));
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'string', settings: ['pattern' => '*invalid']));
+            self::fail('Expected EntityException for malformed pattern on storage update.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('*invalid', $e->getMessage());
+        }
+        self::assertSame('^[a-z]+/[0-9]+$', $registry->getFieldStorage('content', 'code')?->settings['pattern'] ?? null);
+
+        // Malformed pattern on new field instance fails without writing config.
+        try {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'code', 'Code', constraints: ['pattern' => '(abc']));
+            self::fail('Expected EntityException for malformed pattern on saveFieldInstance.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('(abc', $e->getMessage());
+        }
+        self::assertFalse($storage->exists('field.instance.content.article.code'));
+
+        // Save valid instance, then verify update with malformed pattern fails without overwriting.
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'code', 'Code', constraints: ['pattern' => '^[a-z]+#[0-9]+$']));
+        try {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'code', 'Code', constraints: ['pattern' => 'abc\\']));
+            self::fail('Expected EntityException for malformed pattern on instance update.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('abc\\', $e->getMessage());
+        }
+        self::assertSame('^[a-z]+#[0-9]+$', $registry->getFieldInstance('content', 'article', 'code')?->constraints['pattern'] ?? null);
+    }
+
     private function createConfigManager(InMemoryConfigStorage $storage): ConfigManager
     {
         $clock = new SystemClock(new DateTimeZone('UTC'));

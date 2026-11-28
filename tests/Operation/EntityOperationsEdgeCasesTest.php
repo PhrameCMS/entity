@@ -17,6 +17,7 @@ use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
+use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Event\EntityPostDeleteEvent;
 use PhrameCms\Entity\Event\EntityPostSaveEvent;
@@ -28,6 +29,7 @@ use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Operation\EntityCreateOperation;
 use PhrameCms\Entity\Operation\EntityDeleteOperation;
 use PhrameCms\Entity\Operation\EntityListOperation;
@@ -36,6 +38,7 @@ use PhrameCms\Entity\Operation\EntityReferencesOperation;
 use PhrameCms\Entity\Operation\EntityTransitionOperation;
 use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
 use PhrameCms\Entity\Operation\EntityUpdateOperation;
+use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
 use PhrameCms\Entity\Workflow\WorkflowState;
@@ -1073,6 +1076,255 @@ final class EntityOperationsEdgeCasesTest extends TestCase
                 }
             }
         }
+    }
+
+    public function testStringPatternValidationOnSchemaOperationsAndEndToEndEntityOperations(): void
+    {
+        $schemaRegistry = $this->kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $schemaRegistry);
+
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'pat-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'pat-2')));
+
+        // 1. field_storage.create rejects malformed pattern on create (live & dry_run) without persisting.
+        foreach (['[unclosed', '(abc', '*invalid', 'abc\\'] as $badPattern) {
+            foreach ([true, false] as $dryRun) {
+                $threw = false;
+                try {
+                    $this->bus->execute(new OperationRequest(
+                        'field_storage.create',
+                        [
+                            'entity_type' => 'node',
+                            'name' => 'code',
+                            'type' => 'string',
+                            'settings' => ['pattern' => $badPattern],
+                        ],
+                        new ExecutionContext($this->actor, 'pat-storage-bad', dryRun: $dryRun),
+                    ));
+                } catch (EntityException $e) {
+                    $threw = true;
+                    self::assertStringContainsString($badPattern, $e->getMessage());
+                }
+                self::assertTrue($threw);
+                self::assertNull($schemaRegistry->getFieldStorage('node', 'code'));
+            }
+        }
+
+        // Save valid string storage, then verify update with malformed pattern fails without overwriting.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'node',
+                'name' => 'code',
+                'type' => 'string',
+                'settings' => ['pattern' => '^[a-z]+/[a-z]+$'],
+            ],
+            new ExecutionContext($this->actor, 'pat-3'),
+        ));
+
+        foreach ([true, false] as $dryRun) {
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_storage.create',
+                    [
+                        'entity_type' => 'node',
+                        'name' => 'code',
+                        'type' => 'string',
+                        'settings' => ['pattern' => '(unclosed'],
+                    ],
+                    new ExecutionContext($this->actor, 'pat-storage-upd-bad', dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $threw = true;
+                self::assertStringContainsString('(unclosed', $e->getMessage());
+            }
+            self::assertTrue($threw);
+            self::assertStoragePattern($schemaRegistry, 'node', 'code', '^[a-z]+/[a-z]+$');
+        }
+
+        // 2. field_instance.attach rejects malformed pattern on attach (live & dry_run) without persisting.
+        foreach (['[unclosed', '*invalid'] as $badPattern) {
+            foreach ([true, false] as $dryRun) {
+                $threw = false;
+                try {
+                    $this->bus->execute(new OperationRequest(
+                        'field_instance.attach',
+                        [
+                            'entity_type' => 'node',
+                            'bundle' => 'article',
+                            'field_name' => 'code',
+                            'label' => 'Code',
+                            'constraints' => ['pattern' => $badPattern],
+                        ],
+                        new ExecutionContext($this->actor, 'pat-inst-bad', dryRun: $dryRun),
+                    ));
+                } catch (EntityException $e) {
+                    $threw = true;
+                    self::assertStringContainsString($badPattern, $e->getMessage());
+                }
+                self::assertTrue($threw);
+                self::assertNull($schemaRegistry->getFieldInstance('node', 'article', 'code'));
+            }
+        }
+
+        // Direct FieldInstanceAttachOperation with default FieldTypeRegistry fallback also rejects malformed pattern.
+        $directAttachOp = new FieldInstanceAttachOperation($schemaRegistry);
+        $threwDirectAttach = false;
+        try {
+            $directAttachOp->execute(
+                [
+                    'entity_type' => 'node',
+                    'bundle' => 'article',
+                    'field_name' => 'code',
+                    'label' => 'Code',
+                    'constraints' => ['pattern' => '[unclosed'],
+                ],
+                new ExecutionContext($this->actor, 'pat-inst-direct', dryRun: true),
+            );
+        } catch (EntityException $e) {
+            $threwDirectAttach = true;
+            self::assertStringContainsString('[unclosed', $e->getMessage());
+        }
+        self::assertTrue($threwDirectAttach);
+
+        // Custom FieldTypeRegistry passed to FieldInstanceAttachOperation is respected (not overridden by default).
+        $customAttachOp = new FieldInstanceAttachOperation($schemaRegistry, new FieldTypeRegistry());
+        $threwCustomAttach = false;
+        try {
+            $customAttachOp->execute(
+                [
+                    'entity_type' => 'node',
+                    'bundle' => 'article',
+                    'field_name' => 'code',
+                    'label' => 'Code',
+                ],
+                new ExecutionContext($this->actor, 'pat-inst-custom', dryRun: true),
+            );
+        } catch (UnknownFieldTypeException) {
+            $threwCustomAttach = true;
+        }
+        self::assertTrue($threwCustomAttach);
+
+        // Attach valid instance with Unicode + /, #, ~ delimiters, then reject malformed update without overwriting.
+        $validInstancePattern = '^\p{L}+/[a-z]+#[0-9]+~[a-z]+$';
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'code',
+                'label' => 'Code',
+                'required' => true,
+                'constraints' => ['pattern' => $validInstancePattern],
+            ],
+            new ExecutionContext($this->actor, 'pat-4'),
+        ));
+
+        foreach ([true, false] as $dryRun) {
+            $threw = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_instance.attach',
+                    [
+                        'entity_type' => 'node',
+                        'bundle' => 'article',
+                        'field_name' => 'code',
+                        'label' => 'Code',
+                        'required' => true,
+                        'constraints' => ['pattern' => '[broken'],
+                    ],
+                    new ExecutionContext($this->actor, 'pat-inst-upd-bad', dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $threw = true;
+                self::assertStringContainsString('[broken', $e->getMessage());
+            }
+            self::assertTrue($threw);
+            self::assertInstancePattern($schemaRegistry, 'node', 'article', 'code', $validInstancePattern);
+        }
+
+        // 3. End-to-end validation on entity.create and entity.update (live & dry_run).
+        foreach ([true, false] as $dryRun) {
+            $threwInvalidCreate = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.create',
+                    ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['code' => 'bad-format']],
+                    new ExecutionContext($this->actor, 'pat-create-bad', dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $threwInvalidCreate = true;
+                self::assertStringContainsString('pattern', strtolower($e->getMessage()));
+            }
+            self::assertTrue($threwInvalidCreate);
+        }
+
+        $dryCreateValid = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['code' => 'Æble/foo#42~bar']],
+            new ExecutionContext($this->actor, 'pat-create-dry-ok', dryRun: true),
+        ));
+        self::assertSame('Æble/foo#42~bar', self::requireMap(self::requireMap($dryCreateValid->data['entity'])['fields'])['code']);
+
+        $created = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'fields' => ['code' => 'Æble/foo#42~bar']],
+            new ExecutionContext($this->actor, 'pat-create-ok'),
+        ));
+        $entityId = (string) $created->target;
+
+        foreach ([true, false] as $dryRun) {
+            $threwInvalidUpdate = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.update',
+                    ['id' => $entityId, 'fields' => ['code' => 'invalid']],
+                    new ExecutionContext($this->actor, 'pat-upd-bad', dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $threwInvalidUpdate = true;
+                self::assertStringContainsString('pattern', strtolower($e->getMessage()));
+            }
+            self::assertTrue($threwInvalidUpdate);
+        }
+
+        $dryUpdateValid = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $entityId, 'fields' => ['code' => 'Øl/bar#7~baz']],
+            new ExecutionContext($this->actor, 'pat-upd-dry-ok', dryRun: true),
+        ));
+        self::assertSame('Øl/bar#7~baz', self::requireMap(self::requireMap($dryUpdateValid->data['entity'])['fields'])['code']);
+
+        $updated = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $entityId, 'fields' => ['code' => 'Øl/bar#7~baz']],
+            new ExecutionContext($this->actor, 'pat-upd-ok'),
+        ));
+        self::assertSame('Øl/bar#7~baz', self::requireMap(self::requireMap($updated->data['entity'])['fields'])['code']);
+    }
+
+    private static function assertStoragePattern(
+        EntitySchemaRegistryInterface $schemaRegistry,
+        string $entityType,
+        string $fieldName,
+        string $expectedPattern,
+    ): void {
+        $storage = $schemaRegistry->getFieldStorage($entityType, $fieldName);
+        self::assertNotNull($storage);
+        self::assertSame($expectedPattern, $storage->settings['pattern'] ?? null);
+    }
+
+    private static function assertInstancePattern(
+        EntitySchemaRegistryInterface $schemaRegistry,
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        string $expectedPattern,
+    ): void {
+        $instance = $schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
+        self::assertNotNull($instance);
+        self::assertSame($expectedPattern, $instance->constraints['pattern'] ?? null);
     }
 
     /**

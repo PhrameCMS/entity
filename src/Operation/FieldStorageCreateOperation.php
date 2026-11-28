@@ -13,6 +13,8 @@ use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Field\Type\StringFieldType;
+use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
 final readonly class FieldStorageCreateOperation implements OperationInterface
@@ -142,6 +144,14 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
                     implode(', ', $attachedBundles),
                 ));
             }
+        }
+
+        $fieldType = $this->fieldTypeRegistry->get($type);
+        if ($fieldType instanceof StringFieldType) {
+            $fieldType->jsonSchema(
+                $definition,
+                new FieldInstanceDefinition($entityType, 'validation', $name, $name),
+            );
         }
 
         $before = $existing?->toArray();

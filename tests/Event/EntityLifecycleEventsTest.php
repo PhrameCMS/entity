@@ -510,6 +510,11 @@ final class EntityLifecycleEventsTest extends TestCase
                 }
             }
 
+            public function afterCommit(callable $callback): void
+            {
+                $this->inner->afterCommit($callback);
+            }
+
             public function query(): QueryBuilderInterface
             {
                 return $this->inner->query();

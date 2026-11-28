@@ -285,6 +285,7 @@ final class EntityModule implements ModuleInterface
             FieldInstanceAttachOperation::class,
             static fn(ContainerInterface $container): FieldInstanceAttachOperation => new FieldInstanceAttachOperation(
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );

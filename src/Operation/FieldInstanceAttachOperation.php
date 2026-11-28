@@ -9,14 +9,21 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 
 final readonly class FieldInstanceAttachOperation implements OperationInterface
 {
+    private FieldTypeRegistryInterface $fieldTypeRegistry;
+
     public function __construct(
         private EntitySchemaRegistryInterface $schemaRegistry,
-    ) {}
+        ?FieldTypeRegistryInterface $fieldTypeRegistry = null,
+    ) {
+        $this->fieldTypeRegistry = $fieldTypeRegistry ?? FieldTypeRegistry::withBuiltInTypes();
+    }
 
     public function metadata(): OperationMetadata
     {
@@ -124,7 +131,8 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
             ));
         }
 
-        if ($this->schemaRegistry->getFieldStorage($entityType, $fieldName) === null) {
+        $storage = $this->schemaRegistry->getFieldStorage($entityType, $fieldName);
+        if ($storage === null) {
             throw new SchemaConflictException(sprintf(
                 'Cannot attach field instance "%s.%s.%s": field storage "%s.%s" does not exist.',
                 $entityType,
@@ -134,6 +142,8 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
                 $fieldName,
             ));
         }
+
+        $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
 
         $existing = $this->schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
         $before = $existing?->toArray();

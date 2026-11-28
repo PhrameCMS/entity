@@ -13,6 +13,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\FieldInstanceConfigSchemaProvider;
@@ -289,6 +290,14 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             }
         }
 
+        $fieldType = $this->fieldTypeRegistry->get($definition->type);
+        if ($fieldType instanceof StringFieldType) {
+            $fieldType->jsonSchema(
+                $definition,
+                new FieldInstanceDefinition($definition->entityType, 'validation', $definition->name, $definition->name),
+            );
+        }
+
         $configName = self::fieldStorageConfigName($definition->entityType, $definition->name);
 
         try {
@@ -403,7 +412,8 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             ));
         }
 
-        if ($this->getFieldStorage($definition->entityType, $definition->fieldName) === null) {
+        $storage = $this->getFieldStorage($definition->entityType, $definition->fieldName);
+        if ($storage === null) {
             throw new SchemaConflictException(sprintf(
                 'Cannot attach field instance "%s.%s.%s": field storage "%s.%s" does not exist.',
                 $definition->entityType,
@@ -413,6 +423,8 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                 $definition->fieldName,
             ));
         }
+
+        $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
 
         $configName = self::fieldInstanceConfigName($definition->entityType, $definition->bundle, $definition->fieldName);
 
