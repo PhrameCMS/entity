@@ -102,6 +102,8 @@ final class EntityModuleIntegrationTest extends TestCase
             'entity.references',
             'entity.revisions',
             'entity.transition',
+            'entity.upsert',
+            'entity.batch_create',
         ];
         foreach ($expectedOperations as $operationName) {
             self::assertTrue($operationRegistry->has($operationName), sprintf('Missing operation "%s".', $operationName));

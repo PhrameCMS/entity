@@ -40,6 +40,7 @@ use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
 use PhrameCms\Entity\Operation\BundleCreateOperation;
+use PhrameCms\Entity\Operation\EntityBatchCreateOperation;
 use PhrameCms\Entity\Operation\EntityCreateOperation;
 use PhrameCms\Entity\Operation\EntityDeleteOperation;
 use PhrameCms\Entity\Operation\EntityFieldPreviewer;
@@ -51,6 +52,7 @@ use PhrameCms\Entity\Operation\EntitySchemaOperation;
 use PhrameCms\Entity\Operation\EntityTransitionOperation;
 use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
 use PhrameCms\Entity\Operation\EntityUpdateOperation;
+use PhrameCms\Entity\Operation\EntityUpsertOperation;
 use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Operation\SchemaApplyOperation;
@@ -414,6 +416,33 @@ final class EntityModule implements ModuleInterface
                 policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
                 clock: self::resolveTyped($container, ClockInterface::class),
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            EntityUpsertOperation::class,
+            static fn(ContainerInterface $container): EntityUpsertOperation => new EntityUpsertOperation(
+                repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
+                fieldPreviewer: self::resolveTyped($container, EntityFieldPreviewer::class),
+                connection: self::resolveTyped($container, ConnectionInterface::class),
+                clock: self::resolveTyped($container, ClockInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            EntityBatchCreateOperation::class,
+            static fn(ContainerInterface $container): EntityBatchCreateOperation => new EntityBatchCreateOperation(
+                repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                policyEnforcer: self::resolveTyped($container, PolicyEnforcerInterface::class),
+                fieldPreviewer: self::resolveTyped($container, EntityFieldPreviewer::class),
+                connection: self::resolveTyped($container, ConnectionInterface::class),
+                clock: self::resolveTyped($container, ClockInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );

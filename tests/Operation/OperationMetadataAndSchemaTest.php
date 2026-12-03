@@ -89,7 +89,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
         };
     }
 
-    public function testAllFourteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
+    public function testAllSixteenOperationsDeclareExpectedMetadataFlagsAndOutputSchemas(): void
     {
         $expected = [
             'entity.schema' => ['perms' => ['schema.read'], 'discovery' => [], 'mutates' => false, 'dryRun' => false],
@@ -106,6 +106,8 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'entity.references' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
             'entity.revisions' => ['perms' => [], 'discovery' => ['entity.*.*.read'], 'mutates' => false, 'dryRun' => false],
             'entity.transition' => ['perms' => [], 'discovery' => ['entity.*.*.update', 'entity.*.*.publish'], 'mutates' => true, 'dryRun' => true],
+            'entity.upsert' => ['perms' => [], 'discovery' => ['entity.*.*.create', 'entity.*.*.update'], 'mutates' => true, 'dryRun' => true],
+            'entity.batch_create' => ['perms' => [], 'discovery' => ['entity.*.*.create'], 'mutates' => true, 'dryRun' => true],
         ];
 
         foreach ($expected as $name => $spec) {
@@ -203,6 +205,20 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'bundle' => 'string',
                 'state' => 'string',
                 'log_message' => 'string',
+            ],
+            'entity.upsert' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'id' => 'string',
+                'match_by' => 'string',
+                'fields' => 'object',
+                'state' => 'string',
+                'log_message' => 'string',
+            ],
+            'entity.batch_create' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'items' => 'array',
             ],
         ];
 
@@ -352,6 +368,34 @@ final class OperationMetadataAndSchemaTest extends TestCase
 
         $r12 = $this->bus->execute(new OperationRequest('entity.delete', ['id' => $id], new ExecutionContext($this->actor, 'o-12')));
         $this->assertValidOutput('entity.delete', $r12->data);
+
+        $r13 = $this->bus->execute(new OperationRequest(
+            'entity.upsert',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'upsert_meta_1', 'fields' => ['title' => 'Upserted']],
+            new ExecutionContext($this->actor, 'o-13'),
+        ));
+        $this->assertValidOutput('entity.upsert', $r13->data);
+
+        $r14 = $this->bus->execute(new OperationRequest(
+            'entity.upsert',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'upsert_meta_1', 'fields' => ['title' => 'Upserted']],
+            new ExecutionContext($this->actor, 'o-14'),
+        ));
+        $this->assertValidOutput('entity.upsert', $r14->data);
+
+        $r15 = $this->bus->execute(new OperationRequest(
+            'entity.batch_create',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'items' => [
+                    ['fields' => ['title' => 'Batch One']],
+                    ['fields' => ['title' => 'Batch Two']],
+                ],
+            ],
+            new ExecutionContext($this->actor, 'o-15'),
+        ));
+        $this->assertValidOutput('entity.batch_create', $r15->data);
     }
 
     public function testInputSchemaValidationRejectsMissingBadTypesBoundariesAndExtraKeys(): void
@@ -539,6 +583,38 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => 123]],
             ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'bundle' => null]],
             ['entity.transition', ['id' => 'ent_1', 'state' => 'published', 'extra' => 1]],
+
+            // entity.upsert
+            ['entity.upsert', ['bundle' => 'article', 'id' => 'ent_1', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'id' => 'ent_1', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'ent_1']],
+            ['entity.upsert', ['entity_type' => 'Bad', 'bundle' => 'article', 'id' => 'ent_1', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'Bad', 'id' => 'ent_1', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => '', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => str_repeat('a', 65), 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'match_by' => 'Bad', 'fields' => []]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'ent_1', 'fields' => 'bad']],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'ent_1', 'fields' => [], 'state' => 'bogus']],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'ent_1', 'fields' => [], 'log_message' => 9]],
+            ['entity.upsert', ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'ent_1', 'fields' => [], 'extra' => 1]],
+
+            // entity.batch_create
+            ['entity.batch_create', ['bundle' => 'article', 'items' => [['fields' => []]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'items' => [['fields' => []]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article']],
+            ['entity.batch_create', ['entity_type' => 'Bad', 'bundle' => 'article', 'items' => [['fields' => []]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'Bad', 'items' => [['fields' => []]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => []]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => array_fill(0, 101, ['fields' => []])]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => 'bad']],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['id' => 'only_id']]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => 'bad']]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => [], 'id' => '']]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => [], 'id' => str_repeat('a', 65)]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => [], 'state' => 'bogus']]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => [], 'log_message' => 9]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => [], 'extra' => 1]]]],
+            ['entity.batch_create', ['entity_type' => 'node', 'bundle' => 'article', 'items' => [['fields' => []]], 'extra' => 1]],
         ];
 
         foreach ($invalidCases as $idx => [$operation, $input]) {
