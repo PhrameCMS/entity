@@ -34,6 +34,8 @@ use PhrameCms\Entity\Field\Type\JsonFieldType;
 use PhrameCms\Entity\Field\Type\SlugFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Field\Type\TextFieldType;
+use PhrameCms\Entity\Internal\EntityFieldCodec;
+use PhrameCms\Entity\Internal\EntityFieldValidator;
 use PhrameCms\Entity\Operation\BundleCreateOperation;
 use PhrameCms\Entity\Operation\EntityCreateOperation;
 use PhrameCms\Entity\Operation\EntityDeleteOperation;
@@ -194,12 +196,31 @@ final class EntityModule implements ModuleInterface
         );
 
         $builder->singleton(
+            EntityFieldCodec::class,
+            static fn(ContainerInterface $container): EntityFieldCodec => new EntityFieldCodec(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+            ),
+        );
+
+        $builder->singleton(
+            EntityFieldValidator::class,
+            static fn(ContainerInterface $container): EntityFieldValidator => new EntityFieldValidator(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
+                schemaValidator: self::resolveTyped($container, SchemaValidatorInterface::class),
+            ),
+        );
+
+        $builder->singleton(
             DatabaseEntityFieldIndex::class,
             static fn(ContainerInterface $container): DatabaseEntityFieldIndex => new DatabaseEntityFieldIndex(
                 connection: self::resolveTyped($container, ConnectionInterface::class),
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
                 fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
                 schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
+                fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
             ),
         );
         $builder->alias(EntityFieldIndexInterface::class, DatabaseEntityFieldIndex::class);
@@ -230,6 +251,8 @@ final class EntityModule implements ModuleInterface
                     fieldIndexTable: $fieldIndexTable,
                     fieldIndex: self::resolveTyped($container, DatabaseEntityFieldIndex::class),
                     eventDispatcher: $eventDispatcher,
+                    fieldValidator: self::resolveTyped($container, EntityFieldValidator::class),
+                    fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
                 );
             },
         );
@@ -244,6 +267,8 @@ final class EntityModule implements ModuleInterface
                 schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
                 schemaValidator: self::resolveTyped($container, SchemaValidatorInterface::class),
                 repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                fieldValidator: self::resolveTyped($container, EntityFieldValidator::class),
+                fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
             ),
         );
 

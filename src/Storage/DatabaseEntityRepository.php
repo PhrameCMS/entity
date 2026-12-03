@@ -6,10 +6,8 @@ namespace PhrameCms\Entity\Storage;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use JsonException;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
-use PhrameCms\Core\Exception\CoreException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
@@ -19,7 +17,6 @@ use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
-use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Event\EntityPostDeleteEvent;
 use PhrameCms\Entity\Event\EntityPostSaveEvent;
@@ -29,6 +26,8 @@ use PhrameCms\Entity\Event\EntityTransitionedEvent;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
+use PhrameCms\Entity\Internal\EntityFieldCodec;
+use PhrameCms\Entity\Internal\EntityFieldValidator;
 use PhrameCms\Entity\Model\EntityPage;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Model\EntityRecord;
@@ -36,7 +35,6 @@ use PhrameCms\Entity\Model\EntityReferenceUsage;
 use PhrameCms\Entity\Model\EntityRevision;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
 use PhrameCms\Entity\Schema\EntityLabelResolver;
-use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use PhrameCms\Entity\Workflow\WorkflowState;
@@ -50,11 +48,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
     private readonly ClockInterface $clock;
 
-    private readonly BundleSchemaCompilerInterface $schemaCompiler;
-
-    private readonly SchemaValidatorInterface $schemaValidator;
-
     private readonly EntitySchemaInstaller $schemaInstaller;
+
+    private readonly EntityFieldValidator $fieldValidator;
+
+    private readonly EntityFieldCodec $fieldCodec;
 
     private readonly string $entitiesTable;
 
@@ -72,7 +70,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     public function __construct(
         private readonly ConnectionInterface $connection,
         private readonly EntitySchemaRegistryInterface $schemaRegistry,
-        private readonly FieldTypeRegistryInterface $fieldTypeRegistry,
+        FieldTypeRegistryInterface $fieldTypeRegistry,
         ?ClockInterface $clock = null,
         ?BundleSchemaCompilerInterface $schemaCompiler = null,
         ?SchemaValidatorInterface $schemaValidator = null,
@@ -83,10 +81,12 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
         ?DatabaseEntityFieldIndex $fieldIndex = null,
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
+        ?EntityFieldValidator $fieldValidator = null,
+        ?EntityFieldCodec $fieldCodec = null,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
-        $this->schemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
-        $this->schemaValidator = $schemaValidator ?? new JsonSchemaValidator();
+        $resolvedSchemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
+        $resolvedSchemaValidator = $schemaValidator ?? new JsonSchemaValidator();
         $this->schemaInstaller = $schemaInstaller ?? new EntitySchemaInstaller(
             $connection,
             null,
@@ -94,6 +94,16 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $revisionsTable,
             $referencesTable,
             $fieldIndexTable,
+        );
+        $this->fieldValidator = $fieldValidator ?? new EntityFieldValidator(
+            $schemaRegistry,
+            $fieldTypeRegistry,
+            $resolvedSchemaCompiler,
+            $resolvedSchemaValidator,
+        );
+        $this->fieldCodec = $fieldCodec ?? new EntityFieldCodec(
+            $schemaRegistry,
+            $fieldTypeRegistry,
         );
         $this->entitiesTable = $this->schemaInstaller->entitiesTable();
         $this->revisionsTable = $this->schemaInstaller->revisionsTable();
@@ -104,6 +114,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             schemaRegistry: $schemaRegistry,
             fieldTypeRegistry: $fieldTypeRegistry,
             schemaInstaller: $this->schemaInstaller,
+            fieldCodec: $this->fieldCodec,
         );
     }
 
@@ -297,7 +308,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
         $entityId = $id ?? 'ent_' . bin2hex(random_bytes(12));
         $resolvedState = $state ?? $bundleDefinition->defaultState;
-        $resolvedFields = $this->applyDefaultFieldValues($entityType, $bundle, $fields);
+        $resolvedFields = $this->fieldValidator->applyDefaultValues($entityType, $bundle, $fields);
 
         if ($this->eventDispatcher !== null) {
             $preSaveEvent = new EntityPreSaveEvent(
@@ -315,12 +326,17 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $resolvedFields = $preSaveEvent->fields;
         }
 
-        $normalizedFields = $this->validateAndNormalizeFields($entityType, $bundle, $resolvedFields);
+        $normalizedFields = $this->fieldValidator->validateAndNormalize(
+            $entityType,
+            $bundle,
+            $resolvedFields,
+            $this->findById(...),
+        );
 
         $revisionId = 'rev_' . bin2hex(random_bytes(12));
         $now = $this->clock->now()->setTimezone(new DateTimeZone('UTC'));
         $nowFormatted = $now->format(self::UTC_FORMAT);
-        $fieldsJson = self::encodeFields($normalizedFields);
+        $fieldsJson = $this->fieldCodec->encode($normalizedFields);
 
         $this->runInTransaction(function () use (
             $entityId,
@@ -370,7 +386,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         });
 
         $persistedNow = new DateTimeImmutable($nowFormatted);
-        $denormalizedFields = $this->decodeAndDenormalizeFields($entityType, $fieldsJson);
+        $denormalizedFields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsJson);
 
         $record = new EntityRecord(
             id: $entityId,
@@ -419,20 +435,12 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             throw EntityNotFoundException::forId($entityId);
         }
 
-        $instancesByName = [];
-        foreach ($this->schemaRegistry->listFieldInstances($existing->entityType, $existing->bundle) as $instance) {
-            $instancesByName[$instance->fieldName] = $instance;
-        }
-
-        $mergedFields = $existing->fields;
-        foreach ($fields as $fieldName => $value) {
-            if ($value === null && isset($instancesByName[$fieldName]) && !$instancesByName[$fieldName]->required) {
-                unset($mergedFields[$fieldName]);
-                continue;
-            }
-
-            $mergedFields[$fieldName] = $value;
-        }
+        $mergedFields = $this->fieldValidator->mergeUpdateFields(
+            $existing->entityType,
+            $existing->bundle,
+            $existing->fields,
+            $fields,
+        );
 
         if ($this->eventDispatcher !== null) {
             $preSaveEvent = new EntityPreSaveEvent(
@@ -450,11 +458,16 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $mergedFields = $preSaveEvent->fields;
         }
 
-        $normalizedFields = $this->validateAndNormalizeFields($existing->entityType, $existing->bundle, $mergedFields);
+        $normalizedFields = $this->fieldValidator->validateAndNormalize(
+            $existing->entityType,
+            $existing->bundle,
+            $mergedFields,
+            $this->findById(...),
+        );
         $revisionId = 'rev_' . bin2hex(random_bytes(12));
         $now = $this->clock->now()->setTimezone(new DateTimeZone('UTC'));
         $nowFormatted = $now->format(self::UTC_FORMAT);
-        $fieldsJson = self::encodeFields($normalizedFields);
+        $fieldsJson = $this->fieldCodec->encode($normalizedFields);
 
         $this->runInTransaction(function () use (
             $entityId,
@@ -496,7 +509,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $this->fieldIndex->syncEntity($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
         });
 
-        $denormalizedFields = $this->decodeAndDenormalizeFields($existing->entityType, $fieldsJson);
+        $denormalizedFields = $this->fieldCodec->decodeAndDenormalize($existing->entityType, $fieldsJson);
         $labelTemplate = $this->resolveLabelTemplate($existing->entityType, $existing->bundle);
 
         $updated = new EntityRecord(
@@ -799,7 +812,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 $entityType = self::requireRowString($row, 'entity_type');
                 $bundle = self::requireRowString($row, 'bundle');
                 $fieldsRaw = self::requireRowString($row, 'fields');
-                $fields = $this->decodeAndDenormalizeFields($entityType, $fieldsRaw);
+                $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
 
                 $indexedCount += $this->insertEntityReferences($sourceId, $entityType, $bundle, $fields);
             }
@@ -985,219 +998,6 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     }
 
     /**
-     * @param array<string, mixed> $fields
-     *
-     * @return array<string, mixed>
-     *
-     * @throws EntityException
-     */
-    private function applyDefaultFieldValues(string $entityType, string $bundle, array $fields): array
-    {
-        $resolved = $fields;
-
-        foreach ($this->schemaRegistry->listFieldInstances($entityType, $bundle) as $instance) {
-            if (!array_key_exists($instance->fieldName, $resolved) && $instance->defaultValue !== null) {
-                $resolved[$instance->fieldName] = $instance->defaultValue;
-            }
-        }
-
-        return $resolved;
-    }
-
-    /**
-     * @param array<string, mixed> $fields
-     *
-     * @return array<string, mixed>
-     *
-     * @throws EntityException
-     */
-    private function validateAndNormalizeFields(string $entityType, string $bundle, array $fields): array
-    {
-        $compiledSchema = $this->schemaCompiler->compile($entityType, $bundle);
-
-        try {
-            $schemaResult = $this->schemaValidator->validate($fields, $compiledSchema);
-        } catch (EntityException $exception) {
-            throw $exception;
-        } catch (CoreException $exception) {
-            throw new EntityException(
-                sprintf('Entity fields validation failed for "%s.%s": %s', $entityType, $bundle, $exception->getMessage()),
-                previous: $exception,
-            );
-        }
-
-        if (!$schemaResult->isValid()) {
-            $messages = [];
-            foreach ($schemaResult->errors as $error) {
-                $messages[] = sprintf('%s: %s', $error->path !== '' ? $error->path : '/', $error->message);
-            }
-
-            throw new EntityException(sprintf(
-                'Entity fields validation failed for "%s.%s": %s',
-                $entityType,
-                $bundle,
-                implode('; ', $messages),
-            ));
-        }
-
-        $normalized = $fields;
-
-        foreach ($this->schemaRegistry->listFieldInstances($entityType, $bundle) as $instance) {
-            $fieldName = $instance->fieldName;
-            if (!array_key_exists($fieldName, $fields)) {
-                continue;
-            }
-
-            $storage = $this->schemaRegistry->getFieldStorage($entityType, $fieldName);
-            if ($storage === null) {
-                throw new EntityException(sprintf(
-                    'Field storage "%s.%s" referenced by bundle "%s" was not found.',
-                    $entityType,
-                    $fieldName,
-                    $bundle,
-                ));
-            }
-
-            $fieldType = $this->fieldTypeRegistry->get($storage->type);
-            $rawValue = $fields[$fieldName];
-
-            if ($storage->isMultiple()) {
-                if (!is_array($rawValue) || !array_is_list($rawValue)) {
-                    throw new EntityException(sprintf(
-                        'Multi-value field "%s" expects a list array, got %s.',
-                        $fieldName,
-                        get_debug_type($rawValue),
-                    ));
-                }
-
-                $normalizedItems = [];
-                foreach ($rawValue as $index => $item) {
-                    $this->validateFieldValue($fieldType, $item, $storage, $instance, sprintf('%s[%d]', $fieldName, $index));
-
-                    $normalizedItem = $fieldType->normalize($item, $storage);
-                    if ($storage->type === 'entity_reference') {
-                        $this->validateEntityReferenceTarget($normalizedItem, $storage, $instance);
-                    }
-
-                    $normalizedItems[] = $normalizedItem;
-                }
-
-                $normalized[$fieldName] = $normalizedItems;
-                continue;
-            }
-
-            $this->validateFieldValue($fieldType, $rawValue, $storage, $instance, $fieldName);
-
-            $normalizedValue = $fieldType->normalize($rawValue, $storage);
-            if ($storage->type === 'entity_reference') {
-                $this->validateEntityReferenceTarget($normalizedValue, $storage, $instance);
-            }
-
-            $normalized[$fieldName] = $normalizedValue;
-        }
-
-        return $normalized;
-    }
-
-    /**
-     * @throws EntityException
-     */
-    private function validateFieldValue(
-        FieldTypeInterface $fieldType,
-        mixed $value,
-        FieldStorageDefinition $storage,
-        FieldInstanceDefinition $instance,
-        string $fieldLabel,
-    ): void {
-        try {
-            $result = $fieldType->validate($value, $storage, $instance);
-        } catch (EntityException $exception) {
-            throw $exception;
-        } catch (CoreException $exception) {
-            throw new EntityException(
-                sprintf('Field "%s" validation failed: %s', $fieldLabel, $exception->getMessage()),
-                previous: $exception,
-            );
-        }
-
-        if (!$result->isValid()) {
-            $messages = [];
-            foreach ($result->errors as $error) {
-                $messages[] = $error->message;
-            }
-
-            throw new EntityException(sprintf(
-                'Field "%s" validation failed: %s',
-                $fieldLabel,
-                implode('; ', $messages),
-            ));
-        }
-    }
-
-    /**
-     * @throws EntityException
-     */
-    private function validateEntityReferenceTarget(
-        mixed $targetId,
-        FieldStorageDefinition $storage,
-        FieldInstanceDefinition $instance,
-    ): void {
-        if ($targetId === null) {
-            return;
-        }
-
-        if (!is_string($targetId) || trim($targetId) === '') {
-            throw new EntityException(sprintf(
-                'Entity reference field "%s" expects a non-empty target entity ID.',
-                $instance->fieldName,
-            ));
-        }
-
-        $targetEntityType = $instance->constraints['target_entity_type']
-            ?? $storage->settings['target_entity_type']
-            ?? null;
-        $targetBundles = $instance->constraints['target_bundles']
-            ?? $storage->settings['target_bundles']
-            ?? null;
-
-        $target = $this->findById($targetId);
-        if ($target === null) {
-            throw new EntityException(sprintf(
-                'Referenced entity "%s" for field "%s" does not exist.',
-                $targetId,
-                $instance->fieldName,
-            ));
-        }
-
-        if (is_string($targetEntityType) && $target->entityType !== $targetEntityType) {
-            throw new EntityException(sprintf(
-                'Referenced entity "%s" has type "%s", expected "%s" for field "%s".',
-                $targetId,
-                $target->entityType,
-                $targetEntityType,
-                $instance->fieldName,
-            ));
-        }
-
-        if (is_array($targetBundles) && !in_array($target->bundle, $targetBundles, true)) {
-            $allowed = [];
-            foreach ($targetBundles as $bundleName) {
-                if (is_string($bundleName)) {
-                    $allowed[] = $bundleName;
-                }
-            }
-
-            throw new EntityException(sprintf(
-                'Referenced entity "%s" has bundle "%s", expected one of [%s] for field "%s".',
-                $targetId,
-                $target->bundle,
-                implode(', ', $allowed),
-                $instance->fieldName,
-            ));
-        }
-    }
-
-    /**
      * Dispatches a post-commit lifecycle event via ConnectionInterface::afterCommit()
      * so listeners observe committed state even inside caller-managed outer transactions.
      */
@@ -1301,7 +1101,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             throw new EntityException(sprintf('Stored entity "%s" has invalid state "%s".', $id, $stateRaw));
         }
 
-        $fields = $this->decodeAndDenormalizeFields($entityType, $fieldsRaw);
+        $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
 
         try {
             $createdAt = new DateTimeImmutable($createdAtRaw);
@@ -1368,7 +1168,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             ));
         }
 
-        $fields = $this->decodeAndDenormalizeFields($entityType, $fieldsRaw);
+        $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
 
         try {
             $createdAt = new DateTimeImmutable($createdAtRaw);
@@ -1392,59 +1192,6 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             actorType: $actorType,
             createdAt: $createdAt,
         );
-    }
-
-    /**
-     * @return array<string, mixed>
-     *
-     * @throws EntityException
-     */
-    private function decodeAndDenormalizeFields(string $entityType, string $fieldsJson): array
-    {
-        try {
-            $decoded = json_decode($fieldsJson, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            throw new EntityException(
-                sprintf('Failed to decode entity fields JSON: %s', $e->getMessage()),
-                (int) $e->getCode(),
-                $e,
-            );
-        }
-
-        if (!is_array($decoded)) {
-            throw new EntityException(sprintf(
-                'Decoded entity fields JSON must be an object/array, got %s.',
-                get_debug_type($decoded),
-            ));
-        }
-
-        $fields = [];
-        foreach ($decoded as $fieldName => $rawValue) {
-            $key = (string) $fieldName;
-            $storage = MachineNameValidator::isValid($key)
-                ? $this->schemaRegistry->getFieldStorage($entityType, $key)
-                : null;
-
-            if ($storage === null || !$this->fieldTypeRegistry->has($storage->type)) {
-                $fields[$key] = $rawValue;
-                continue;
-            }
-
-            $fieldType = $this->fieldTypeRegistry->get($storage->type);
-
-            if ($storage->isMultiple() && is_array($rawValue)) {
-                $items = [];
-                foreach ($rawValue as $item) {
-                    $items[] = $fieldType->denormalize($item, $storage);
-                }
-                $fields[$key] = $items;
-                continue;
-            }
-
-            $fields[$key] = $fieldType->denormalize($rawValue, $storage);
-        }
-
-        return $fields;
     }
 
     /**
@@ -1680,26 +1427,6 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             json_encode($left, JSON_THROW_ON_ERROR),
             json_encode($right, JSON_THROW_ON_ERROR),
         );
-    }
-
-    /**
-     * @param array<string, mixed> $fields
-     *
-     * @throws EntityException
-     */
-    private static function encodeFields(array $fields): string
-    {
-        $payload = $fields === [] ? (object) [] : $fields;
-
-        try {
-            return json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        } catch (JsonException $e) {
-            throw new EntityException(
-                sprintf('Failed to encode entity fields JSON: %s', $e->getMessage()),
-                (int) $e->getCode(),
-                $e,
-            );
-        }
     }
 
     /**

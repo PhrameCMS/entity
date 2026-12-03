@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Storage;
 
-use JsonException;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use Throwable;
 
@@ -29,6 +29,8 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
 
     private readonly EntitySchemaInstaller $schemaInstaller;
 
+    private readonly EntityFieldCodec $fieldCodec;
+
     private readonly string $entitiesTable;
 
     private readonly string $fieldIndexTable;
@@ -39,12 +41,13 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
     public function __construct(
         private readonly ConnectionInterface $connection,
         private readonly EntitySchemaRegistryInterface $schemaRegistry,
-        private readonly FieldTypeRegistryInterface $fieldTypeRegistry,
+        FieldTypeRegistryInterface $fieldTypeRegistry,
         ?EntitySchemaInstaller $schemaInstaller = null,
         string $entitiesTable = EntitySchemaInstaller::ENTITIES_TABLE,
         string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
         string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
         string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
+        ?EntityFieldCodec $fieldCodec = null,
     ) {
         $this->schemaInstaller = $schemaInstaller ?? new EntitySchemaInstaller(
             $connection,
@@ -54,6 +57,7 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
             $referencesTable,
             $fieldIndexTable,
         );
+        $this->fieldCodec = $fieldCodec ?? new EntityFieldCodec($schemaRegistry, $fieldTypeRegistry);
         $this->entitiesTable = $this->schemaInstaller->entitiesTable();
         $this->fieldIndexTable = $this->schemaInstaller->fieldIndexTable();
     }
@@ -111,7 +115,7 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
                 $rowEntityType = self::requireRowString($row, 'entity_type');
                 $bundle = self::requireRowString($row, 'bundle');
                 $fieldsRaw = self::requireRowString($row, 'fields');
-                $fields = $this->decodeAndDenormalizeFields($rowEntityType, $fieldsRaw);
+                $fields = $this->fieldCodec->decodeAndDenormalize($rowEntityType, $fieldsRaw);
 
                 $indexedCount += $this->indexEntity($entityId, $rowEntityType, $bundle, $fields, $fieldName);
             }
@@ -321,59 +325,6 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
             'value_float' => $valueFloat,
             'value_bool' => $valueBool,
         ];
-    }
-
-    /**
-     * @return array<string, mixed>
-     *
-     * @throws EntityException
-     */
-    private function decodeAndDenormalizeFields(string $entityType, string $fieldsJson): array
-    {
-        try {
-            $decoded = json_decode($fieldsJson, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            throw new EntityException(
-                sprintf('Failed to decode entity fields JSON: %s', $e->getMessage()),
-                (int) $e->getCode(),
-                $e,
-            );
-        }
-
-        if (!is_array($decoded)) {
-            throw new EntityException(sprintf(
-                'Decoded entity fields JSON must be an object/array, got %s.',
-                get_debug_type($decoded),
-            ));
-        }
-
-        $fields = [];
-        foreach ($decoded as $fieldName => $rawValue) {
-            $key = (string) $fieldName;
-            $storage = MachineNameValidator::isValid($key)
-                ? $this->schemaRegistry->getFieldStorage($entityType, $key)
-                : null;
-
-            if ($storage === null || !$this->fieldTypeRegistry->has($storage->type)) {
-                $fields[$key] = $rawValue;
-                continue;
-            }
-
-            $fieldType = $this->fieldTypeRegistry->get($storage->type);
-
-            if ($storage->isMultiple() && is_array($rawValue)) {
-                $items = [];
-                foreach ($rawValue as $item) {
-                    $items[] = $fieldType->denormalize($item, $storage);
-                }
-                $fields[$key] = $items;
-                continue;
-            }
-
-            $fields[$key] = $fieldType->denormalize($rawValue, $storage);
-        }
-
-        return $fields;
     }
 
     /**
