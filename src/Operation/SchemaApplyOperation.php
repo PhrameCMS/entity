@@ -375,6 +375,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
                 $apiVisible = array_key_exists('api_visible', $instanceItem)
                     ? EntityOperationSchemas::requireBool($instanceItem, 'api_visible')
                     : ($existingInstance !== null ? $existingInstance->apiVisible : true);
+                $weight = $existingInstance !== null ? $existingInstance->weight : 0;
 
                 $fieldInstances[] = new FieldInstanceDefinition(
                     entityType: $entityType,
@@ -386,6 +387,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
                     defaultValue: $defaultValue,
                     constraints: $constraints,
                     apiVisible: $apiVisible,
+                    weight: $weight,
                 );
             }
         }

@@ -8,6 +8,7 @@ use DateTimeZone;
 use PHPUnit\Framework\TestCase;
 use PhrameCms\Config\ConfigDiffer;
 use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\Contract\ConfigStorageInterface;
 use PhrameCms\Config\Exception\ConfigValidationException;
 use PhrameCms\Config\Storage\InMemoryConfigStorage;
 use PhrameCms\Config\Storage\InMemorySnapshotStore;
@@ -296,6 +297,9 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             'field.instance bad required type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'required' => 'yes']],
             'field.instance bad constraints type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'constraints' => ['list']]],
             'field.instance bad apiVisible type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'apiVisible' => 'yes']],
+            'field.instance bad weight string' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => '10']],
+            'field.instance bad weight float' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => 1.5]],
+            'field.instance bad weight null' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => null]],
             'field.instance extra prop' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'unknownProp' => true]],
         ];
 
@@ -472,6 +476,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertNull($minimalInstance->defaultValue);
         self::assertSame([], $minimalInstance->constraints);
         self::assertTrue($minimalInstance->apiVisible);
+        self::assertSame(0, $minimalInstance->weight);
 
         // Corrupt stored config triggers EntityException
         $storage->write('entity.type.bad_bool', ['id' => 'bad_bool', 'label' => 'Bad', 'revisionable' => 'yes']);
@@ -722,7 +727,143 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertSame('^[a-z]+#[0-9]+$', $registry->getFieldInstance('content', 'article', 'code')?->constraints['pattern'] ?? null);
     }
 
-    private function createConfigManager(InMemoryConfigStorage $storage): ConfigManager
+    public function testFieldInstanceWeightSchemaPersistenceSortingAndLegacyCompatibility(): void
+    {
+        // Schema provider declares weight as integer with default 0.
+        $providerSchema = (new FieldInstanceConfigSchemaProvider())->schema();
+        /** @var array<string, array<string, mixed>> $providerProps */
+        $providerProps = $providerSchema['properties'];
+        self::assertSame(['type' => 'integer', 'default' => 0], $providerProps['weight']);
+
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        // Existing field.instance.* config without weight imports and loads cleanly with weight === 0.
+        $configManager->import([
+            'entity.type.content' => ['id' => 'content', 'label' => 'Content'],
+            'entity.bundle.content.article' => ['entityType' => 'content', 'id' => 'article', 'label' => 'Article'],
+            'field.storage.content.body' => ['entityType' => 'content', 'name' => 'body', 'type' => 'text'],
+            'field.storage.content.alpha' => ['entityType' => 'content', 'name' => 'alpha', 'type' => 'string'],
+            'field.storage.content.zeta' => ['entityType' => 'content', 'name' => 'zeta', 'type' => 'string'],
+            'field.storage.content.title' => ['entityType' => 'content', 'name' => 'title', 'type' => 'string'],
+            'field.storage.content.slug' => ['entityType' => 'content', 'name' => 'slug', 'type' => 'slug'],
+            'field.instance.content.article.zeta' => [
+                'entityType' => 'content',
+                'bundle' => 'article',
+                'fieldName' => 'zeta',
+                'label' => 'Zeta',
+            ],
+        ]);
+
+        $legacyZeta = $registry->getFieldInstance('content', 'article', 'zeta');
+        self::assertNotNull($legacyZeta);
+        self::assertSame(0, $legacyZeta->weight);
+
+        // Save negative, zero, and positive weights and verify round-trip + deterministic ordering.
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'body', 'Body', weight: 25));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'alpha', 'Alpha', weight: 0));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', weight: -10));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', weight: -5));
+
+        self::assertSame(-10, $registry->getFieldInstance('content', 'article', 'title')?->weight);
+        self::assertSame(-5, $registry->getFieldInstance('content', 'article', 'slug')?->weight);
+        self::assertSame(0, $registry->getFieldInstance('content', 'article', 'alpha')?->weight);
+        self::assertSame(25, $registry->getFieldInstance('content', 'article', 'body')?->weight);
+        self::assertSame(-10, ($storage->read('field.instance.content.article.title') ?? [])['weight'] ?? null);
+        self::assertSame(25, ($storage->read('field.instance.content.article.body') ?? [])['weight'] ?? null);
+
+        $listed = $registry->listFieldInstances('content', 'article');
+        self::assertSame(
+            ['title', 'slug', 'alpha', 'zeta', 'body'],
+            array_map(static fn(FieldInstanceDefinition $d): string => $d->fieldName, $listed),
+        );
+        self::assertSame(
+            [-10, -5, 0, 0, 25],
+            array_map(static fn(FieldInstanceDefinition $d): int => $d->weight, $listed),
+        );
+
+        // Tie-breaking by fieldName ASC is enforced even when underlying storage returns keys unsorted.
+        $unsortedStorage = new class implements ConfigStorageInterface {
+            /** @var array<string, array<string, mixed>> */
+            private array $items = [
+                'field.instance.content.article.zeta' => [
+                    'entityType' => 'content',
+                    'bundle' => 'article',
+                    'fieldName' => 'zeta',
+                    'label' => 'Zeta',
+                    'weight' => 0,
+                ],
+                'field.instance.content.article.alpha' => [
+                    'entityType' => 'content',
+                    'bundle' => 'article',
+                    'fieldName' => 'alpha',
+                    'label' => 'Alpha',
+                    'weight' => 0,
+                ],
+            ];
+
+            public function exists(string $name): bool
+            {
+                return array_key_exists($name, $this->items);
+            }
+
+            public function read(string $name): ?array
+            {
+                return $this->items[$name] ?? null;
+            }
+
+            public function write(string $name, array $data): void
+            {
+                $this->items[$name] = $data;
+            }
+
+            public function delete(string $name): void
+            {
+                unset($this->items[$name]);
+            }
+
+            public function listAll(string $prefix = ''): array
+            {
+                return array_keys($this->readAll($prefix));
+            }
+
+            public function readAll(string $prefix = ''): array
+            {
+                $result = [];
+                foreach ($this->items as $name => $data) {
+                    if ($prefix === '' || str_starts_with($name, $prefix)) {
+                        $result[$name] = $data;
+                    }
+                }
+
+                return $result;
+            }
+        };
+
+        $unsortedRegistry = new ConfigEntitySchemaRegistry($this->createConfigManager($unsortedStorage));
+        self::assertSame(
+            ['alpha', 'zeta'],
+            array_map(
+                static fn(FieldInstanceDefinition $d): string => $d->fieldName,
+                $unsortedRegistry->listFieldInstances('content', 'article'),
+            ),
+        );
+
+        // Corrupt non-integer weight in raw storage throws EntityException.
+        $storage->write('field.instance.content.article.bad_weight', [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'fieldName' => 'bad_weight',
+            'label' => 'Bad Weight',
+            'weight' => 'not_an_int',
+        ]);
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('weight');
+        $registry->getFieldInstance('content', 'article', 'bad_weight');
+    }
+
+    private function createConfigManager(ConfigStorageInterface $storage): ConfigManager
     {
         $clock = new SystemClock(new DateTimeZone('UTC'));
         $snapshotStore = new InMemorySnapshotStore($clock);

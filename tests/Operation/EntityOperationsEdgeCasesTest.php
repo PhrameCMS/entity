@@ -1304,6 +1304,171 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         self::assertSame('Øl/bar#7~baz', self::requireMap(self::requireMap($updated->data['entity'])['fields'])['code']);
     }
 
+    public function testFieldInstanceAttachWeightOrderingPreservationUpdatesAndDryRun(): void
+    {
+        $schemaRegistry = $this->kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $schemaRegistry);
+
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'w-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'w-2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'body', 'type' => 'text'], new ExecutionContext($this->actor, 'w-3')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'slug', 'type' => 'slug'], new ExecutionContext($this->actor, 'w-4')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'w-5')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'summary', 'type' => 'string'], new ExecutionContext($this->actor, 'w-6')));
+
+        // 1. Dry-run attach previews weight and does not persist.
+        $titleDryRun = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'title',
+                'label' => 'Title',
+                'required' => true,
+                'weight' => -10,
+            ],
+            new ExecutionContext($this->actor, 'w-7', dryRun: true),
+        ));
+        self::assertTrue($titleDryRun->dryRun);
+        self::assertTrue($titleDryRun->data['changed']);
+        self::assertSame(-10, self::requireMap($titleDryRun->data['field_instance'])['weight']);
+        $titleDryDiff = self::requireMap($titleDryRun->diff);
+        self::assertNull($titleDryDiff['before']);
+        self::assertSame(-10, self::requireMap($titleDryDiff['after'])['weight']);
+        self::assertNull($schemaRegistry->getFieldInstance('node', 'article', 'title'));
+
+        // 2. Live attach of body (10), slug (-5), title (-10), and summary (default 0).
+        $bodyLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'body', 'label' => 'Body', 'weight' => 10],
+            new ExecutionContext($this->actor, 'w-8'),
+        ));
+        self::assertSame(10, self::requireMap($bodyLive->data['field_instance'])['weight']);
+
+        $slugLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'slug', 'label' => 'Slug', 'weight' => -5],
+            new ExecutionContext($this->actor, 'w-9'),
+        ));
+        self::assertSame(-5, self::requireMap($slugLive->data['field_instance'])['weight']);
+
+        $titleLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true, 'weight' => -10],
+            new ExecutionContext($this->actor, 'w-10'),
+        ));
+        self::assertSame(-10, self::requireMap($titleLive->data['field_instance'])['weight']);
+
+        $summaryLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'summary', 'label' => 'Summary'],
+            new ExecutionContext($this->actor, 'w-11'),
+        ));
+        self::assertSame(0, self::requireMap($summaryLive->data['field_instance'])['weight']);
+
+        // Verify persisted weights and compiled schema property ordering via entity.schema.
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'title', -10);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'slug', -5);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'summary', 0);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'body', 10);
+
+        $schemaResult = $this->bus->execute(new OperationRequest(
+            'entity.schema',
+            ['entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($this->actor, 'w-12'),
+        ));
+        $compiledSchema = self::requireMap($schemaResult->data['schema']);
+        $compiledProps = self::requireMap($compiledSchema['properties']);
+        self::assertSame(['title', 'slug', 'summary', 'body'], array_keys($compiledProps));
+        self::assertSame(-10, self::requireMap($compiledProps['title'])['x-phrame-weight']);
+        self::assertSame(-5, self::requireMap($compiledProps['slug'])['x-phrame-weight']);
+        self::assertSame(0, self::requireMap($compiledProps['summary'])['x-phrame-weight']);
+        self::assertSame(10, self::requireMap($compiledProps['body'])['x-phrame-weight']);
+
+        // 3. Re-attaching an existing field without specifying weight preserves its existing weight (dry-run & live).
+        $preserveDry = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Headline', 'required' => true],
+            new ExecutionContext($this->actor, 'w-13', dryRun: true),
+        ));
+        self::assertTrue($preserveDry->data['changed']);
+        $preserveDryDiff = self::requireMap($preserveDry->diff);
+        self::assertSame(-10, self::requireMap($preserveDryDiff['before'])['weight']);
+        self::assertSame(-10, self::requireMap($preserveDryDiff['after'])['weight']);
+        self::assertInstanceLabelAndWeight($schemaRegistry, 'node', 'article', 'title', 'Title', -10);
+
+        $preserveLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Headline', 'required' => true],
+            new ExecutionContext($this->actor, 'w-14'),
+        ));
+        self::assertTrue($preserveLive->data['changed']);
+        self::assertSame(-10, self::requireMap($preserveLive->data['field_instance'])['weight']);
+        self::assertInstanceLabelAndWeight($schemaRegistry, 'node', 'article', 'title', 'Headline', -10);
+
+        // Re-attaching with identical fields and omitted weight is a no-op (changed: false).
+        $preserveNoOp = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Headline', 'required' => true],
+            new ExecutionContext($this->actor, 'w-15'),
+        ));
+        self::assertFalse($preserveNoOp->data['changed']);
+        self::assertSame(-10, self::requireMap($preserveNoOp->data['field_instance'])['weight']);
+
+        // 4. Passing a new weight updates it (dry-run previews diff without persisting; live persists including explicit 0).
+        $updateWeightDry = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'body', 'label' => 'Body', 'weight' => -20],
+            new ExecutionContext($this->actor, 'w-16', dryRun: true),
+        ));
+        self::assertTrue($updateWeightDry->data['changed']);
+        $updateWeightDryDiff = self::requireMap($updateWeightDry->diff);
+        self::assertSame(10, self::requireMap($updateWeightDryDiff['before'])['weight']);
+        self::assertSame(-20, self::requireMap($updateWeightDryDiff['after'])['weight']);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'body', 10);
+
+        $updateWeightLive = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'body', 'label' => 'Body', 'weight' => -20],
+            new ExecutionContext($this->actor, 'w-17'),
+        ));
+        self::assertTrue($updateWeightLive->data['changed']);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'body', -20);
+
+        // Explicit weight: 0 resets a non-zero weight back to 0 (distinguished from omitted).
+        $resetToZero = $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Headline', 'required' => true, 'weight' => 0],
+            new ExecutionContext($this->actor, 'w-18'),
+        ));
+        self::assertTrue($resetToZero->data['changed']);
+        self::assertSame(0, self::requireMap($resetToZero->data['field_instance'])['weight']);
+        self::assertInstanceWeight($schemaRegistry, 'node', 'article', 'title', 0);
+
+        $reorderedSchema = $this->bus->execute(new OperationRequest(
+            'entity.schema',
+            ['entity_type' => 'node', 'bundle' => 'article'],
+            new ExecutionContext($this->actor, 'w-19'),
+        ));
+        $reorderedProps = self::requireMap(self::requireMap($reorderedSchema->data['schema'])['properties']);
+        self::assertSame(['body', 'slug', 'summary', 'title'], array_keys($reorderedProps));
+
+        // 5. Direct operation guard rejects non-integer weight cleanly.
+        $attachOp = $this->kernel->container()->get(FieldInstanceAttachOperation::class);
+        self::assertInstanceOf(FieldInstanceAttachOperation::class, $attachOp);
+        $threwWeight = false;
+        try {
+            $attachOp->execute(
+                ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'weight' => '10'],
+                new ExecutionContext($this->actor, 'w-20', dryRun: true),
+            );
+        } catch (EntityException $e) {
+            $threwWeight = true;
+            self::assertSame('Input "weight" must be an integer.', $e->getMessage());
+        }
+        self::assertTrue($threwWeight);
+    }
+
     private static function assertStoragePattern(
         EntitySchemaRegistryInterface $schemaRegistry,
         string $entityType,
@@ -1325,6 +1490,32 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         $instance = $schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
         self::assertNotNull($instance);
         self::assertSame($expectedPattern, $instance->constraints['pattern'] ?? null);
+    }
+
+    private static function assertInstanceWeight(
+        EntitySchemaRegistryInterface $schemaRegistry,
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        int $expectedWeight,
+    ): void {
+        $instance = $schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
+        self::assertNotNull($instance);
+        self::assertSame($expectedWeight, $instance->weight);
+    }
+
+    private static function assertInstanceLabelAndWeight(
+        EntitySchemaRegistryInterface $schemaRegistry,
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        string $expectedLabel,
+        int $expectedWeight,
+    ): void {
+        $instance = $schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
+        self::assertNotNull($instance);
+        self::assertSame($expectedLabel, $instance->label);
+        self::assertSame($expectedWeight, $instance->weight);
     }
 
     /**

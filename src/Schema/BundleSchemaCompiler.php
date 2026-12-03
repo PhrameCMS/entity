@@ -33,10 +33,16 @@ final readonly class BundleSchemaCompiler implements BundleSchemaCompilerInterfa
             throw EntityNotFoundException::forId($bundle, $entityType);
         }
 
+        $instances = $this->schemaRegistry->listFieldInstances($entityType, $bundle);
+        usort(
+            $instances,
+            static fn(FieldInstanceDefinition $a, FieldInstanceDefinition $b): int => ($a->weight <=> $b->weight) ?: strcmp($a->fieldName, $b->fieldName),
+        );
+
         $properties = [];
         $required = [];
 
-        foreach ($this->schemaRegistry->listFieldInstances($entityType, $bundle) as $instance) {
+        foreach ($instances as $instance) {
             $storage = $this->schemaRegistry->getFieldStorage($entityType, $instance->fieldName);
 
             if ($storage === null) {
@@ -79,6 +85,8 @@ final readonly class BundleSchemaCompiler implements BundleSchemaCompilerInterfa
             if ($instance->defaultValue !== null) {
                 $fieldSchema['default'] = $instance->defaultValue;
             }
+
+            $fieldSchema['x-phrame-weight'] = $instance->weight;
 
             $properties[$instance->fieldName] = $fieldSchema;
 

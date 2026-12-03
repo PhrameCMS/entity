@@ -399,6 +399,45 @@ final class SchemaApplyOperationTest extends TestCase
         self::assertTrue($updatedInstance->required);
         self::assertNull($updatedInstance->defaultValue);
         self::assertFalse($updatedInstance->apiVisible);
+        self::assertSame(0, $updatedInstance->weight);
+
+        // Updating a field instance that already has a non-zero weight via schema.apply preserves that weight.
+        $bus->execute(new OperationRequest(
+            operation: 'field_instance.attach',
+            input: [
+                'entity_type' => 'content',
+                'bundle' => 'article',
+                'field_name' => 'featured',
+                'label' => 'Is Featured',
+                'weight' => -15,
+            ],
+            context: new ExecutionContext($actor, 'add-4-weight'),
+        ));
+        self::assertSame(-15, $registry->getFieldInstance('content', 'article', 'featured')?->weight);
+
+        $preservedWeightUpdate = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'featured',
+                        'type' => 'boolean',
+                        'instances' => [
+                            [
+                                'bundle' => 'article',
+                                'label' => 'Featured Flag',
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'add-5-preserve-weight'),
+        ));
+        self::assertTrue($preservedWeightUpdate->data['changed']);
+        $preservedInstance = $registry->getFieldInstance('content', 'article', 'featured');
+        self::assertSame('Featured Flag', $preservedInstance->label);
+        self::assertSame(-15, $preservedInstance->weight);
     }
 
     public function testDryRunPreviewsAccurateDiffWithoutWritingOrCreatingSnapshots(): void

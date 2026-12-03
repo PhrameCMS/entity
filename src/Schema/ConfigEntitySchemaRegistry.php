@@ -541,6 +541,11 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             $definitions[] = self::hydrateFieldInstance($name, $data);
         }
 
+        usort(
+            $definitions,
+            static fn(FieldInstanceDefinition $a, FieldInstanceDefinition $b): int => ($a->weight <=> $b->weight) ?: strcmp($a->fieldName, $b->fieldName),
+        );
+
         return $definitions;
     }
 
@@ -963,6 +968,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         $defaultValue = $data['defaultValue'] ?? null;
         $constraints = self::optionalStringKeyedMap($data, 'constraints', $configName);
         $apiVisible = self::optionalBool($data, 'apiVisible', true, $configName);
+        $weight = self::optionalInt($data, 'weight', 0, $configName);
 
         return new FieldInstanceDefinition(
             entityType: $entityType,
@@ -974,6 +980,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             defaultValue: $defaultValue,
             constraints: $constraints,
             apiVisible: $apiVisible,
+            weight: $weight,
         );
     }
 

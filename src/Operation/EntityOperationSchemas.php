@@ -216,6 +216,25 @@ final class EntityOperationSchemas
      *
      * @throws EntityException
      */
+    public static function optionalPresentInt(array $input, string $key): ?int
+    {
+        if (!array_key_exists($key, $input)) {
+            return null;
+        }
+
+        $value = $input[$key];
+        if (!is_int($value)) {
+            throw new EntityException(sprintf('Input "%s" must be an integer.', $key));
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     *
+     * @throws EntityException
+     */
     public static function optionalBool(array $input, string $key, bool $default): bool
     {
         if (!array_key_exists($key, $input)) {

@@ -155,6 +155,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'default_value' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
                 'constraints' => 'object',
                 'api_visible' => 'boolean',
+                'weight' => 'integer',
             ],
             'schema.apply' => [
                 'entity_types' => 'array',
@@ -244,6 +245,11 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertIsArray($storageProps['settings']);
         self::assertIsString($storageProps['settings']['description']);
         self::assertStringContainsString('target_entity_type', $storageProps['settings']['description']);
+
+        $attachProps = $this->registry->get('field_instance.attach')->metadata()->inputSchema['properties'];
+        self::assertIsArray($attachProps);
+        self::assertIsArray($attachProps['weight']);
+        self::assertSame(0, $attachProps['weight']['default'] ?? null);
 
         // entity.update, entity.delete, and entity.transition keep entity_type and bundle optional with machine-name pattern.
         $expectedRequired = [
@@ -390,6 +396,10 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'required' => 'yes']],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'constraints' => 'bad']],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'api_visible' => 'yes']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => '10']],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => 1.5]],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => null]],
+            ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => true]],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'extra' => 1]],
 
             // schema.apply

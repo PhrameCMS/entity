@@ -63,13 +63,17 @@ final class BundleSchemaCompilerTest extends TestCase
         self::assertSame('Editorial articles', $compiled['description']);
         self::assertSame('object', $compiled['type']);
         self::assertFalse($compiled['additionalProperties']);
-        self::assertSame(['title', 'slug'], $compiled['required']);
+        self::assertSame(['slug', 'title'], $compiled['required']);
         self::assertArrayNotHasKey('x-phrame-label-template', $compiled);
 
         /** @var array<string, array<string, mixed>> $properties */
         $properties = $compiled['properties'];
+        self::assertSame(['slug', 'status_note', 'title'], array_keys($properties));
         self::assertSame('Title', $properties['title']['title']);
         self::assertSame('Headline for the article', $properties['title']['description']);
+        self::assertSame(0, $properties['title']['x-phrame-weight']);
+        self::assertSame(0, $properties['slug']['x-phrame-weight']);
+        self::assertSame(0, $properties['status_note']['x-phrame-weight']);
         self::assertArrayNotHasKey('default', $properties['title']);
         self::assertSame('Pending review', $properties['status_note']['default']);
 
@@ -316,6 +320,49 @@ final class BundleSchemaCompilerTest extends TestCase
 
         $articleSchema = $compiler->compile('content', 'article');
         self::assertArrayNotHasKey('x-phrame-label-template', $articleSchema);
+    }
+
+    public function testCompileOrdersPropertiesByWeightAndFieldNameAndEmitsWeightExtension(): void
+    {
+        $schemaRegistry = $this->createBaseRegistry();
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'body', 'text'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'zeta', 'string'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'alpha', 'string'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'tags', 'string', cardinality: -1));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+
+        // Attach in scrambled order to verify sorting by (weight ASC, fieldName ASC).
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'body', 'Body', required: true, weight: 10));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'zeta', 'Zeta', weight: 0));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'alpha', 'Alpha', weight: 0));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'tags', 'Tags', weight: 5));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', required: true, weight: -5));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', required: true, weight: -10));
+
+        $compiler = new BundleSchemaCompiler($schemaRegistry, FieldTypeRegistry::withBuiltInTypes());
+        $compiled = $compiler->compile('content', 'article');
+
+        /** @var array<string, array<string, mixed>> $properties */
+        $properties = $compiled['properties'];
+        self::assertSame(['title', 'slug', 'alpha', 'zeta', 'tags', 'body'], array_keys($properties));
+        self::assertSame(['title', 'slug', 'body'], $compiled['required']);
+
+        self::assertSame(-10, $properties['title']['x-phrame-weight']);
+        self::assertSame(-5, $properties['slug']['x-phrame-weight']);
+        self::assertSame(0, $properties['alpha']['x-phrame-weight']);
+        self::assertSame(0, $properties['zeta']['x-phrame-weight']);
+        self::assertSame(5, $properties['tags']['x-phrame-weight']);
+        self::assertSame(10, $properties['body']['x-phrame-weight']);
+
+        // Compiled schema with x-phrame-weight remains valid for JsonSchemaValidator.
+        $validator = new JsonSchemaValidator();
+        self::assertTrue($validator->validate([
+            'title' => 'Hello',
+            'slug' => 'hello',
+            'body' => 'World',
+            'tags' => ['news'],
+        ], $compiled)->isValid());
     }
 
     public function testCompileThrowsOnInvalidMachineNames(): void

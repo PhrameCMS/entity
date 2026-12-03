@@ -54,6 +54,10 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
                 'apiVisible' => [
                     'type' => 'boolean',
                 ],
+                'weight' => [
+                    'type' => 'integer',
+                    'default' => 0,
+                ],
             ],
             'additionalProperties' => false,
         ];

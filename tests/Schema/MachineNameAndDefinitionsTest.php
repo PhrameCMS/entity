@@ -343,6 +343,7 @@ final class MachineNameAndDefinitionsTest extends TestCase
             defaultValue: 'Untitled',
             constraints: ['maxLength' => 120],
             apiVisible: false,
+            weight: -10,
         );
 
         $expected = [
@@ -355,8 +356,10 @@ final class MachineNameAndDefinitionsTest extends TestCase
             'defaultValue' => 'Untitled',
             'constraints' => ['maxLength' => 120],
             'apiVisible' => false,
+            'weight' => -10,
         ];
 
+        self::assertSame(-10, $instance->weight);
         self::assertSame($expected, $instance->toArray());
         self::assertSame($expected, $instance->jsonSerialize());
 
@@ -371,6 +374,18 @@ final class MachineNameAndDefinitionsTest extends TestCase
         self::assertNull($defaults->defaultValue);
         self::assertSame([], $defaults->constraints);
         self::assertTrue($defaults->apiVisible);
+        self::assertSame(0, $defaults->weight);
+        self::assertSame(0, $defaults->toArray()['weight']);
+
+        $positiveWeight = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'body',
+            label: 'Body',
+            weight: 25,
+        );
+        self::assertSame(25, $positiveWeight->weight);
+        self::assertSame(25, $positiveWeight->toArray()['weight']);
     }
 
     public function testFieldInstanceDefinitionRejectsInvalidNames(): void

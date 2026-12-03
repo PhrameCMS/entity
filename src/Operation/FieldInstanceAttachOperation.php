@@ -74,6 +74,11 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
                         'type' => 'boolean',
                         'description' => 'Whether this field is exposed in public API schemas and responses (default: true).',
                     ],
+                    'weight' => [
+                        'type' => 'integer',
+                        'default' => 0,
+                        'description' => 'Optional display ordering weight for forms and compiled schemas (lower weights appear first; default: 0 on new attachments, preserved if omitted when updating).',
+                    ],
                 ],
                 'additionalProperties' => false,
             ],
@@ -107,6 +112,10 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
         $defaultValue = array_key_exists('default_value', $input) ? $input['default_value'] : null;
         $constraints = EntityOperationSchemas::optionalObject($input, 'constraints');
         $apiVisible = EntityOperationSchemas::optionalBool($input, 'api_visible', true);
+        $requestedWeight = EntityOperationSchemas::optionalPresentInt($input, 'weight');
+
+        $existing = $this->schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
+        $weight = $requestedWeight ?? ($existing !== null ? $existing->weight : 0);
 
         $definition = new FieldInstanceDefinition(
             entityType: $entityType,
@@ -118,6 +127,7 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
             defaultValue: $defaultValue,
             constraints: $constraints,
             apiVisible: $apiVisible,
+            weight: $weight,
         );
 
         if ($this->schemaRegistry->getBundle($entityType, $bundle) === null) {
@@ -145,7 +155,6 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
 
         $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
 
-        $existing = $this->schemaRegistry->getFieldInstance($entityType, $bundle, $fieldName);
         $before = $existing?->toArray();
         $after = $definition->toArray();
         $changed = $before !== $after;

@@ -24,6 +24,7 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
         public mixed $defaultValue = null,
         public array $constraints = [],
         public bool $apiVisible = true,
+        public int $weight = 0,
     ) {
         MachineNameValidator::assertValid($entityType, 'entity type');
         MachineNameValidator::assertValid($bundle, 'bundle');
@@ -41,6 +42,7 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
      *     defaultValue: mixed,
      *     constraints: array<string, mixed>,
      *     apiVisible: bool,
+     *     weight: int,
      * }
      */
     public function toArray(): array
@@ -55,6 +57,7 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
             'defaultValue' => $this->defaultValue,
             'constraints' => $this->constraints,
             'apiVisible' => $this->apiVisible,
+            'weight' => $this->weight,
         ];
     }
 
@@ -69,6 +72,7 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
      *     defaultValue: mixed,
      *     constraints: array<string, mixed>,
      *     apiVisible: bool,
+     *     weight: int,
      * }
      */
     public function jsonSerialize(): array

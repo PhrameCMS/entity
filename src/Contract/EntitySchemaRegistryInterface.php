@@ -91,6 +91,8 @@ interface EntitySchemaRegistryInterface
     public function deleteFieldInstance(string $entityType, string $bundle, string $fieldName): void;
 
     /**
+     * Returns attached field instances for the bundle, ordered by (weight ASC, fieldName ASC).
+     *
      * @return list<FieldInstanceDefinition>
      *
      * @throws EntityException
