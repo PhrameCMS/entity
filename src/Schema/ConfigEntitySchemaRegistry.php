@@ -8,12 +8,15 @@ use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Config\Exception\ConfigException;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Field\Type\EmailFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
+use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\FieldInstanceConfigSchemaProvider;
@@ -354,12 +357,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         }
 
         $fieldType = $this->fieldTypeRegistry->get($definition->type);
-        if ($fieldType instanceof StringFieldType) {
-            $fieldType->jsonSchema(
-                $definition,
-                new FieldInstanceDefinition($definition->entityType, 'validation', $definition->name, $definition->name),
-            );
-        }
+        self::validateStorageSettings($fieldType, $definition);
 
         $configName = self::fieldStorageConfigName($definition->entityType, $definition->name);
 
@@ -761,12 +759,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             }
 
             $fieldType = $this->fieldTypeRegistry->get($storage->type);
-            if ($fieldType instanceof StringFieldType) {
-                $fieldType->jsonSchema(
-                    $storage,
-                    new FieldInstanceDefinition($storage->entityType, 'validation', $storage->name, $storage->name),
-                );
-            }
+            self::validateStorageSettings($fieldType, $storage);
 
             foreach ($existingInstances as $instanceKey => $existingInstance) {
                 if (
@@ -885,6 +878,23 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             updated: $updated,
             unchanged: $unchanged,
         );
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private static function validateStorageSettings(FieldTypeInterface $fieldType, FieldStorageDefinition $storage): void
+    {
+        if (
+            $fieldType instanceof StringFieldType
+            || $fieldType instanceof UrlFieldType
+            || $fieldType instanceof EmailFieldType
+        ) {
+            $fieldType->jsonSchema(
+                $storage,
+                new FieldInstanceDefinition($storage->entityType, 'validation', $storage->name, $storage->name),
+            );
+        }
     }
 
     /**

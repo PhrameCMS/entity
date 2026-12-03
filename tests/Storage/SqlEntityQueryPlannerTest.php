@@ -34,6 +34,9 @@ final class SqlEntityQueryPlannerTest extends TestCase
     {
         self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('string'));
         self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('slug'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('url'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('email'));
+        self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('color'));
         self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('datetime'));
         self::assertSame('value_string', DatabaseEntityFieldIndex::valueColumnForType('entity_reference'));
         self::assertSame('value_int', DatabaseEntityFieldIndex::valueColumnForType('integer'));
@@ -42,6 +45,44 @@ final class SqlEntityQueryPlannerTest extends TestCase
         self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('text'));
         self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('json'));
         self::assertNull(DatabaseEntityFieldIndex::valueColumnForType('custom'));
+    }
+
+    public function testPlansIndexedQueriesOnUrlEmailAndColorFields(): void
+    {
+        $storages = [
+            'website' => new FieldStorageDefinition('content', 'website', 'url', settings: ['indexed' => true]),
+            'contact_email' => new FieldStorageDefinition('content', 'contact_email', 'email', settings: ['indexed' => true]),
+            'accent_color' => new FieldStorageDefinition('content', 'accent_color', 'color', settings: ['indexed' => true]),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'website' => ['contains' => 'phramecms.dev'],
+                'contact_email' => 'team@phramecms.dev',
+                'accent_color' => ['in' => ['#00ff88', '#aabbcc']],
+            ],
+            sort: [
+                ['field' => 'accent_color', 'direction' => 'asc'],
+            ],
+        );
+
+        $plan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'sqlite', $storages);
+        self::assertNotNull($plan);
+        self::assertStringContainsString('LOWER(f0."value_string") LIKE ? ESCAPE \'!\'', $plan->countSql);
+        self::assertStringContainsString('f1."value_string" = ?', $plan->countSql);
+        self::assertStringContainsString('f2."value_string" IN (?, ?)', $plan->countSql);
+        self::assertStringContainsString('s0."value_string" ASC', $plan->selectSql);
+        self::assertSame(
+            [
+                'content', 'article',
+                'content', 'article', 'website', '%phramecms.dev%',
+                'content', 'article', 'contact_email', 'team@phramecms.dev',
+                'content', 'article', 'accent_color', '#00ff88', '#aabbcc',
+            ],
+            $plan->countParams,
+        );
     }
 
     public function testPlansPortableSqlAcrossSqlitePgsqlAndMysqlDrivers(): void

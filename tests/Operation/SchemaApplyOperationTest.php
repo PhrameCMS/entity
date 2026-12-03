@@ -791,6 +791,102 @@ final class SchemaApplyOperationTest extends TestCase
         self::assertSame([], $scratch->settings);
     }
 
+    public function testStandaloneUrlAndEmailInvalidStorageSettingsFailAtomically(): void
+    {
+        [$kernel, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $registry = $kernel->container()->get(ConfigEntitySchemaRegistry::class);
+        self::assertInstanceOf(ConfigEntitySchemaRegistry::class, $registry);
+
+        // Standalone url storage with banned scheme fails atomically (live and dry-run).
+        foreach ([false, true] as $dryRun) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: [
+                        'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                        'fields' => [
+                            [
+                                'entity_type' => 'content',
+                                'name' => 'website',
+                                'type' => 'url',
+                                'settings' => ['allowed_schemes' => ['javascript']],
+                            ],
+                        ],
+                    ],
+                    context: new ExecutionContext($actor, 'fail-url-' . ($dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                ));
+                self::fail('Expected EntityException for dangerous URL allowed_schemes in schema.apply.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('javascript', $e->getMessage());
+            }
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listFieldStorages());
+        self::assertCount(0, $configManager->snapshots());
+        self::assertCount(0, $configEvents->events);
+
+        // Standalone email storage with minLength > maxLength fails atomically (live and dry-run).
+        foreach ([false, true] as $dryRun) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: [
+                        'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                        'fields' => [
+                            [
+                                'entity_type' => 'content',
+                                'name' => 'contact_email',
+                                'type' => 'email',
+                                'settings' => ['minLength' => 30, 'maxLength' => 10],
+                            ],
+                        ],
+                    ],
+                    context: new ExecutionContext($actor, 'fail-email-' . ($dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                ));
+                self::fail('Expected EntityException for inverted email length bounds in schema.apply.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('minLength', $e->getMessage());
+            }
+        }
+        self::assertSame([], $registry->listEntityTypes());
+        self::assertSame([], $registry->listFieldStorages());
+        self::assertCount(0, $configManager->snapshots());
+        self::assertCount(0, $configEvents->events);
+
+        // Valid standalone url, email, and color field storages succeed via schema.apply.
+        $result = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'website',
+                        'type' => 'url',
+                        'settings' => ['allowed_schemes' => ['https'], 'maxLength' => 255],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'contact_email',
+                        'type' => 'email',
+                        'settings' => ['minLength' => 5, 'maxLength' => 120],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'accent_color',
+                        'type' => 'color',
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'valid-url-email-color'),
+        ));
+        self::assertTrue($result->data['changed']);
+        self::assertSame('url', $registry->getFieldStorage('content', 'website')?->type);
+        self::assertSame('email', $registry->getFieldStorage('content', 'contact_email')?->type);
+        self::assertSame('color', $registry->getFieldStorage('content', 'accent_color')?->type);
+    }
+
     public function testDuplicateIdentifiersWithinSingleBatchAreRejectedAtomically(): void
     {
         [$kernel, $bus, $configManager] = $this->bootEnvironment();

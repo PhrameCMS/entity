@@ -21,6 +21,7 @@ use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Operation\EntityOperationSchemas;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
@@ -250,6 +251,18 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertIsArray($attachProps);
         self::assertIsArray($attachProps['weight']);
         self::assertSame(0, $attachProps['weight']['default'] ?? null);
+
+        $schemaApplyProps = $this->registry->get('schema.apply')->metadata()->inputSchema['properties'];
+        self::assertIsArray($schemaApplyProps);
+        self::assertIsArray($schemaApplyProps['fields']);
+        self::assertIsArray($schemaApplyProps['fields']['items']);
+        self::assertIsArray($schemaApplyProps['fields']['items']['properties']);
+        self::assertIsArray($schemaApplyProps['fields']['items']['properties']['type']);
+        $schemaApplyTypeDescription = $schemaApplyProps['fields']['items']['properties']['type']['description'] ?? null;
+        self::assertIsString($schemaApplyTypeDescription);
+        self::assertStringContainsString('url', $schemaApplyTypeDescription);
+        self::assertStringContainsString('email', $schemaApplyTypeDescription);
+        self::assertStringContainsString('color', $schemaApplyTypeDescription);
 
         // entity.update, entity.delete, and entity.transition keep entity_type and bundle optional with machine-name pattern.
         $expectedRequired = [
@@ -575,7 +588,9 @@ final class OperationMetadataAndSchemaTest extends TestCase
 
         self::assertSame([
             'boolean',
+            'color',
             'datetime',
+            'email',
             'entity_reference',
             'float',
             'integer',
@@ -583,17 +598,21 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'slug',
             'string',
             'text',
+            'url',
         ], $typeSchema['enum'] ?? null);
         self::assertIsString($typeSchema['description'] ?? null);
         self::assertStringContainsString('string', $typeSchema['description']);
         self::assertStringContainsString('text', $typeSchema['description']);
+        self::assertStringContainsString('url', $typeSchema['description']);
+        self::assertStringContainsString('email', $typeSchema['description']);
+        self::assertStringContainsString('color', $typeSchema['description']);
 
         // Custom registered field types are dynamically included in sorted order.
         $customRegistry = FieldTypeRegistry::withBuiltInTypes();
         $customRegistry->register(new class implements FieldTypeInterface {
             public function type(): string
             {
-                return 'color';
+                return 'custom_badge';
             }
 
             public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
@@ -627,7 +646,9 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertSame([
             'boolean',
             'color',
+            'custom_badge',
             'datetime',
+            'email',
             'entity_reference',
             'float',
             'integer',
@@ -635,6 +656,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             'slug',
             'string',
             'text',
+            'url',
         ], $customTypeSchema['enum'] ?? null);
 
         // Empty registry omits enum so schema remains valid JSON Schema.
@@ -719,6 +741,47 @@ final class OperationMetadataAndSchemaTest extends TestCase
         sort($discoverable);
 
         self::assertSame(['entity.get', 'entity.list'], $discoverable);
+    }
+
+    public function testFieldStorageCreateRejectsInvalidUrlAndEmailSettingsInDryRunAndLive(): void
+    {
+        $this->bus->execute(new OperationRequest(
+            'entity_type.create',
+            ['id' => 'profile', 'label' => 'Profile'],
+            new ExecutionContext($this->actor, 'fs-1'),
+        ));
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                [
+                    'entity_type' => 'profile',
+                    'name' => 'website',
+                    'type' => 'url',
+                    'settings' => ['allowed_schemes' => ['javascript']],
+                ],
+                new ExecutionContext($this->actor, 'fs-2', dryRun: true),
+            ));
+            self::fail('Expected EntityException for dangerous URL scheme in field_storage.create.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('javascript', $e->getMessage());
+        }
+
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_storage.create',
+                [
+                    'entity_type' => 'profile',
+                    'name' => 'contact_email',
+                    'type' => 'email',
+                    'settings' => ['minLength' => 50, 'maxLength' => 10],
+                ],
+                new ExecutionContext($this->actor, 'fs-3', dryRun: true),
+            ));
+            self::fail('Expected EntityException for inverted email bounds in field_storage.create.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minLength', $e->getMessage());
+        }
     }
 
     /**

@@ -13,7 +13,9 @@ use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
+use PhrameCms\Entity\Field\Type\EmailFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
+use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
@@ -33,7 +35,7 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
         $typeProperty = [
             'type' => 'string',
             'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
-            'description' => 'Registered field type machine name (e.g. "string" for short text, "text" for multi-line/long text, "integer", "float", "boolean", "datetime", "json", "slug", "entity_reference").',
+            'description' => 'Registered field type machine name (e.g. "string" for short text, "text" for multi-line/long text, "integer", "float", "boolean", "datetime", "json", "slug", "url", "email", "color", "entity_reference").',
         ];
         if ($registeredTypes !== []) {
             $typeProperty['enum'] = $registeredTypes;
@@ -171,7 +173,11 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
         }
 
         $fieldType = $this->fieldTypeRegistry->get($type);
-        if ($fieldType instanceof StringFieldType) {
+        if (
+            $fieldType instanceof StringFieldType
+            || $fieldType instanceof UrlFieldType
+            || $fieldType instanceof EmailFieldType
+        ) {
             $fieldType->jsonSchema(
                 $definition,
                 new FieldInstanceDefinition($entityType, 'validation', $name, $name),

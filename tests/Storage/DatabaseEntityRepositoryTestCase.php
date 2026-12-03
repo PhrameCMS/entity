@@ -1757,6 +1757,219 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         }
     }
 
+    public function testIndexedUrlEmailAndColorFieldsCreateQueryFilterSortAndRebuild(): void
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $registry->saveBundle(new BundleDefinition('directory', 'brand', 'Brand'));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'directory',
+            name: 'website',
+            type: 'url',
+            settings: ['indexed' => true],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'directory',
+            name: 'contact_email',
+            type: 'email',
+            settings: ['indexed' => true],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'directory',
+            name: 'accent_color',
+            type: 'color',
+            settings: ['indexed' => true],
+        ));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'directory',
+            name: 'palette',
+            type: 'color',
+            cardinality: 3,
+            settings: ['indexed' => true],
+        ));
+
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'brand', 'website', 'Website', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'brand', 'contact_email', 'Contact Email', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'brand', 'accent_color', 'Accent Color', required: true));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'brand', 'palette', 'Palette'));
+
+        $connection = $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+
+        // Create entities (including uppercase hex colors that normalize to lowercase #rrggbb)
+        $alpha = $repository->create(
+            entityType: 'directory',
+            bundle: 'brand',
+            fields: [
+                'website' => 'https://alpha.example.com',
+                'contact_email' => 'hello@alpha.example.com',
+                'accent_color' => '#FF00AA',
+                'palette' => ['#112233', '#AABBCC'],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'brand_alpha',
+        );
+
+        self::assertSame('#ff00aa', $alpha->fields['accent_color']);
+        self::assertSame(['#112233', '#aabbcc'], $alpha->fields['palette']);
+
+        $beta = $repository->create(
+            entityType: 'directory',
+            bundle: 'brand',
+            fields: [
+                'website' => 'https://beta.example.org/app',
+                'contact_email' => 'team@beta.example.org',
+                'accent_color' => '#00FF88',
+                'palette' => ['#000000'],
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'brand_beta',
+        );
+        self::assertSame('#00ff88', $beta->fields['accent_color']);
+
+        // Verify indexed values are persisted in value_string column (with normalized lowercase colors)
+        $alphaIndexRows = $connection->query()
+            ->table(EntitySchemaInstaller::FIELD_INDEX_TABLE)
+            ->where('entity_id', '=', 'brand_alpha')
+            ->orderBy('field_name', 'ASC')
+            ->orderBy('delta', 'ASC')
+            ->get();
+
+        self::assertCount(5, $alphaIndexRows);
+        $indexByKey = [];
+        foreach ($alphaIndexRows as $row) {
+            $fieldName = is_string($row['field_name'] ?? null) ? $row['field_name'] : '';
+            $delta = self::requireRowInt($row['delta'] ?? null);
+            $indexByKey[$fieldName . ':' . $delta] = $row['value_string'] ?? null;
+        }
+        self::assertSame([
+            'accent_color:0' => '#ff00aa',
+            'contact_email:0' => 'hello@alpha.example.com',
+            'palette:0' => '#112233',
+            'palette:1' => '#aabbcc',
+            'website:0' => 'https://alpha.example.com',
+        ], $indexByKey);
+
+        // Exact filter on indexed email
+        $byEmail = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'brand',
+            filters: ['contact_email' => 'team@beta.example.org'],
+        ));
+        self::assertSame(1, $byEmail->total);
+        self::assertSame('brand_beta', $byEmail->items[0]->id);
+
+        // Contains filter on indexed url
+        $byUrl = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'brand',
+            filters: ['website' => ['contains' => 'alpha.example.com']],
+        ));
+        self::assertSame(1, $byUrl->total);
+        self::assertSame('brand_alpha', $byUrl->items[0]->id);
+
+        // Exact filter on normalized indexed color + multi-value color filter + sort
+        $byColor = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'brand',
+            filters: ['accent_color' => '#ff00aa', 'palette' => '#aabbcc'],
+        ));
+        self::assertSame(1, $byColor->total);
+        self::assertSame('brand_alpha', $byColor->items[0]->id);
+
+        $sortedByColor = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'brand',
+            sort: [['field' => 'accent_color', 'direction' => 'asc']],
+        ));
+        self::assertSame(['brand_beta', 'brand_alpha'], array_map(static fn($r): string => $r->id, $sortedByColor->items));
+
+        // Update updates index rows cleanly
+        $repository->update(
+            entityId: 'brand_alpha',
+            fields: ['accent_color' => '#1234AB'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        $afterUpdate = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'brand',
+            filters: ['accent_color' => '#1234ab'],
+        ));
+        self::assertSame(1, $afterUpdate->total);
+        self::assertSame('brand_alpha', $afterUpdate->items[0]->id);
+
+        // Rebuild index preserves all 9 rows across both entities (5 for alpha + 4 for beta)
+        $rebuiltCount = $repository->rebuildFieldIndex(entityType: 'directory');
+        self::assertSame(9, $rebuiltCount);
+
+        // Invalid values rejected on create
+        try {
+            $repository->create(
+                entityType: 'directory',
+                bundle: 'brand',
+                fields: [
+                    'website' => 'javascript:alert(1)',
+                    'contact_email' => 'ok@example.com',
+                    'accent_color' => '#00ff88',
+                ],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected EntityException for javascript URL.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('website', $e->getMessage());
+        }
+
+        try {
+            $repository->create(
+                entityType: 'directory',
+                bundle: 'brand',
+                fields: [
+                    'website' => 'https://example.com',
+                    'contact_email' => "bad@example.com\n",
+                    'accent_color' => '#00ff88',
+                ],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected EntityException for newline email.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('contact_email', $e->getMessage());
+        }
+
+        try {
+            $repository->create(
+                entityType: 'directory',
+                bundle: 'brand',
+                fields: [
+                    'website' => 'https://example.com',
+                    'contact_email' => 'ok@example.com',
+                    'accent_color' => '#fff',
+                ],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected EntityException for 3-digit hex color.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('accent_color', $e->getMessage());
+        }
+    }
+
     /**
      * @return array{DatabaseEntityRepository, ConfigEntitySchemaRegistry, ConnectionInterface}
      */

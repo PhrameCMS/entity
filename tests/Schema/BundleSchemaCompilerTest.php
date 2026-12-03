@@ -404,6 +404,149 @@ final class BundleSchemaCompilerTest extends TestCase
         self::assertArrayNotHasKey('x-phrame-unique', $properties['code']);
     }
 
+    public function testCompileEmitsValidSchemasForUrlEmailAndColorSingleAndMultiValue(): void
+    {
+        $schemaRegistry = $this->createBaseRegistry();
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'website',
+            type: 'url',
+            settings: ['minLength' => 10, 'maxLength' => 200],
+        ));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'social_links',
+            type: 'url',
+            cardinality: 5,
+            settings: ['allowed_schemes' => ['https']],
+        ));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'contact_email',
+            type: 'email',
+            settings: ['maxLength' => 120],
+        ));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'cc_emails',
+            type: 'email',
+            cardinality: FieldStorageDefinition::UNLIMITED_CARDINALITY,
+        ));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'accent_color',
+            type: 'color',
+        ));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'palette',
+            type: 'color',
+            cardinality: 3,
+        ));
+
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'website', 'Website', required: true));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'social_links', 'Social Links', required: true));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'contact_email', 'Contact Email', required: true));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'cc_emails', 'CC Emails'));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'accent_color', 'Accent Color', required: true));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'palette', 'Palette'));
+
+        $compiler = new BundleSchemaCompiler($schemaRegistry, FieldTypeRegistry::withBuiltInTypes());
+        $compiled = $compiler->compile('content', 'article');
+
+        self::assertSame(BundleSchemaCompiler::JSON_SCHEMA_DRAFT, $compiled['$schema']);
+
+        /** @var array<string, array<string, mixed>> $properties */
+        $properties = $compiled['properties'];
+
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'uri',
+            'minLength' => 10,
+            'maxLength' => 200,
+            'title' => 'Website',
+            'x-phrame-weight' => 0,
+        ], $properties['website']);
+
+        self::assertSame([
+            'type' => 'array',
+            'items' => [
+                'type' => 'string',
+                'format' => 'uri',
+            ],
+            'minItems' => 1,
+            'maxItems' => 5,
+            'title' => 'Social Links',
+            'x-phrame-weight' => 0,
+        ], $properties['social_links']);
+
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'email',
+            'maxLength' => 120,
+            'title' => 'Contact Email',
+            'x-phrame-weight' => 0,
+        ], $properties['contact_email']);
+
+        self::assertSame([
+            'type' => 'array',
+            'items' => [
+                'type' => 'string',
+                'format' => 'email',
+            ],
+            'title' => 'CC Emails',
+            'x-phrame-weight' => 0,
+        ], $properties['cc_emails']);
+
+        self::assertSame([
+            'type' => 'string',
+            'pattern' => '^#[0-9a-fA-F]{6}$',
+            'title' => 'Accent Color',
+            'x-phrame-weight' => 0,
+        ], $properties['accent_color']);
+
+        self::assertSame([
+            'type' => 'array',
+            'items' => [
+                'type' => 'string',
+                'pattern' => '^#[0-9a-fA-F]{6}$',
+            ],
+            'maxItems' => 3,
+            'title' => 'Palette',
+            'x-phrame-weight' => 0,
+        ], $properties['palette']);
+
+        $validator = new JsonSchemaValidator();
+        self::assertTrue($validator->validate([
+            'website' => 'https://phramecms.dev',
+            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'contact_email' => 'team@phramecms.dev',
+            'cc_emails' => ['ops@phramecms.dev'],
+            'accent_color' => '#00ff88',
+            'palette' => ['#112233', '#AABBCC'],
+        ], $compiled)->isValid());
+
+        $badColor = $validator->validate([
+            'website' => 'https://phramecms.dev',
+            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'contact_email' => 'team@phramecms.dev',
+            'accent_color' => '#fff',
+        ], $compiled);
+        self::assertFalse($badColor->isValid());
+        self::assertSame('/accent_color', $badColor->errors[0]->path);
+        self::assertSame('pattern', $badColor->errors[0]->keyword);
+
+        $badPaletteItem = $validator->validate([
+            'website' => 'https://phramecms.dev',
+            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'contact_email' => 'team@phramecms.dev',
+            'accent_color' => '#00ff88',
+            'palette' => ['#112233', 'not-a-color'],
+        ], $compiled);
+        self::assertFalse($badPaletteItem->isValid());
+        self::assertSame('/palette/1', $badPaletteItem->errors[0]->path);
+    }
+
     public function testCompileThrowsOnInvalidMachineNames(): void
     {
         $schemaRegistry = $this->createBaseRegistry();

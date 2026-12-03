@@ -155,7 +155,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         } catch (UnknownFieldTypeException $e) {
             self::assertStringContainsString('nonexistent_type', $e->getMessage());
             self::assertStringContainsString(
-                'Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+                'Available field types: boolean, color, datetime, email, entity_reference, float, integer, json, slug, string, text, url.',
                 $e->getMessage(),
             );
         }

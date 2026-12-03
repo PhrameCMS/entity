@@ -11,7 +11,9 @@ use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Field\Type\BooleanFieldType;
+use PhrameCms\Entity\Field\Type\ColorFieldType;
 use PhrameCms\Entity\Field\Type\DateTimeFieldType;
+use PhrameCms\Entity\Field\Type\EmailFieldType;
 use PhrameCms\Entity\Field\Type\EntityReferenceFieldType;
 use PhrameCms\Entity\Field\Type\FloatFieldType;
 use PhrameCms\Entity\Field\Type\IntegerFieldType;
@@ -19,6 +21,7 @@ use PhrameCms\Entity\Field\Type\JsonFieldType;
 use PhrameCms\Entity\Field\Type\SlugFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Field\Type\TextFieldType;
+use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -718,7 +721,387 @@ final class BuiltInFieldTypesTest extends TestCase
         }
     }
 
-    public function testAllNineFieldTypesProduceJsonSchemasConsumableByJsonSchemaValidator(): void
+    public function testUrlFieldTypeSchemaValidationAndNormalization(): void
+    {
+        $type = new UrlFieldType();
+        self::assertSame('url', $type->type());
+
+        $defaultStorage = new FieldStorageDefinition('content', 'website', 'url');
+        $defaultInstance = new FieldInstanceDefinition('content', 'article', 'website', 'Website');
+
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'uri',
+        ], $type->jsonSchema($defaultStorage, $defaultInstance));
+
+        self::assertTrue($type->validate('http://example.com', $defaultStorage, $defaultInstance)->isValid());
+        self::assertTrue($type->validate('https://example.com/docs?page=1#top', $defaultStorage, $defaultInstance)->isValid());
+        self::assertTrue($type->validate('HTTPS://EXAMPLE.COM/path', $defaultStorage, $defaultInstance)->isValid());
+        self::assertTrue($type->validate('http://localhost:8080/api', $defaultStorage, $defaultInstance)->isValid());
+
+        self::assertSame('https://example.com/a', $type->normalize('https://example.com/a', $defaultStorage));
+        self::assertSame('https://example.com/a', $type->denormalize('https://example.com/a', $defaultStorage));
+        self::assertNull($type->normalize(null, $defaultStorage));
+        self::assertNull($type->denormalize(null, $defaultStorage));
+        self::assertFalse($type->validate(null, $defaultStorage, $defaultInstance)->isValid());
+
+        // Length constraints from storage settings and instance override
+        $boundedStorage = new FieldStorageDefinition(
+            'content',
+            'website',
+            'url',
+            settings: ['minLength' => 15, 'maxLength' => 60],
+        );
+        $boundedInstance = new FieldInstanceDefinition(
+            'content',
+            'article',
+            'website',
+            'Website',
+            constraints: ['minLength' => 19, 'maxLength' => 25],
+        );
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'uri',
+            'minLength' => 19,
+            'maxLength' => 25,
+        ], $type->jsonSchema($boundedStorage, $boundedInstance));
+
+        self::assertTrue($type->validate('https://example.com', $boundedStorage, $boundedInstance)->isValid());
+        self::assertTrue($type->validate('https://example.com/12345', $boundedStorage, $boundedInstance)->isValid());
+
+        $tooShort = $type->validate('http://example.com', $boundedStorage, $boundedInstance);
+        self::assertFalse($tooShort->isValid());
+        self::assertSame('minLength', $tooShort->errors[0]->keyword);
+
+        $tooLong = $type->validate('https://example.com/123456', $boundedStorage, $boundedInstance);
+        self::assertFalse($tooLong->isValid());
+        self::assertSame('maxLength', $tooLong->errors[0]->keyword);
+
+        // Custom allowed_schemes (with duplicate deduplication)
+        $customStorage = new FieldStorageDefinition(
+            'content',
+            'contact_uri',
+            'url',
+            settings: ['allowed_schemes' => ['https', 'https', 'mailto', 'ftp']],
+        );
+        $customInstance = new FieldInstanceDefinition('content', 'article', 'contact_uri', 'Contact URI');
+
+        self::assertTrue($type->validate('https://example.com', $customStorage, $customInstance)->isValid());
+        self::assertTrue($type->validate('mailto:team@example.com', $customStorage, $customInstance)->isValid());
+        self::assertTrue($type->validate('ftp://files.example.com/archive.tar.gz', $customStorage, $customInstance)->isValid());
+        self::assertSame('mailto:team@example.com', $type->normalize('mailto:team@example.com', $customStorage));
+        self::assertSame('mailto:team@example.com', $type->denormalize('mailto:team@example.com', $customStorage));
+
+        $disallowedHttp = $type->validate('http://example.com', $customStorage, $customInstance);
+        self::assertFalse($disallowedHttp->isValid());
+        self::assertSame('/contact_uri', $disallowedHttp->errors[0]->path);
+        self::assertSame('format', $disallowedHttp->errors[0]->keyword);
+        self::assertSame(
+            'URL scheme "http" is not allowed; permitted schemes: https, mailto, ftp.',
+            $disallowedHttp->errors[0]->message,
+        );
+    }
+
+    #[DataProvider('invalidUrlsProvider')]
+    public function testUrlFieldTypeRejectsInvalidUrls(mixed $invalid, string $expectedKeyword, ?string $expectedMessage): void
+    {
+        $type = new UrlFieldType();
+        $storage = new FieldStorageDefinition('content', 'website', 'url');
+        $instance = new FieldInstanceDefinition('content', 'article', 'website', 'Website');
+
+        $result = $type->validate($invalid, $storage, $instance);
+        self::assertFalse($result->isValid());
+        self::assertSame('/website', $result->errors[0]->path);
+        self::assertSame($expectedKeyword, $result->errors[0]->keyword);
+        if ($expectedMessage !== null) {
+            self::assertSame($expectedMessage, $result->errors[0]->message);
+        }
+
+        try {
+            $type->normalize($invalid, $storage);
+            self::fail('Expected EntityException for invalid URL normalize.');
+        } catch (EntityException $exception) {
+            self::assertStringContainsString('expects a valid URL or null', $exception->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $type->denormalize($invalid, $storage);
+    }
+
+    /**
+     * @return iterable<string, array{0: mixed, 1: string, 2: ?string}>
+     */
+    public static function invalidUrlsProvider(): iterable
+    {
+        yield 'javascript scheme' => ['javascript:alert(1)', 'format', 'Value must be a valid URL.'];
+        yield 'javascript authority form' => [
+            'javascript://example.com/%0aalert(1)',
+            'format',
+            'URL scheme "javascript" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'data scheme' => ['data:text/html,<script>alert(1)</script>', 'format', 'Value must be a valid URL.'];
+        yield 'data authority form' => [
+            'data://text/plain;base64,SGVsbG8=',
+            'format',
+            'URL scheme "data" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'vbscript scheme' => ['vbscript:msgbox(1)', 'format', 'Value must be a valid URL.'];
+        yield 'vbscript authority form' => [
+            'vbscript://example.com/x',
+            'format',
+            'URL scheme "vbscript" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'file scheme' => [
+            'file:///etc/passwd',
+            'format',
+            'URL scheme "file" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'ftp disallowed by default' => [
+            'ftp://example.com/file.txt',
+            'format',
+            'URL scheme "ftp" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'mailto disallowed by default' => [
+            'mailto:user@example.com',
+            'format',
+            'URL scheme "mailto" is not allowed; permitted schemes: http, https.',
+        ];
+        yield 'relative path' => ['/relative/path', 'format', 'Value must be a valid URL.'];
+        yield 'protocol relative' => ['//example.com/path', 'format', 'Value must be a valid URL.'];
+        yield 'plain text' => ['not-a-url', 'format', 'Value must be a valid URL.'];
+        yield 'empty string' => ['', 'format', 'Value must be a valid URL.'];
+        yield 'space in url' => ['https://example.com/a b', 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'leading space' => [' https://example.com', 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'trailing space' => ['https://example.com ', 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'newline in url' => ["https://example.com/\n", 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'tab in url' => ["https://example.com/\t", 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'control char in url' => ["https://example.com/\x01", 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'del char in url' => ["https://example.com/\x7F", 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'unicode space in url' => ["https://example.com/\u{00A0}", 'format', 'URL must not contain control characters or whitespace.'];
+        yield 'integer' => [123, 'type', null];
+        yield 'boolean' => [true, 'type', null];
+        yield 'array' => [['https://example.com'], 'type', null];
+    }
+
+    public function testUrlFieldTypeRejectsInvalidConfiguration(): void
+    {
+        $type = new UrlFieldType();
+        $instance = new FieldInstanceDefinition('content', 'article', 'website', 'Website');
+
+        $invalidSettingsCases = [
+            'empty list' => ['allowed_schemes' => []],
+            'non-array string' => ['allowed_schemes' => 'https'],
+            'null value' => ['allowed_schemes' => null],
+            'associative map (non-list)' => ['allowed_schemes' => ['primary' => 'https']],
+            'non-string element' => ['allowed_schemes' => [123]],
+            'uppercase scheme' => ['allowed_schemes' => ['HTTPS']],
+            'digit-leading scheme' => ['allowed_schemes' => ['1http']],
+            'trailing colon' => ['allowed_schemes' => ['https:']],
+            'dangerous javascript' => ['allowed_schemes' => ['https', 'javascript']],
+            'dangerous data' => ['allowed_schemes' => ['data']],
+            'dangerous vbscript' => ['allowed_schemes' => ['vbscript']],
+            'dangerous file' => ['allowed_schemes' => ['file']],
+            'inverted length bounds' => ['minLength' => 50, 'maxLength' => 10],
+            'negative minLength' => ['minLength' => -1],
+        ];
+
+        foreach ($invalidSettingsCases as $label => $settings) {
+            $storage = new FieldStorageDefinition('content', 'website', 'url', settings: $settings);
+
+            try {
+                $type->jsonSchema($storage, $instance);
+                self::fail(sprintf('Expected EntityException for invalid URL settings (%s).', $label));
+            } catch (EntityException) {
+                $this->addToAssertionCount(1);
+            }
+
+            if (array_key_exists('allowed_schemes', $settings)) {
+                try {
+                    $type->normalize(null, $storage);
+                    self::fail(sprintf('Expected EntityException from normalize() for invalid allowed_schemes (%s).', $label));
+                } catch (EntityException) {
+                    $this->addToAssertionCount(1);
+                }
+            }
+        }
+    }
+
+    public function testEmailFieldTypeSchemaValidationAndNormalization(): void
+    {
+        $type = new EmailFieldType();
+        self::assertSame('email', $type->type());
+
+        $defaultStorage = new FieldStorageDefinition('content', 'contact_email', 'email');
+        $defaultInstance = new FieldInstanceDefinition('content', 'article', 'contact_email', 'Contact Email');
+
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'email',
+        ], $type->jsonSchema($defaultStorage, $defaultInstance));
+
+        self::assertTrue($type->validate('user@example.com', $defaultStorage, $defaultInstance)->isValid());
+        self::assertTrue($type->validate('alice+tag@sub.example.co.uk', $defaultStorage, $defaultInstance)->isValid());
+
+        self::assertSame('user@example.com', $type->normalize('user@example.com', $defaultStorage));
+        self::assertSame('user@example.com', $type->denormalize('user@example.com', $defaultStorage));
+        self::assertNull($type->normalize(null, $defaultStorage));
+        self::assertNull($type->denormalize(null, $defaultStorage));
+        self::assertFalse($type->validate(null, $defaultStorage, $defaultInstance)->isValid());
+
+        $boundedStorage = new FieldStorageDefinition('content', 'contact_email', 'email', settings: ['minLength' => 8, 'maxLength' => 25]);
+        $boundedInstance = new FieldInstanceDefinition(
+            'content',
+            'article',
+            'contact_email',
+            'Contact Email',
+            constraints: ['minLength' => 10, 'maxLength' => 16],
+        );
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'email',
+            'minLength' => 10,
+            'maxLength' => 16,
+        ], $type->jsonSchema($boundedStorage, $boundedInstance));
+
+        self::assertTrue($type->validate('a@test.org', $boundedStorage, $boundedInstance)->isValid());
+        self::assertTrue($type->validate('user@example.com', $boundedStorage, $boundedInstance)->isValid());
+
+        $tooShort = $type->validate('a@b.co', $boundedStorage, $boundedInstance);
+        self::assertFalse($tooShort->isValid());
+        self::assertSame('minLength', $tooShort->errors[0]->keyword);
+
+        $tooLong = $type->validate('users@example.com', $boundedStorage, $boundedInstance);
+        self::assertFalse($tooLong->isValid());
+        self::assertSame('maxLength', $tooLong->errors[0]->keyword);
+
+        $invertedInstance = new FieldInstanceDefinition(
+            'content',
+            'article',
+            'contact_email',
+            'Contact Email',
+            constraints: ['minLength' => 20, 'maxLength' => 10],
+        );
+        $this->expectException(EntityException::class);
+        $type->jsonSchema($defaultStorage, $invertedInstance);
+    }
+
+    #[DataProvider('invalidEmailsProvider')]
+    public function testEmailFieldTypeRejectsInvalidEmails(mixed $invalid, string $expectedKeyword, ?string $expectedMessage): void
+    {
+        $type = new EmailFieldType();
+        $storage = new FieldStorageDefinition('content', 'contact_email', 'email');
+        $instance = new FieldInstanceDefinition('content', 'article', 'contact_email', 'Contact Email');
+
+        $result = $type->validate($invalid, $storage, $instance);
+        self::assertFalse($result->isValid());
+        self::assertSame('/contact_email', $result->errors[0]->path);
+        self::assertSame($expectedKeyword, $result->errors[0]->keyword);
+        if ($expectedMessage !== null) {
+            self::assertSame($expectedMessage, $result->errors[0]->message);
+        }
+
+        try {
+            $type->normalize($invalid, $storage);
+            self::fail('Expected EntityException for invalid email normalize.');
+        } catch (EntityException $exception) {
+            self::assertStringContainsString('expects a valid email address or null', $exception->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $type->denormalize($invalid, $storage);
+    }
+
+    /**
+     * @return iterable<string, array{0: mixed, 1: string, 2: ?string}>
+     */
+    public static function invalidEmailsProvider(): iterable
+    {
+        yield 'missing domain' => ['missing-domain@', 'format', 'Value must be a valid email address.'];
+        yield 'missing local part' => ['@example.com', 'format', 'Value must be a valid email address.'];
+        yield 'plain string' => ['not-an-email', 'format', 'Value must be a valid email address.'];
+        yield 'empty string' => ['', 'format', 'Value must be a valid email address.'];
+        yield 'trailing newline' => ["a@b.com\n", 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'embedded crlf header injection' => ["a@b\r\nBcc:evil@example.com", 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'embedded control char in quotes' => ["\"a\x01b\"@example.com", 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'leading space' => [' a@b.com', 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'trailing space' => ['a@b.com ', 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'leading tab' => ["\ta@b.com", 'format', 'Email address must not contain leading/trailing whitespace or control characters.'];
+        yield 'integer' => [123, 'type', null];
+        yield 'boolean' => [false, 'type', null];
+        yield 'array' => [['user@example.com'], 'type', null];
+    }
+
+    public function testColorFieldTypeSchemaValidationAndNormalization(): void
+    {
+        $type = new ColorFieldType();
+        self::assertSame('color', $type->type());
+
+        $storage = new FieldStorageDefinition('content', 'accent_color', 'color');
+        $instance = new FieldInstanceDefinition('content', 'article', 'accent_color', 'Accent Color');
+
+        self::assertSame([
+            'type' => 'string',
+            'pattern' => '^#[0-9a-fA-F]{6}$',
+        ], $type->jsonSchema($storage, $instance));
+
+        self::assertTrue($type->validate('#00ff88', $storage, $instance)->isValid());
+        self::assertTrue($type->validate('#AABBCC', $storage, $instance)->isValid());
+        self::assertTrue($type->validate('#000000', $storage, $instance)->isValid());
+        self::assertTrue($type->validate('#Ff00Aa', $storage, $instance)->isValid());
+
+        self::assertSame('#00ff88', $type->normalize('#00ff88', $storage));
+        self::assertSame('#aabbcc', $type->normalize('#AABBCC', $storage));
+        self::assertSame('#ff00aa', $type->normalize('#FF00AA', $storage));
+        self::assertSame('#aabbcc', $type->denormalize('#AABBCC', $storage));
+        self::assertSame('#00ff88', $type->denormalize('#00ff88', $storage));
+        self::assertNull($type->normalize(null, $storage));
+        self::assertNull($type->denormalize(null, $storage));
+        self::assertFalse($type->validate(null, $storage, $instance)->isValid());
+    }
+
+    #[DataProvider('invalidColorsProvider')]
+    public function testColorFieldTypeRejectsInvalidColors(mixed $invalid, string $expectedKeyword): void
+    {
+        $type = new ColorFieldType();
+        $storage = new FieldStorageDefinition('content', 'accent_color', 'color');
+        $instance = new FieldInstanceDefinition('content', 'article', 'accent_color', 'Accent Color');
+
+        $result = $type->validate($invalid, $storage, $instance);
+        self::assertFalse($result->isValid());
+        self::assertSame('/accent_color', $result->errors[0]->path);
+        self::assertSame($expectedKeyword, $result->errors[0]->keyword);
+
+        try {
+            $type->normalize($invalid, $storage);
+            self::fail('Expected EntityException for invalid color normalize.');
+        } catch (EntityException $exception) {
+            self::assertStringContainsString('expects a valid 6-digit hex color (#rrggbb) or null', $exception->getMessage());
+        }
+
+        $this->expectException(EntityException::class);
+        $type->denormalize($invalid, $storage);
+    }
+
+    /**
+     * @return iterable<string, array{0: mixed, 1: string}>
+     */
+    public static function invalidColorsProvider(): iterable
+    {
+        yield '3-digit shorthand' => ['#fff', 'pattern'];
+        yield 'missing hash' => ['aabbcc', 'pattern'];
+        yield 'non-hex chars' => ['#gggggg', 'pattern'];
+        yield '7 hex digits' => ['#1234567', 'pattern'];
+        yield '5 hex digits' => ['#12345', 'pattern'];
+        yield 'css named color' => ['red', 'pattern'];
+        yield 'rgba function' => ['rgba(0,0,0,1)', 'pattern'];
+        yield 'empty string' => ['', 'pattern'];
+        yield 'trailing newline' => ["#00ff88\n", 'pattern'];
+        yield 'leading space' => [' #00ff88', 'pattern'];
+        yield 'integer' => [123456, 'type'];
+        yield 'boolean' => [true, 'type'];
+    }
+
+    public function testAllTwelveFieldTypesProduceJsonSchemasConsumableByJsonSchemaValidator(): void
     {
         $validator = new JsonSchemaValidator();
         /** @var list<array{0: FieldTypeInterface, 1: FieldStorageDefinition, 2: FieldInstanceDefinition, 3: mixed}> $cases */
@@ -770,6 +1153,24 @@ final class BuiltInFieldTypesTest extends TestCase
                 new FieldStorageDefinition('content', 'f_slug', 'slug'),
                 new FieldInstanceDefinition('content', 'article', 'f_slug', 'Slug'),
                 'valid-slug-1',
+            ],
+            [
+                new UrlFieldType(),
+                new FieldStorageDefinition('content', 'f_url', 'url'),
+                new FieldInstanceDefinition('content', 'article', 'f_url', 'URL'),
+                'https://phramecms.dev/docs',
+            ],
+            [
+                new EmailFieldType(),
+                new FieldStorageDefinition('content', 'f_email', 'email'),
+                new FieldInstanceDefinition('content', 'article', 'f_email', 'Email'),
+                'team@phramecms.dev',
+            ],
+            [
+                new ColorFieldType(),
+                new FieldStorageDefinition('content', 'f_color', 'color'),
+                new FieldInstanceDefinition('content', 'article', 'f_color', 'Color'),
+                '#00ff88',
             ],
             [
                 new EntityReferenceFieldType(),

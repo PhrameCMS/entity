@@ -56,7 +56,7 @@ final class FieldTypeRegistryTest extends TestCase
 
         $this->expectException(UnknownFieldTypeException::class);
         $this->expectExceptionMessage(
-            'Field type "long_text" is not registered. Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+            'Field type "long_text" is not registered. Available field types: boolean, color, datetime, email, entity_reference, float, integer, json, slug, string, text, url.',
         );
         $registry->get('long_text');
     }
@@ -108,7 +108,7 @@ final class FieldTypeRegistryTest extends TestCase
         $registry->register($invalid);
     }
 
-    public function testWithBuiltInTypesRegistersAllNineCoreTypes(): void
+    public function testWithBuiltInTypesRegistersAllTwelveCoreTypes(): void
     {
         $registry = FieldTypeRegistry::withBuiltInTypes();
 
@@ -121,10 +121,13 @@ final class FieldTypeRegistryTest extends TestCase
             'datetime',
             'json',
             'slug',
+            'url',
+            'email',
+            'color',
             'entity_reference',
         ];
 
-        self::assertCount(9, $registry->all());
+        self::assertCount(12, $registry->all());
 
         foreach ($expectedTypes as $type) {
             self::assertTrue($registry->has($type), sprintf('Expected built-in field type "%s" to be registered.', $type));

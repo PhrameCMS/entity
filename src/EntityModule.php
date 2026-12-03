@@ -26,7 +26,9 @@ use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Field\Type\BooleanFieldType;
+use PhrameCms\Entity\Field\Type\ColorFieldType;
 use PhrameCms\Entity\Field\Type\DateTimeFieldType;
+use PhrameCms\Entity\Field\Type\EmailFieldType;
 use PhrameCms\Entity\Field\Type\EntityReferenceFieldType;
 use PhrameCms\Entity\Field\Type\FloatFieldType;
 use PhrameCms\Entity\Field\Type\IntegerFieldType;
@@ -34,6 +36,7 @@ use PhrameCms\Entity\Field\Type\JsonFieldType;
 use PhrameCms\Entity\Field\Type\SlugFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Field\Type\TextFieldType;
+use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
 use PhrameCms\Entity\Operation\BundleCreateOperation;
@@ -103,6 +106,9 @@ final class EntityModule implements ModuleInterface
             DateTimeFieldType::class,
             JsonFieldType::class,
             SlugFieldType::class,
+            UrlFieldType::class,
+            EmailFieldType::class,
+            ColorFieldType::class,
             EntityReferenceFieldType::class,
         ];
 

@@ -72,11 +72,14 @@ final class EntityModuleIntegrationTest extends TestCase
         $container = $kernel->container();
 
         $fieldTypes = $container->tagged(FieldTypeInterface::SERVICE_TAG);
-        self::assertCount(9, $fieldTypes);
+        self::assertCount(12, $fieldTypes);
 
         $fieldTypeRegistry = $container->get(FieldTypeRegistryInterface::class);
         self::assertInstanceOf(FieldTypeRegistryInterface::class, $fieldTypeRegistry);
-        self::assertCount(9, $fieldTypeRegistry->all());
+        self::assertCount(12, $fieldTypeRegistry->all());
+        self::assertTrue($fieldTypeRegistry->has('url'));
+        self::assertTrue($fieldTypeRegistry->has('email'));
+        self::assertTrue($fieldTypeRegistry->has('color'));
 
         $schemaProviders = $container->tagged(ConfigSchemaProviderInterface::SERVICE_TAG);
         self::assertCount(4, $schemaProviders);
@@ -187,7 +190,7 @@ final class EntityModuleIntegrationTest extends TestCase
         $registry = $kernel->container()->get(FieldTypeRegistryInterface::class);
         self::assertInstanceOf(FieldTypeRegistryInterface::class, $registry);
         self::assertTrue($registry->has('custom_code'));
-        self::assertCount(10, $registry->all());
+        self::assertCount(13, $registry->all());
 
         // Invalid tagged service should throw EntityException when FieldTypeRegistry is resolved.
         $brokenModule = new class implements ModuleInterface {

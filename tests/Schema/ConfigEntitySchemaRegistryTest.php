@@ -349,7 +349,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         } catch (UnknownFieldTypeException $e) {
             self::assertStringContainsString('unknown_field', $e->getMessage());
             self::assertStringContainsString(
-                'Available field types: boolean, datetime, entity_reference, float, integer, json, slug, string, text.',
+                'Available field types: boolean, color, datetime, email, entity_reference, float, integer, json, slug, string, text, url.',
                 $e->getMessage(),
             );
         }
@@ -872,37 +872,33 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $configManager = $this->createConfigManager($storage);
         $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
 
-        // Register optional scalar types (url, email, color) plus an ineligible custom type to verify allowlist behavior.
-        foreach (['url', 'email', 'color', 'custom_blob'] as $extraType) {
-            $fieldTypes->register(new class ($extraType) implements FieldTypeInterface {
-                public function __construct(private readonly string $typeName) {}
+        // Register an ineligible custom type to verify allowlist behavior alongside built-in scalar types.
+        $fieldTypes->register(new class implements FieldTypeInterface {
+            public function type(): string
+            {
+                return 'custom_blob';
+            }
 
-                public function type(): string
-                {
-                    return $this->typeName;
-                }
+            public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+            {
+                return ['type' => 'string'];
+            }
 
-                public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
-                {
-                    return ['type' => 'string'];
-                }
+            public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
+            {
+                return ValidationResult::valid();
+            }
 
-                public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
-                {
-                    return ValidationResult::valid();
-                }
+            public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
 
-                public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
-                {
-                    return $value;
-                }
-
-                public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
-                {
-                    return $value;
-                }
-            });
-        }
+            public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+        });
 
         $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
         $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
@@ -1057,6 +1053,41 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             ],
         ]);
         self::assertTrue($registry->getFieldInstance('content', 'article', 'imported_slug')?->isUnique());
+    }
+
+    public function testSaveFieldStorageRejectsInvalidUrlAndEmailSettingsEarly(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                entityType: 'content',
+                name: 'website',
+                type: 'url',
+                settings: ['allowed_schemes' => ['javascript']],
+            ));
+            self::fail('Expected EntityException for dangerous URL scheme on saveFieldStorage.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('javascript', $e->getMessage());
+        }
+        self::assertFalse($storage->exists('field.storage.content.website'));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                entityType: 'content',
+                name: 'contact_email',
+                type: 'email',
+                settings: ['minLength' => 30, 'maxLength' => 10],
+            ));
+            self::fail('Expected EntityException for inverted email length bounds on saveFieldStorage.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minLength', $e->getMessage());
+        }
+        self::assertFalse($storage->exists('field.storage.content.contact_email'));
     }
 
     private function createConfigManager(ConfigStorageInterface $storage): ConfigManager

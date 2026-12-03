@@ -135,7 +135,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
                                 'type' => [
                                     'type' => 'string',
                                     'minLength' => 1,
-                                    'description' => 'Registered field type machine name (e.g. "string", "text", "integer", "float", "boolean", "datetime", "json", "slug", "entity_reference").',
+                                    'description' => 'Registered field type machine name (e.g. "string", "text", "integer", "float", "boolean", "datetime", "json", "slug", "url", "email", "color", "entity_reference").',
                                 ],
                                 'cardinality' => [
                                     'type' => 'integer',

@@ -20,6 +20,9 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
     private const array INDEXABLE_TYPE_COLUMNS = [
         'string' => 'value_string',
         'slug' => 'value_string',
+        'url' => 'value_string',
+        'email' => 'value_string',
+        'color' => 'value_string',
         'datetime' => 'value_string',
         'entity_reference' => 'value_string',
         'integer' => 'value_int',
