@@ -519,7 +519,7 @@ final class BundleSchemaCompilerTest extends TestCase
         $validator = new JsonSchemaValidator();
         self::assertTrue($validator->validate([
             'website' => 'https://phramecms.dev',
-            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'social_links' => ['https://github.com/PhrameCMS'],
             'contact_email' => 'team@phramecms.dev',
             'cc_emails' => ['ops@phramecms.dev'],
             'accent_color' => '#00ff88',
@@ -528,7 +528,7 @@ final class BundleSchemaCompilerTest extends TestCase
 
         $badColor = $validator->validate([
             'website' => 'https://phramecms.dev',
-            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'social_links' => ['https://github.com/PhrameCMS'],
             'contact_email' => 'team@phramecms.dev',
             'accent_color' => '#fff',
         ], $compiled);
@@ -538,7 +538,7 @@ final class BundleSchemaCompilerTest extends TestCase
 
         $badPaletteItem = $validator->validate([
             'website' => 'https://phramecms.dev',
-            'social_links' => ['https://git.itsup.dk/PhrameCMS'],
+            'social_links' => ['https://github.com/PhrameCMS'],
             'contact_email' => 'team@phramecms.dev',
             'accent_color' => '#00ff88',
             'palette' => ['#112233', 'not-a-color'],

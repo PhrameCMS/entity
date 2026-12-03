@@ -29,4 +29,4 @@ Every bundle dynamically compiles a complete JSON Schema from its attached `Fiel
 
 ## Ecosystem
 
-Part of the [PhrameCMS](https://git.itsup.dk/org/PhrameCMS) multi-repo suite. See [`PhrameCMS/cms`](https://git.itsup.dk/PhrameCMS/cms) for the starter distribution and architecture docs.
+Part of the [PhrameCMS](https://github.com/PhrameCMS) multi-repo suite. See [`PhrameCMS/cms`](https://github.com/PhrameCMS/cms) for the starter distribution and architecture docs.
