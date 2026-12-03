@@ -6,7 +6,6 @@ namespace PhrameCms\Entity\Storage;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use JsonException;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
 use PhrameCms\Core\Exception\ValidationException;
@@ -33,6 +32,7 @@ use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
+use PhrameCms\Entity\Internal\UniqueValueHasher;
 use PhrameCms\Entity\Model\EntityPage;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Model\EntityRecord;
@@ -158,7 +158,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $entityType,
             $bundle,
             $fieldName,
-            self::hashUniqueValue($normalizedValue),
+            UniqueValueHasher::hash($normalizedValue),
         );
     }
 
@@ -1232,29 +1232,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $entries[] = [
                 'field_name' => $fieldName,
-                'value_hash' => self::hashUniqueValue($fields[$fieldName]),
+                'value_hash' => UniqueValueHasher::hash($fields[$fieldName]),
             ];
         }
 
         return $entries;
-    }
-
-    /**
-     * @throws EntityException
-     */
-    private static function hashUniqueValue(mixed $normalizedValue): string
-    {
-        try {
-            $canonical = json_encode($normalizedValue, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            throw new EntityException(
-                sprintf('Failed to encode unique field value: %s', $e->getMessage()),
-                (int) $e->getCode(),
-                $e,
-            );
-        }
-
-        return hash('sha256', $canonical);
     }
 
     private static function uniqueValidationError(

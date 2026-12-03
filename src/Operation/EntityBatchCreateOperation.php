@@ -6,7 +6,6 @@ namespace PhrameCms\Entity\Operation;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use JsonException;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
@@ -21,6 +20,7 @@ use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Internal\UniqueValueHasher;
 use PhrameCms\Entity\Model\EntityRecord;
 use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Schema\MachineNameValidator;
@@ -466,7 +466,7 @@ final readonly class EntityBatchCreateOperation implements OperationInterface
                     continue;
                 }
 
-                $valueHash = self::hashUniqueValue($previewFields[$fieldName]);
+                $valueHash = UniqueValueHasher::hash($previewFields[$fieldName]);
                 if (isset($seenUniqueValues[$fieldName][$valueHash])) {
                     $errors[] = new ValidationError(
                         path: sprintf('/items/%d/%s', $index, $fieldName),
@@ -533,24 +533,6 @@ final readonly class EntityBatchCreateOperation implements OperationInterface
             beforeHash: null,
             afterHash: EntityOperationSchemas::hashArray($afterPayload),
         );
-    }
-
-    /**
-     * @throws EntityException
-     */
-    private static function hashUniqueValue(mixed $value): string
-    {
-        try {
-            $canonical = json_encode($value, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            throw new EntityException(
-                sprintf('Failed to encode unique field value: %s', $e->getMessage()),
-                (int) $e->getCode(),
-                $e,
-            );
-        }
-
-        return hash('sha256', $canonical);
     }
 
     private static function wrapValidationException(int $index, ValidationException $exception): ValidationException
