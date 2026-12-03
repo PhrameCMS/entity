@@ -6,12 +6,17 @@ namespace PhrameCms\Entity\Storage;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use JsonException;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
+use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
@@ -62,6 +67,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
     private readonly string $fieldIndexTable;
 
+    private readonly string $uniqueValuesTable;
+
     private readonly DatabaseEntityFieldIndex $fieldIndex;
 
     /**
@@ -83,6 +90,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
         ?EntityFieldValidator $fieldValidator = null,
         ?EntityFieldCodec $fieldCodec = null,
+        string $uniqueValuesTable = EntitySchemaInstaller::UNIQUE_VALUES_TABLE,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
         $resolvedSchemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
@@ -94,6 +102,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $revisionsTable,
             $referencesTable,
             $fieldIndexTable,
+            $uniqueValuesTable,
         );
         $this->fieldValidator = $fieldValidator ?? new EntityFieldValidator(
             $schemaRegistry,
@@ -109,6 +118,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $this->revisionsTable = $this->schemaInstaller->revisionsTable();
         $this->referencesTable = $this->schemaInstaller->referencesTable();
         $this->fieldIndexTable = $this->schemaInstaller->fieldIndexTable();
+        $this->uniqueValuesTable = $this->schemaInstaller->uniqueValuesTable();
         $this->fieldIndex = $fieldIndex ?? new DatabaseEntityFieldIndex(
             connection: $connection,
             schemaRegistry: $schemaRegistry,
@@ -121,6 +131,75 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     public function fieldIndex(): EntityFieldIndexInterface
     {
         return $this->fieldIndex;
+    }
+
+    /**
+     * Looks up the entity ID currently owning a unique field value within a bundle, or null if unused.
+     *
+     * @throws EntityException
+     */
+    public function findEntityIdByUniqueValue(
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        mixed $normalizedValue,
+    ): ?string {
+        MachineNameValidator::assertValid($entityType, 'entity type');
+        MachineNameValidator::assertValid($bundle, 'bundle');
+        MachineNameValidator::assertValid($fieldName, 'field name');
+
+        if ($normalizedValue === null) {
+            return null;
+        }
+
+        $this->schemaInstaller->ensureSchema();
+
+        return $this->findUniqueOwnerEntityId(
+            $entityType,
+            $bundle,
+            $fieldName,
+            self::hashUniqueValue($normalizedValue),
+        );
+    }
+
+    /**
+     * Validates all per-bundle unique field constraints for normalized fields without mutating storage.
+     *
+     * @param array<string, mixed> $normalizedFields
+     *
+     * @throws EntityException|ValidationException
+     */
+    public function assertUniqueConstraints(
+        string $entityType,
+        string $bundle,
+        array $normalizedFields,
+        ?string $excludeEntityId = null,
+    ): void {
+        $entries = $this->extractUniqueValues($entityType, $bundle, $normalizedFields);
+        if ($entries === []) {
+            return;
+        }
+
+        $this->schemaInstaller->ensureSchema();
+
+        /** @var list<ValidationError> $errors */
+        $errors = [];
+        foreach ($entries as $entry) {
+            $ownerEntityId = $this->findUniqueOwnerEntityId(
+                $entityType,
+                $bundle,
+                $entry['field_name'],
+                $entry['value_hash'],
+            );
+
+            if ($ownerEntityId !== null && $ownerEntityId !== $excludeEntityId) {
+                $errors[] = self::uniqueValidationError($entry['field_name'], $entityType, $bundle);
+            }
+        }
+
+        if ($errors !== []) {
+            throw ValidationException::fromResult(ValidationResult::invalid($errors));
+        }
     }
 
     /**
@@ -332,6 +411,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $resolvedFields,
             $this->findById(...),
         );
+        $this->assertUniqueConstraints($entityType, $bundle, $normalizedFields);
 
         $revisionId = 'rev_' . bin2hex(random_bytes(12));
         $now = $this->clock->now()->setTimezone(new DateTimeZone('UTC'));
@@ -383,6 +463,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $this->insertEntityReferences($entityId, $entityType, $bundle, $normalizedFields);
             $this->fieldIndex->indexEntity($entityId, $entityType, $bundle, $normalizedFields);
+            $this->insertUniqueValues($entityId, $entityType, $bundle, $normalizedFields);
         });
 
         $persistedNow = new DateTimeImmutable($nowFormatted);
@@ -464,6 +545,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $mergedFields,
             $this->findById(...),
         );
+        $this->assertUniqueConstraints($existing->entityType, $existing->bundle, $normalizedFields, $entityId);
         $revisionId = 'rev_' . bin2hex(random_bytes(12));
         $now = $this->clock->now()->setTimezone(new DateTimeZone('UTC'));
         $nowFormatted = $now->format(self::UTC_FORMAT);
@@ -507,6 +589,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $this->syncEntityReferences($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
             $this->fieldIndex->syncEntity($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
+            $this->syncUniqueValues($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
         });
 
         $denormalizedFields = $this->fieldCodec->decodeAndDenormalize($existing->entityType, $fieldsJson);
@@ -654,6 +737,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $this->eventDispatcher?->dispatch(new EntityPreDeleteEvent($existing));
 
         $this->runInTransaction(function () use ($entityId): void {
+            $this->deleteUniqueValues($entityId);
             $this->fieldIndex->deleteEntity($entityId);
 
             $this->connection->query()
@@ -1016,7 +1100,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     /**
      * @param callable(): void $callback
      *
-     * @throws EntityException
+     * @throws EntityException|ValidationException
      */
     private function runInTransaction(callable $callback): void
     {
@@ -1028,11 +1112,166 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             }
 
             $this->connection->transactional($callback);
-        } catch (EntityException $e) {
+        } catch (EntityException|ValidationException $e) {
             throw $e;
         } catch (Throwable $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @throws DatabaseException|EntityException|ValidationException
+     */
+    private function syncUniqueValues(
+        string $entityId,
+        string $entityType,
+        string $bundle,
+        array $fields,
+    ): void {
+        $this->deleteUniqueValues($entityId);
+        $this->insertUniqueValues($entityId, $entityType, $bundle, $fields);
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @throws DatabaseException|EntityException|ValidationException
+     */
+    private function insertUniqueValues(
+        string $entityId,
+        string $entityType,
+        string $bundle,
+        array $fields,
+    ): void {
+        $entries = $this->extractUniqueValues($entityType, $bundle, $fields);
+
+        foreach ($entries as $entry) {
+            try {
+                $this->connection->query()
+                    ->table($this->uniqueValuesTable)
+                    ->insert([
+                        'entity_type' => $entityType,
+                        'bundle' => $bundle,
+                        'field_name' => $entry['field_name'],
+                        'value_hash' => $entry['value_hash'],
+                        'entity_id' => $entityId,
+                    ]);
+            } catch (UniqueConstraintViolationException $e) {
+                throw ValidationException::fromResult(
+                    ValidationResult::invalid([
+                        self::uniqueValidationError($entry['field_name'], $entityType, $bundle),
+                    ]),
+                    previous: $e,
+                );
+            }
+        }
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    private function deleteUniqueValues(string $entityId): void
+    {
+        $this->connection->query()
+            ->table($this->uniqueValuesTable)
+            ->where('entity_id', '=', $entityId)
+            ->delete();
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private function findUniqueOwnerEntityId(
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        string $valueHash,
+    ): ?string {
+        try {
+            $row = $this->connection->query()
+                ->table($this->uniqueValuesTable)
+                ->select('entity_id')
+                ->where('entity_type', '=', $entityType)
+                ->andWhere('bundle', '=', $bundle)
+                ->andWhere('field_name', '=', $fieldName)
+                ->andWhere('value_hash', '=', $valueHash)
+                ->first();
+        } catch (DatabaseException $e) {
+            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        if ($row === null) {
+            return null;
+        }
+
+        return self::requireRowString($row, 'entity_id');
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     *
+     * @return list<array{field_name: string, value_hash: string}>
+     *
+     * @throws EntityException
+     */
+    private function extractUniqueValues(string $entityType, string $bundle, array $fields): array
+    {
+        $entries = [];
+
+        foreach ($this->schemaRegistry->listFieldInstances($entityType, $bundle) as $instance) {
+            if (!$instance->isUnique()) {
+                continue;
+            }
+
+            $fieldName = $instance->fieldName;
+            if (!array_key_exists($fieldName, $fields) || $fields[$fieldName] === null) {
+                continue;
+            }
+
+            $entries[] = [
+                'field_name' => $fieldName,
+                'value_hash' => self::hashUniqueValue($fields[$fieldName]),
+            ];
+        }
+
+        return $entries;
+    }
+
+    /**
+     * @throws EntityException
+     */
+    private static function hashUniqueValue(mixed $normalizedValue): string
+    {
+        try {
+            $canonical = json_encode($normalizedValue, JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new EntityException(
+                sprintf('Failed to encode unique field value: %s', $e->getMessage()),
+                (int) $e->getCode(),
+                $e,
+            );
+        }
+
+        return hash('sha256', $canonical);
+    }
+
+    private static function uniqueValidationError(
+        string $fieldName,
+        string $entityType,
+        string $bundle,
+    ): ValidationError {
+        return new ValidationError(
+            path: '/' . $fieldName,
+            message: sprintf(
+                'Field "%s" value must be unique within "%s.%s".',
+                $fieldName,
+                $entityType,
+                $bundle,
+            ),
+            keyword: 'unique',
+        );
     }
 
     /**

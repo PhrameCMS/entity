@@ -12,6 +12,7 @@ use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 
 final readonly class FieldInstanceAttachOperation implements OperationInterface
@@ -68,7 +69,13 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
                     ],
                     'constraints' => [
                         'type' => 'object',
-                        'description' => 'Optional per-bundle validation overrides (e.g. minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
+                        'properties' => [
+                            'unique' => [
+                                'type' => 'boolean',
+                                'description' => 'Whether field values must be unique within this bundle across all workflow states (single-value scalar fields only).',
+                            ],
+                        ],
+                        'description' => 'Optional per-bundle validation overrides (e.g. unique, minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
                     ],
                     'api_visible' => [
                         'type' => 'boolean',
@@ -151,6 +158,10 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
                 $entityType,
                 $fieldName,
             ));
+        }
+
+        if ($definition->isUnique()) {
+            ConfigEntitySchemaRegistry::assertUniqueConstraintSupported($storage, $definition);
         }
 
         $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);

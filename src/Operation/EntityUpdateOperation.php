@@ -127,6 +127,7 @@ final readonly class EntityUpdateOperation implements OperationInterface
                 $existing->bundle,
                 $existing->fields,
                 $fields,
+                $existing->id,
             );
 
             $nowFormatted = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT);

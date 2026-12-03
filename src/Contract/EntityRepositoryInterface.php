@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Contract;
 
+use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
@@ -30,7 +31,7 @@ interface EntityRepositoryInterface
     /**
      * @param array<string, mixed> $fields
      *
-     * @throws EntityException
+     * @throws EntityException|ValidationException
      */
     public function create(
         string $entityType,
@@ -46,7 +47,7 @@ interface EntityRepositoryInterface
     /**
      * @param array<string, mixed> $fields
      *
-     * @throws EntityException|EntityNotFoundException
+     * @throws EntityException|EntityNotFoundException|ValidationException
      */
     public function update(
         string $entityId,

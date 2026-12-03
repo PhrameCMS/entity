@@ -14,6 +14,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\Type\StringFieldType;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
@@ -142,6 +143,29 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
                     $existing->type,
                     $type,
                     implode(', ', $attachedBundles),
+                ));
+            }
+        }
+
+        if ($existing !== null && ($definition->isMultiple() || !ConfigEntitySchemaRegistry::isUniqueEligibleFieldType($definition->type))) {
+            $uniqueBundles = [];
+            foreach ($this->schemaRegistry->listBundles($entityType) as $bundleDef) {
+                $attachedInstance = $this->schemaRegistry->getFieldInstance($entityType, $bundleDef->id, $name);
+                if ($attachedInstance !== null && $attachedInstance->isUnique()) {
+                    $uniqueBundles[] = $bundleDef->id;
+                }
+            }
+
+            if ($uniqueBundles !== []) {
+                sort($uniqueBundles, SORT_STRING);
+
+                throw new SchemaConflictException(sprintf(
+                    'Cannot update field storage "%s.%s" to type "%s" with cardinality %d while unique field instance(s) are attached to bundles (%s).',
+                    $entityType,
+                    $name,
+                    $definition->type,
+                    $definition->cardinality,
+                    implode(', ', $uniqueBundles),
                 ));
             }
         }

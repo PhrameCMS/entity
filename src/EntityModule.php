@@ -73,6 +73,7 @@ final class EntityModule implements ModuleInterface
         private readonly string $revisionsTable = EntitySchemaInstaller::REVISIONS_TABLE,
         private readonly string $referencesTable = EntitySchemaInstaller::REFERENCES_TABLE,
         private readonly string $fieldIndexTable = EntitySchemaInstaller::FIELD_INDEX_TABLE,
+        private readonly string $uniqueValuesTable = EntitySchemaInstaller::UNIQUE_VALUES_TABLE,
     ) {}
 
     public function name(): string
@@ -182,6 +183,7 @@ final class EntityModule implements ModuleInterface
         $revisionsTable = $this->revisionsTable;
         $referencesTable = $this->referencesTable;
         $fieldIndexTable = $this->fieldIndexTable;
+        $uniqueValuesTable = $this->uniqueValuesTable;
 
         $builder->singleton(
             EntitySchemaInstaller::class,
@@ -191,6 +193,7 @@ final class EntityModule implements ModuleInterface
                 revisionsTable: $revisionsTable,
                 referencesTable: $referencesTable,
                 fieldIndexTable: $fieldIndexTable,
+                uniqueValuesTable: $uniqueValuesTable,
             ),
             [SchemaInstallerInterface::SERVICE_TAG],
         );
@@ -232,6 +235,7 @@ final class EntityModule implements ModuleInterface
                 $revisionsTable,
                 $referencesTable,
                 $fieldIndexTable,
+                $uniqueValuesTable,
             ): DatabaseEntityRepository {
                 $eventDispatcher = $container->has(EventDispatcherInterface::class)
                     ? self::resolveTyped($container, EventDispatcherInterface::class)
@@ -253,6 +257,7 @@ final class EntityModule implements ModuleInterface
                     eventDispatcher: $eventDispatcher,
                     fieldValidator: self::resolveTyped($container, EntityFieldValidator::class),
                     fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
+                    uniqueValuesTable: $uniqueValuesTable,
                 );
             },
         );

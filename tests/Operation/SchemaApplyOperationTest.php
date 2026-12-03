@@ -26,6 +26,7 @@ use PhrameCms\Core\Event\EventDispatcher;
 use PhrameCms\Core\Event\EventSubscription;
 use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Exception\AuthorizationException;
+use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
@@ -44,6 +45,7 @@ use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Container\ContainerInterface;
 
@@ -1050,6 +1052,299 @@ final class SchemaApplyOperationTest extends TestCase
         self::assertTrue($customResult->changed());
         self::assertCount(1, $customActorManager->snapshots());
         self::assertSame('installer_bot', $customActorManager->snapshots()[0]->actorId);
+    }
+
+    public function testUniqueConstraintsValidationAndAtomicMutationGuards(): void
+    {
+        [$kernel, $bus, $configManager] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(ConfigEntitySchemaRegistry::class, $registry);
+
+        // 1. Non-boolean constraints.unique is rejected by input JSON schema with ValidationException (422).
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                    'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'slug',
+                            'type' => 'slug',
+                            'instances' => [
+                                ['bundle' => 'article', 'label' => 'Slug', 'constraints' => ['unique' => 'yes']],
+                            ],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'unique-invalid-type'),
+            ));
+            self::fail('Expected ValidationException for non-boolean constraints.unique on schema.apply.');
+        } catch (ValidationException $e) {
+            self::assertArrayHasKey('/fields/0/instances/0/constraints/unique', $e->toArray()['errorsByPath']);
+        }
+        self::assertCount(0, $configManager->snapshots());
+
+        // 2. Valid atomic batch with unique: true on eligible single-value fields succeeds.
+        $initial = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                'bundles' => [
+                    ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+                    ['entity_type' => 'content', 'id' => 'page', 'label' => 'Page'],
+                ],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'slug',
+                        'type' => 'slug',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Slug', 'required' => true, 'constraints' => ['unique' => true]],
+                            ['bundle' => 'page', 'label' => 'Slug', 'required' => true, 'constraints' => ['unique' => true]],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'code',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Code', 'constraints' => ['unique' => true]],
+                            ['bundle' => 'page', 'label' => 'Code', 'constraints' => ['unique' => false]],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'tag_label',
+                        'type' => 'string',
+                        'cardinality' => 1,
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Tag Label', 'constraints' => ['unique' => false]],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'unique-initial'),
+        ));
+        self::assertTrue($initial->data['changed']);
+        self::assertTrue($registry->getFieldInstance('content', 'article', 'slug')?->isUnique());
+        self::assertTrue($registry->getFieldInstance('content', 'article', 'code')?->isUnique());
+        self::assertFalse($registry->getFieldInstance('content', 'page', 'code')?->isUnique());
+        $snapshotsAfterInitial = count($configManager->snapshots());
+
+        // 3. Rejects unique: true on ineligible field types in schema.apply atomically without mutating config.
+        foreach (['text', 'json', 'boolean', 'float', 'datetime'] as $ineligibleType) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: [
+                        'fields' => [
+                            [
+                                'entity_type' => 'content',
+                                'name' => 'bad_' . $ineligibleType,
+                                'type' => $ineligibleType,
+                                'instances' => [
+                                    ['bundle' => 'article', 'label' => 'Bad', 'constraints' => ['unique' => true]],
+                                ],
+                            ],
+                        ],
+                    ],
+                    context: new ExecutionContext($actor, 'unique-ineligible-' . $ineligibleType),
+                ));
+                self::fail(sprintf('Expected SchemaConflictException for ineligible type "%s".', $ineligibleType));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString($ineligibleType, $e->getMessage());
+                self::assertStringContainsString('not eligible for unique constraints', $e->getMessage());
+            }
+
+            self::assertNull($registry->getFieldStorage('content', 'bad_' . $ineligibleType));
+            self::assertCount($snapshotsAfterInitial, $configManager->snapshots());
+        }
+
+        // 4. Rejects unique: true on multi-value storages (cardinality: 2 and -1).
+        foreach ([2 => 'multi_two', FieldStorageDefinition::UNLIMITED_CARDINALITY => 'multi_unlimited'] as $cardinality => $fieldName) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'schema.apply',
+                    input: [
+                        'fields' => [
+                            [
+                                'entity_type' => 'content',
+                                'name' => $fieldName,
+                                'type' => 'string',
+                                'cardinality' => $cardinality,
+                                'instances' => [
+                                    ['bundle' => 'article', 'label' => 'Multi', 'constraints' => ['unique' => true]],
+                                ],
+                            ],
+                        ],
+                    ],
+                    context: new ExecutionContext($actor, 'unique-multi-' . $fieldName),
+                ));
+                self::fail(sprintf('Expected SchemaConflictException for multi-value cardinality %d.', $cardinality));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString((string) $cardinality, $e->getMessage());
+                self::assertStringContainsString('cardinality 1', $e->getMessage());
+            }
+
+            self::assertNull($registry->getFieldStorage('content', $fieldName));
+            self::assertCount($snapshotsAfterInitial, $configManager->snapshots());
+        }
+
+        // 5. Rejects mutating cardinality to 2 or -1 while an existing non-overridden unique instance remains attached.
+        foreach ([2, FieldStorageDefinition::UNLIMITED_CARDINALITY] as $newCardinality) {
+            foreach ([false, true] as $dryRun) {
+                try {
+                    $bus->execute(new OperationRequest(
+                        operation: 'schema.apply',
+                        input: [
+                            'fields' => [
+                                [
+                                    'entity_type' => 'content',
+                                    'name' => 'code',
+                                    'type' => 'string',
+                                    'cardinality' => $newCardinality,
+                                ],
+                            ],
+                        ],
+                        context: new ExecutionContext($actor, 'unique-mutate-' . $newCardinality . '-' . ($dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                    ));
+                    self::fail(sprintf('Expected SchemaConflictException when mutating cardinality to %d.', $newCardinality));
+                } catch (SchemaConflictException $e) {
+                    self::assertStringContainsString('content.article.code', $e->getMessage());
+                    self::assertStringContainsString((string) $newCardinality, $e->getMessage());
+                }
+            }
+
+            self::assertSame(1, $registry->getFieldStorage('content', 'code')?->cardinality);
+            self::assertCount($snapshotsAfterInitial, $configManager->snapshots());
+        }
+
+        // Also rejects when one bundle (article) is updated to unique: false, while another bundle (page) remains unique.
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: [
+                    'fields' => [
+                        [
+                            'entity_type' => 'content',
+                            'name' => 'slug',
+                            'type' => 'slug',
+                            'cardinality' => 2,
+                            'instances' => [
+                                ['bundle' => 'article', 'label' => 'Slug', 'constraints' => ['unique' => false]],
+                            ],
+                        ],
+                    ],
+                ],
+                context: new ExecutionContext($actor, 'unique-partial-disable'),
+            ));
+            self::fail('Expected SchemaConflictException while page.slug still has unique: true.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('content.page.slug', $e->getMessage());
+        }
+        self::assertSame(1, $registry->getFieldStorage('content', 'slug')?->cardinality);
+        self::assertTrue($registry->getFieldInstance('content', 'article', 'slug')->isUnique());
+
+        // 6. Updating cardinality succeeds when ONLY non-unique existing instances are attached.
+        $nonUniqueUpgrade = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'tag_label',
+                        'type' => 'string',
+                        'cardinality' => 3,
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'non-unique-cardinality-change'),
+        ));
+        self::assertTrue($nonUniqueUpgrade->data['changed']);
+        self::assertSame(3, $registry->getFieldStorage('content', 'tag_label')?->cardinality);
+
+        // 7. Updating settings on a single-value eligible storage succeeds while a unique instance remains attached.
+        $settingsUpdate = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'code',
+                        'type' => 'string',
+                        'settings' => ['maxLength' => 120],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'unique-settings-update'),
+        ));
+        self::assertTrue($settingsUpdate->data['changed']);
+        self::assertSame(120, $registry->getFieldStorage('content', 'code')->settings['maxLength']);
+
+        // 8. Allows changing cardinality when the SAME atomic batch also sets unique: false on the attached instance.
+        $atomicRelax = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'code',
+                        'type' => 'string',
+                        'cardinality' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Code', 'constraints' => ['unique' => false]],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'unique-atomic-relax'),
+        ));
+        self::assertTrue($atomicRelax->data['changed']);
+        self::assertSame(FieldStorageDefinition::UNLIMITED_CARDINALITY, $registry->getFieldStorage('content', 'code')->cardinality);
+        self::assertFalse($registry->getFieldInstance('content', 'article', 'code')->isUnique());
+
+        // 9. Direct applySchemaBatch() rejects updating an existing ineligible storage type while a unique instance exists.
+        $rawStorage = new InMemoryConfigStorage();
+        $clock = new SystemClock(new DateTimeZone('UTC'));
+        $rawManager = new ConfigManager(
+            storage: $rawStorage,
+            snapshotStore: new InMemorySnapshotStore($clock),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            differ: new ConfigDiffer(),
+            eventDispatcher: new EventDispatcher(new ListenerProvider()),
+            clock: $clock,
+        );
+        $rawStorage->write('entity.type.content', ['id' => 'content', 'label' => 'Content']);
+        $rawStorage->write('entity.bundle.content.article', ['entityType' => 'content', 'id' => 'article', 'label' => 'Article']);
+        $rawStorage->write('field.storage.content.legacy_text', [
+            'entityType' => 'content',
+            'name' => 'legacy_text',
+            'type' => 'text',
+            'cardinality' => 1,
+            'settings' => [],
+        ]);
+        $rawStorage->write('field.instance.content.article.legacy_text', [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'fieldName' => 'legacy_text',
+            'label' => 'Legacy Text',
+            'constraints' => ['unique' => true],
+        ]);
+        $rawRegistry = new ConfigEntitySchemaRegistry($rawManager);
+
+        try {
+            $rawRegistry->applySchemaBatch(
+                fieldStorages: [new FieldStorageDefinition('content', 'legacy_text', 'text', cardinality: 1, settings: ['maxLength' => 500])],
+            );
+            self::fail('Expected SchemaConflictException when applying ineligible storage with existing unique instance.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('legacy_text', $e->getMessage());
+            self::assertStringContainsString('not eligible for unique constraints', $e->getMessage());
+        }
     }
 
     /**

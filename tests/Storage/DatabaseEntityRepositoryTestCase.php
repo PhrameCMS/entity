@@ -10,13 +10,19 @@ use PHPUnit\Framework\TestCase;
 use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\Storage\InMemoryConfigStorage;
 use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Event\EventDispatcher;
 use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Exception\CoreException;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
 use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
@@ -28,6 +34,9 @@ use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Model\EntityQuery;
+use PhrameCms\Entity\Operation\EntityCreateOperation;
+use PhrameCms\Entity\Operation\EntityFieldPreviewer;
+use PhrameCms\Entity\Operation\EntityUpdateOperation;
 use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
@@ -1855,6 +1864,640 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         );
 
         return [$repository, $registry, $connection];
+    }
+
+    public function testPerBundleUniqueConstraintsEnforcedAcrossWorkflowStatesUpdatesDeletesAndFieldTypes(): void
+    {
+        [$repository, $registry, $connection] = $this->createUniqueShowcaseRepository();
+
+        // Seed taxonomy topics for unique entity_reference testing.
+        $topic1 = $repository->create('taxonomy_term', 'topic', ['name' => 'PHP'], 'usr_1', ActorType::Human, id: 'top_1');
+        $topic2 = $repository->create('taxonomy_term', 'topic', ['name' => 'CMS'], 'usr_1', ActorType::Human, id: 'top_2');
+
+        // 1. Create first article in draft state with unique slug, sku_number (int), external_id (optional string), and primary_topic (entity_reference).
+        $art1 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: [
+                'title' => 'Alpha',
+                'slug' => 'alpha-slug',
+                'sku_number' => 101,
+                'external_id' => 'ext-1',
+                'primary_topic' => $topic1->id,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            state: WorkflowState::Draft,
+            id: 'art_1',
+        );
+
+        self::assertSame('art_1', $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+        self::assertSame('art_1', $repository->findEntityIdByUniqueValue('content', 'article', 'sku_number', 101));
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'sku_number', '101'));
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'slug', null));
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'unused-slug'));
+
+        // 2. Duplicate slug fails in ALL workflow states: draft, in_review, published, archived.
+        $statesToTest = [
+            WorkflowState::Draft,
+            WorkflowState::InReview,
+            WorkflowState::Published,
+            WorkflowState::Archived,
+        ];
+        foreach ($statesToTest as $index => $expectedState) {
+            if ($index > 0) {
+                $repository->transition($art1->id, $expectedState, 'usr_1', ActorType::Human);
+            }
+
+            try {
+                $repository->create(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fields: ['title' => 'Dup', 'slug' => 'alpha-slug'],
+                    actorId: 'usr_1',
+                    actorType: ActorType::Human,
+                );
+                self::fail(sprintf('Expected ValidationException for duplicate slug while existing entity is "%s".', $expectedState->value));
+            } catch (ValidationException $e) {
+                self::assertCount(1, $e->errors());
+                self::assertSame('/slug', $e->errors()[0]->path);
+                self::assertSame('unique', $e->errors()[0]->keyword);
+                self::assertStringContainsString('content.article', $e->errors()[0]->message);
+            }
+        }
+
+        // Transition art_1 back to draft for subsequent checks.
+        $repository->transition($art1->id, WorkflowState::Draft, 'usr_1', ActorType::Human);
+
+        // 3. Unique integer & entity_reference collisions fail with exact JSON pointers, and multiple collisions report all paths.
+        try {
+            $repository->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: [
+                    'title' => 'Multi Collision',
+                    'slug' => 'beta-slug',
+                    'sku_number' => 101,
+                    'primary_topic' => $topic1->id,
+                ],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected ValidationException for colliding sku_number and primary_topic.');
+        } catch (ValidationException $e) {
+            $paths = array_map(static fn($err): string => $err->path, $e->errors());
+            $keywords = array_map(static fn($err): ?string => $err->keyword, $e->errors());
+            self::assertContains('/sku_number', $paths);
+            self::assertContains('/primary_topic', $paths);
+            self::assertSame(['unique', 'unique'], $keywords);
+        }
+
+        // 4. Same slug, integer, and entity_reference in a DIFFERENT bundle (content.page) succeeds.
+        $page1 = $repository->create(
+            entityType: 'content',
+            bundle: 'page',
+            fields: [
+                'title' => 'Page Alpha',
+                'slug' => 'alpha-slug',
+                'sku_number' => 101,
+                'primary_topic' => $topic1->id,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'page_1',
+        );
+        self::assertSame('page_1', $repository->findEntityIdByUniqueValue('content', 'page', 'slug', 'alpha-slug'));
+        self::assertSame('art_1', $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+
+        // 5. Optional unique fields omitted on multiple entities succeed (multiple nulls allowed).
+        $art2 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Beta', 'slug' => 'beta-slug', 'sku_number' => 202, 'primary_topic' => $topic2->id],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_2',
+        );
+        $art3 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Gamma', 'slug' => 'gamma-slug'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_3',
+        );
+        self::assertArrayNotHasKey('external_id', $art2->fields);
+        self::assertArrayNotHasKey('external_id', $art3->fields);
+        self::assertArrayNotHasKey('sku_number', $art3->fields);
+
+        // 6. Long string (> 300 chars) hashes safely into 64-char value_hash and enforces uniqueness.
+        $longValue = str_repeat('a', 320);
+        $repository->update($art2->id, ['external_id' => $longValue], 'usr_1', ActorType::Human);
+        try {
+            $repository->update($art3->id, ['external_id' => $longValue], 'usr_1', ActorType::Human);
+            self::fail('Expected ValidationException for duplicate long unique string.');
+        } catch (ValidationException $e) {
+            self::assertSame('/external_id', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+        }
+
+        // 7. Updating an entity keeping its own slug succeeds; updating to another entity's slug fails.
+        $selfUpdated = $repository->update(
+            entityId: $art1->id,
+            fields: ['title' => 'Alpha Updated', 'slug' => 'alpha-slug'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame('Alpha Updated', $selfUpdated->fields['title']);
+        self::assertSame('alpha-slug', $selfUpdated->fields['slug']);
+
+        try {
+            $repository->update(
+                entityId: $art1->id,
+                fields: ['slug' => 'beta-slug'],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected ValidationException when updating slug to another entity value.');
+        } catch (ValidationException $e) {
+            self::assertSame('/slug', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+        }
+        // Failed update did not mutate art_1.
+        self::assertSame('alpha-slug', $repository->findById($art1->id)?->fields['slug'] ?? null);
+
+        // 8. Updating slug to a new value frees the old slug for another entity; clearing optional unique field to null frees its value too.
+        $repository->update(
+            entityId: $art1->id,
+            fields: ['slug' => 'alpha-renamed', 'external_id' => null],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'external_id', 'ext-1'));
+        self::assertSame('art_1', $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-renamed'));
+
+        $art4 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Reused', 'slug' => 'alpha-slug', 'external_id' => 'ext-1'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_4',
+        );
+        self::assertSame('art_4', $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+        self::assertSame('art_4', $repository->findEntityIdByUniqueValue('content', 'article', 'external_id', 'ext-1'));
+
+        // Clearing external_id to null on a second entity also succeeds (multiple nulls after clearing).
+        $repository->update($art2->id, ['external_id' => null], 'usr_1', ActorType::Human);
+        $reloadedArt2 = $repository->findById($art2->id);
+        self::assertNotNull($reloadedArt2);
+        self::assertArrayNotHasKey('external_id', $reloadedArt2->fields);
+
+        // 9. Deleting an entity explicitly removes its unique index rows and frees its slug for reuse.
+        $repository->delete($art4->id);
+        self::assertSame(
+            0,
+            $connection->query()
+                ->table(EntitySchemaInstaller::UNIQUE_VALUES_TABLE)
+                ->where('entity_id', '=', $art4->id)
+                ->count(),
+        );
+        self::assertNull($repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+
+        $art5 = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'After Delete', 'slug' => 'alpha-slug'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_5',
+        );
+        self::assertSame('art_5', $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'alpha-slug'));
+
+        // Page's unique row remained intact throughout.
+        self::assertSame($page1->id, $repository->findEntityIdByUniqueValue('content', 'page', 'slug', 'alpha-slug'));
+    }
+
+    public function testDryRunCreateAndUpdateEnforceUniquenessWithoutMutatingStorage(): void
+    {
+        [$repository, $registry, $connection] = $this->createUniqueShowcaseRepository();
+
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $compiler = new BundleSchemaCompiler($registry, $fieldTypes);
+        $validator = new JsonSchemaValidator();
+        $previewer = new EntityFieldPreviewer($registry, $fieldTypes, $compiler, $validator, $repository);
+        $policyEnforcer = new class implements PolicyEnforcerInterface {
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {}
+        };
+        $actor = new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'usr_dry';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Human;
+            }
+
+            public function scopes(): array
+            {
+                return [];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+
+        $createOp = new EntityCreateOperation($repository, $registry, $policyEnforcer, $previewer);
+        $updateOp = new EntityUpdateOperation($repository, $policyEnforcer, $previewer, schemaRegistry: $registry);
+
+        // 1. Dry-run create with unused slug succeeds without writing entity or unique rows.
+        $dryOk = $createOp->execute(
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_1', 'fields' => ['title' => 'First', 'slug' => 'unique-dry']],
+            new ExecutionContext($actor, 'd-1', dryRun: true),
+        );
+        self::assertTrue($dryOk->dryRun);
+        self::assertNull($repository->findById('art_1'));
+        self::assertSame(0, $connection->query()->table(EntitySchemaInstaller::UNIQUE_VALUES_TABLE)->count());
+
+        // 2. Live create with same slug now succeeds.
+        $createOp->execute(
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_1', 'fields' => ['title' => 'First', 'slug' => 'unique-dry']],
+            new ExecutionContext($actor, 'd-2'),
+        );
+        $createOp->execute(
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_2', 'fields' => ['title' => 'Second', 'slug' => 'other-dry']],
+            new ExecutionContext($actor, 'd-3'),
+        );
+
+        // 3. Dry-run create with duplicate slug throws ValidationException on /slug without mutating storage.
+        try {
+            $createOp->execute(
+                ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_3', 'fields' => ['title' => 'Dup', 'slug' => 'unique-dry']],
+                new ExecutionContext($actor, 'd-4', dryRun: true),
+            );
+            self::fail('Expected ValidationException on dry-run duplicate create.');
+        } catch (ValidationException $e) {
+            self::assertCount(1, $e->errors());
+            self::assertSame('/slug', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+        }
+        self::assertNull($repository->findById('art_3'));
+
+        // 4. Dry-run update keeping own slug succeeds.
+        $drySelf = $updateOp->execute(
+            ['id' => 'art_1', 'fields' => ['title' => 'First Edited', 'slug' => 'unique-dry']],
+            new ExecutionContext($actor, 'd-5', dryRun: true),
+        );
+        self::assertTrue($drySelf->dryRun);
+
+        // 5. Dry-run update colliding with another entity's slug throws ValidationException on /slug without mutating storage.
+        try {
+            $updateOp->execute(
+                ['id' => 'art_2', 'fields' => ['slug' => 'unique-dry']],
+                new ExecutionContext($actor, 'd-6', dryRun: true),
+            );
+            self::fail('Expected ValidationException on dry-run duplicate update.');
+        } catch (ValidationException $e) {
+            self::assertCount(1, $e->errors());
+            self::assertSame('/slug', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+        }
+        self::assertSame('other-dry', $repository->findById('art_2')?->fields['slug'] ?? null);
+    }
+
+    public function testUniqueConstraintRaceConditionDatabaseViolationTranslatesToValidationExceptionAndRollsBack(): void
+    {
+        $innerConnection = $this->createConnection();
+
+        // Decorator that simulates a concurrent transaction inserting a competing row into
+        // phrame_entity_unique_values AFTER our pre-check passes and right before our INSERT.
+        $raceConnection = new class ($innerConnection) implements ConnectionInterface {
+            /** @var array<string, mixed>|null */
+            public ?array $pendingRaceRow = null;
+
+            public function __construct(private readonly ConnectionInterface $inner) {}
+
+            public function driverName(): string
+            {
+                return $this->inner->driverName();
+            }
+
+            public function select(string $sql, array $params = []): array
+            {
+                return $this->inner->select($sql, $params);
+            }
+
+            public function execute(string $sql, array $params = []): int
+            {
+                return $this->inner->execute($sql, $params);
+            }
+
+            public function lastInsertId(?string $name = null): string
+            {
+                return $this->inner->lastInsertId($name);
+            }
+
+            public function beginTransaction(): void
+            {
+                $this->inner->beginTransaction();
+            }
+
+            public function commit(): void
+            {
+                $this->inner->commit();
+            }
+
+            public function rollback(): void
+            {
+                $this->inner->rollback();
+            }
+
+            public function inTransaction(): bool
+            {
+                return $this->inner->inTransaction();
+            }
+
+            public function transactional(callable $callback): mixed
+            {
+                return $this->inner->transactional($callback);
+            }
+
+            public function afterCommit(callable $callback): void
+            {
+                $this->inner->afterCommit($callback);
+            }
+
+            public function query(): QueryBuilderInterface
+            {
+                $innerQb = $this->inner->query();
+
+                return new class ($innerQb, $this->pendingRaceRow) implements QueryBuilderInterface {
+                    private ?string $currentTable = null;
+
+                    /**
+                     * @param array<string, mixed>|null $pendingRaceRow
+                     */
+                    public function __construct(
+                        private readonly QueryBuilderInterface $inner,
+                        private ?array &$pendingRaceRow,
+                    ) {}
+
+                    public function table(string $table): self
+                    {
+                        $this->currentTable = $table;
+                        $this->inner->table($table);
+
+                        return $this;
+                    }
+
+                    public function select(string ...$columns): self
+                    {
+                        $this->inner->select(...$columns);
+
+                        return $this;
+                    }
+
+                    public function where(string $column, string $operator, mixed $value = null): self
+                    {
+                        $this->inner->where($column, $operator, $value);
+
+                        return $this;
+                    }
+
+                    public function andWhere(string $column, string $operator, mixed $value = null): self
+                    {
+                        $this->inner->andWhere($column, $operator, $value);
+
+                        return $this;
+                    }
+
+                    public function orWhere(string $column, string $operator, mixed $value = null): self
+                    {
+                        $this->inner->orWhere($column, $operator, $value);
+
+                        return $this;
+                    }
+
+                    public function orderBy(string $column, string $direction = 'ASC'): self
+                    {
+                        $this->inner->orderBy($column, $direction);
+
+                        return $this;
+                    }
+
+                    public function limit(?int $limit): self
+                    {
+                        $this->inner->limit($limit);
+
+                        return $this;
+                    }
+
+                    public function offset(?int $offset): self
+                    {
+                        $this->inner->offset($offset);
+
+                        return $this;
+                    }
+
+                    public function get(): array
+                    {
+                        return $this->inner->get();
+                    }
+
+                    public function first(): ?array
+                    {
+                        return $this->inner->first();
+                    }
+
+                    public function count(): int
+                    {
+                        return $this->inner->count();
+                    }
+
+                    public function insert(array $values): int
+                    {
+                        if (
+                            $this->currentTable === EntitySchemaInstaller::UNIQUE_VALUES_TABLE
+                            && $this->pendingRaceRow !== null
+                        ) {
+                            $raceRow = $this->pendingRaceRow;
+                            $this->pendingRaceRow = null;
+                            $this->inner->insert($raceRow);
+                        }
+
+                        return $this->inner->insert($values);
+                    }
+
+                    public function update(array $values): int
+                    {
+                        return $this->inner->update($values);
+                    }
+
+                    public function delete(): int
+                    {
+                        return $this->inner->delete();
+                    }
+                };
+            }
+
+            public function schema(): SchemaBuilderInterface
+            {
+                return $this->inner->schema();
+            }
+        };
+
+        [$repository] = $this->createUniqueShowcaseRepository(connection: $raceConnection);
+
+        // Seed a winner entity that exists in phrame_entities (so FK holds on DBs enforcing FKs).
+        $winner = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Winner', 'slug' => 'winner-initial'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_winner',
+        );
+
+        // 1. Race during create(): simulate concurrent insert of 'raced-slug' into phrame_entity_unique_values
+        // right before art_loser inserts its unique row -> real DB UniqueConstraintViolationException!
+        $raceConnection->pendingRaceRow = [
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'field_name' => 'slug',
+            'value_hash' => hash('sha256', '"raced-slug"'),
+            'entity_id' => $winner->id,
+        ];
+
+        try {
+            $repository->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Loser', 'slug' => 'raced-slug'],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+                id: 'art_loser',
+            );
+            self::fail('Expected ValidationException when DB unique constraint is violated during create().');
+        } catch (ValidationException $e) {
+            self::assertCount(1, $e->errors());
+            self::assertSame('/slug', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+            self::assertStringContainsString('content.article', $e->errors()[0]->message);
+        }
+
+        // Transaction rolled back cleanly: art_loser was NOT persisted in entities or revisions!
+        self::assertNull($repository->findById('art_loser'));
+        self::assertSame(
+            0,
+            $innerConnection->query()
+                ->table(EntitySchemaInstaller::REVISIONS_TABLE)
+                ->where('entity_id', '=', 'art_loser')
+                ->count(),
+        );
+
+        // 2. Race during update(): simulate concurrent insert of 'raced-update-slug' right before update inserts its unique row.
+        $target = $repository->create(
+            entityType: 'content',
+            bundle: 'article',
+            fields: ['title' => 'Target', 'slug' => 'target-original'],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'art_target',
+        );
+
+        $raceConnection->pendingRaceRow = [
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'field_name' => 'slug',
+            'value_hash' => hash('sha256', '"raced-update-slug"'),
+            'entity_id' => $winner->id,
+        ];
+
+        try {
+            $repository->update(
+                entityId: $target->id,
+                fields: ['slug' => 'raced-update-slug'],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+            );
+            self::fail('Expected ValidationException when DB unique constraint is violated during update().');
+        } catch (ValidationException $e) {
+            self::assertCount(1, $e->errors());
+            self::assertSame('/slug', $e->errors()[0]->path);
+            self::assertSame('unique', $e->errors()[0]->keyword);
+        }
+
+        // Transaction rolled back cleanly: art_target still owns 'target-original' in both entities and unique table!
+        self::assertSame('target-original', $repository->findById($target->id)?->fields['slug'] ?? null);
+        self::assertSame($target->id, $repository->findEntityIdByUniqueValue('content', 'article', 'slug', 'target-original'));
+    }
+
+    /**
+     * @return array{DatabaseEntityRepository, ConfigEntitySchemaRegistry, ConnectionInterface}
+     */
+    private function createUniqueShowcaseRepository(?ConnectionInterface $connection = null): array
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'topic', 'Topic'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'topic', 'name', 'Name', required: true));
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        $registry->saveBundle(new BundleDefinition('content', 'page', 'Page'));
+
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'sku_number', 'integer'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'external_id', 'string', settings: ['maxLength' => 500]));
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'primary_topic',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+
+        foreach (['article', 'page'] as $bundle) {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', $bundle, 'title', 'Title', required: true));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', $bundle, 'slug', 'Slug', required: true, constraints: ['unique' => true]));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', $bundle, 'sku_number', 'SKU Number', constraints: ['unique' => true]));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', $bundle, 'external_id', 'External ID', constraints: ['unique' => true]));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', $bundle, 'primary_topic', 'Primary Topic', constraints: ['unique' => true]));
+        }
+
+        $resolvedConnection = $connection ?? $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $resolvedConnection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+
+        return [$repository, $registry, $resolvedConnection];
     }
 
     private function createEmptyBundleRegistry(): ConfigEntitySchemaRegistry

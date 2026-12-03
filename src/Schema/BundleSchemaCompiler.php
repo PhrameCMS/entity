@@ -88,6 +88,10 @@ final readonly class BundleSchemaCompiler implements BundleSchemaCompilerInterfa
 
             $fieldSchema['x-phrame-weight'] = $instance->weight;
 
+            if ($instance->isUnique()) {
+                $fieldSchema['x-phrame-unique'] = true;
+            }
+
             $properties[$instance->fieldName] = $fieldSchema;
 
             if ($instance->required) {

@@ -1469,6 +1469,170 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         self::assertTrue($threwWeight);
     }
 
+    public function testUniqueFieldConstraintsEndToEndThroughOperationsAndDryRun(): void
+    {
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'content', 'label' => 'Content'], new ExecutionContext($this->actor, 'u-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'u-2')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'content', 'id' => 'page', 'label' => 'Page'], new ExecutionContext($this->actor, 'u-3')));
+
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'content', 'name' => 'slug', 'type' => 'slug'], new ExecutionContext($this->actor, 'u-4')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'content', 'name' => 'body', 'type' => 'text'], new ExecutionContext($this->actor, 'u-5')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'content', 'name' => 'tags', 'type' => 'string', 'cardinality' => -1], new ExecutionContext($this->actor, 'u-6')));
+
+        // 1. field_instance.attach rejects ineligible type and multi-value cardinality even in dry_run.
+        foreach ([true, false] as $dryRun) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_instance.attach',
+                    ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'body', 'label' => 'Body', 'constraints' => ['unique' => true]],
+                    new ExecutionContext($this->actor, 'u-bad-type', dryRun: $dryRun),
+                ));
+                self::fail('Expected SchemaConflictException for unique text field.');
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString('not eligible for unique constraints', $e->getMessage());
+            }
+
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_instance.attach',
+                    ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'tags', 'label' => 'Tags', 'constraints' => ['unique' => true]],
+                    new ExecutionContext($this->actor, 'u-bad-card', dryRun: $dryRun),
+                ));
+                self::fail('Expected SchemaConflictException for unique multi-value field.');
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString('cardinality 1', $e->getMessage());
+            }
+        }
+
+        // Invalid non-boolean constraints.unique rejected by input schema.
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_instance.attach',
+                ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'slug', 'label' => 'Slug', 'constraints' => ['unique' => 'yes']],
+                new ExecutionContext($this->actor, 'u-bad-bool', dryRun: true),
+            ));
+            self::fail('Expected ValidationException for non-boolean constraints.unique.');
+        } catch (ValidationException $e) {
+            self::assertArrayHasKey('/constraints/unique', $e->toArray()['errorsByPath']);
+        }
+
+        // 2. Attach unique slug on article and page.
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'content', 'bundle' => 'article', 'field_name' => 'slug', 'label' => 'Slug', 'required' => true, 'constraints' => ['unique' => true]],
+            new ExecutionContext($this->actor, 'u-7'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'content', 'bundle' => 'page', 'field_name' => 'slug', 'label' => 'Slug', 'required' => true, 'constraints' => ['unique' => true]],
+            new ExecutionContext($this->actor, 'u-8'),
+        ));
+
+        // 3. field_storage.create rejects mutating cardinality to 2 or -1 while unique instance attached (dry_run + live).
+        foreach ([true, false] as $dryRun) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_storage.create',
+                    ['entity_type' => 'content', 'name' => 'slug', 'type' => 'slug', 'cardinality' => 2],
+                    new ExecutionContext($this->actor, 'u-mut-card', dryRun: $dryRun),
+                ));
+                self::fail('Expected SchemaConflictException when changing cardinality while unique instance is attached.');
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString('article, page', $e->getMessage());
+            }
+        }
+
+        // 4. entity.schema exposes x-phrame-unique: true.
+        $schemaResult = $this->bus->execute(new OperationRequest(
+            'entity.schema',
+            ['entity_type' => 'content', 'bundle' => 'article'],
+            new ExecutionContext($this->actor, 'u-9'),
+        ));
+        $schemaProps = self::requireMap(self::requireMap($schemaResult->data['schema'])['properties']);
+        self::assertTrue(self::requireMap($schemaProps['slug'])['x-phrame-unique'] ?? null);
+
+        // 5. Dry-run create succeeds and does not reserve the slug; live create then succeeds.
+        $dryCreate = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_1', 'fields' => ['slug' => 'hello-world']],
+            new ExecutionContext($this->actor, 'u-10', dryRun: true),
+        ));
+        self::assertTrue($dryCreate->dryRun);
+
+        $liveCreate = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_1', 'fields' => ['slug' => 'hello-world']],
+            new ExecutionContext($this->actor, 'u-11'),
+        ));
+        self::assertSame('art_1', $liveCreate->target);
+
+        // 6. Dry-run and live duplicate create both fail with ValidationException on /slug (keyword: unique).
+        foreach ([true, false] as $dryRun) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.create',
+                    ['entity_type' => 'content', 'bundle' => 'article', 'fields' => ['slug' => 'hello-world']],
+                    new ExecutionContext($this->actor, 'u-dup-create', dryRun: $dryRun),
+                ));
+                self::fail('Expected ValidationException on duplicate slug create.');
+            } catch (ValidationException $e) {
+                self::assertCount(1, $e->errors());
+                self::assertSame('/slug', $e->errors()[0]->path);
+                self::assertSame('unique', $e->errors()[0]->keyword);
+            }
+        }
+
+        // Same slug on another bundle succeeds.
+        $pageCreate = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'page', 'id' => 'page_1', 'fields' => ['slug' => 'hello-world']],
+            new ExecutionContext($this->actor, 'u-12'),
+        ));
+        self::assertSame('page_1', $pageCreate->target);
+
+        // Create second article and verify update dry-run + live uniqueness.
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_2', 'fields' => ['slug' => 'second-post']],
+            new ExecutionContext($this->actor, 'u-13'),
+        ));
+
+        // Keeping own slug in dry-run update succeeds.
+        $drySelfUpdate = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_2', 'fields' => ['slug' => 'second-post']],
+            new ExecutionContext($this->actor, 'u-14', dryRun: true),
+        ));
+        self::assertTrue($drySelfUpdate->dryRun);
+
+        // Updating to art_1's slug fails in both dry-run and live update.
+        foreach ([true, false] as $dryRun) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.update',
+                    ['id' => 'art_2', 'fields' => ['slug' => 'hello-world']],
+                    new ExecutionContext($this->actor, 'u-dup-update', dryRun: $dryRun),
+                ));
+                self::fail('Expected ValidationException on duplicate slug update.');
+            } catch (ValidationException $e) {
+                self::assertSame('/slug', $e->errors()[0]->path);
+                self::assertSame('unique', $e->errors()[0]->keyword);
+            }
+        }
+
+        // Dry-run update to a brand-new slug does not reserve it.
+        $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_2', 'fields' => ['slug' => 'fresh-slug']],
+            new ExecutionContext($this->actor, 'u-15', dryRun: true),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'art_3', 'fields' => ['slug' => 'fresh-slug']],
+            new ExecutionContext($this->actor, 'u-16'),
+        ));
+    }
+
     private static function assertStoragePattern(
         EntitySchemaRegistryInterface $schemaRegistry,
         string $entityType,

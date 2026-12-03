@@ -22,6 +22,17 @@ use PhrameCms\Entity\Workflow\WorkflowState;
 
 final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryInterface
 {
+    /** @var list<string> */
+    public const array UNIQUE_ELIGIBLE_FIELD_TYPES = [
+        'slug',
+        'string',
+        'integer',
+        'entity_reference',
+        'url',
+        'email',
+        'color',
+    ];
+
     private FieldTypeRegistryInterface $fieldTypeRegistry;
 
     public function __construct(
@@ -30,6 +41,44 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         private string $actorId = 'system',
     ) {
         $this->fieldTypeRegistry = $fieldTypeRegistry ?? FieldTypeRegistry::withBuiltInTypes();
+    }
+
+    public static function isUniqueEligibleFieldType(string $fieldType): bool
+    {
+        return in_array($fieldType, self::UNIQUE_ELIGIBLE_FIELD_TYPES, true);
+    }
+
+    /**
+     * Validates that a field storage is compatible with a per-bundle unique constraint.
+     *
+     * @throws SchemaConflictException
+     */
+    public static function assertUniqueConstraintSupported(
+        FieldStorageDefinition $storage,
+        FieldInstanceDefinition $instance,
+    ): void {
+        if ($storage->isMultiple()) {
+            throw new SchemaConflictException(sprintf(
+                'Cannot mark field instance "%s.%s.%s" as unique: field storage "%s.%s" has cardinality %d (only single-value fields with cardinality 1 support unique constraints).',
+                $instance->entityType,
+                $instance->bundle,
+                $instance->fieldName,
+                $storage->entityType,
+                $storage->name,
+                $storage->cardinality,
+            ));
+        }
+
+        if (!self::isUniqueEligibleFieldType($storage->type)) {
+            throw new SchemaConflictException(sprintf(
+                'Cannot mark field instance "%s.%s.%s" as unique: field type "%s" is not eligible for unique constraints (allowed: %s).',
+                $instance->entityType,
+                $instance->bundle,
+                $instance->fieldName,
+                $storage->type,
+                implode(', ', self::UNIQUE_ELIGIBLE_FIELD_TYPES),
+            ));
+        }
     }
 
     /**
@@ -290,6 +339,20 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             }
         }
 
+        if ($existing !== null && ($definition->isMultiple() || !self::isUniqueEligibleFieldType($definition->type))) {
+            $uniqueBundles = $this->findUniqueAttachedBundleNames($definition->entityType, $definition->name);
+            if ($uniqueBundles !== []) {
+                throw new SchemaConflictException(sprintf(
+                    'Cannot update field storage "%s.%s" to type "%s" with cardinality %d while unique field instance(s) are attached to bundles (%s).',
+                    $definition->entityType,
+                    $definition->name,
+                    $definition->type,
+                    $definition->cardinality,
+                    implode(', ', $uniqueBundles),
+                ));
+            }
+        }
+
         $fieldType = $this->fieldTypeRegistry->get($definition->type);
         if ($fieldType instanceof StringFieldType) {
             $fieldType->jsonSchema(
@@ -422,6 +485,10 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                 $definition->entityType,
                 $definition->fieldName,
             ));
+        }
+
+        if ($definition->isUnique()) {
+            self::assertUniqueConstraintSupported($storage, $definition);
         }
 
         $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
@@ -710,6 +777,10 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                     continue;
                 }
 
+                if ($existingInstance->isUnique()) {
+                    self::assertUniqueConstraintSupported($storage, $existingInstance);
+                }
+
                 $fieldType->jsonSchema($storage, $existingInstance);
             }
         }
@@ -738,6 +809,10 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                     $instance->entityType,
                     $instance->fieldName,
                 ));
+            }
+
+            if ($instance->isUnique()) {
+                self::assertUniqueConstraintSupported($storage, $instance);
             }
 
             $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $instance);
@@ -846,6 +921,29 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         foreach ($entries as $configName => $data) {
             $instance = self::hydrateFieldInstance($configName, $data);
             if ($instance->entityType === $entityType && $instance->fieldName === $fieldName) {
+                $bundles[] = $instance->bundle;
+            }
+        }
+
+        sort($bundles, SORT_STRING);
+
+        return array_values(array_unique($bundles));
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws EntityException
+     */
+    private function findUniqueAttachedBundleNames(string $entityType, string $fieldName): array
+    {
+        $prefix = FieldInstanceConfigSchemaProvider::PREFIX . $entityType . '.';
+        $entries = $this->configManager->readAll($prefix);
+        $bundles = [];
+
+        foreach ($entries as $configName => $data) {
+            $instance = self::hydrateFieldInstance($configName, $data);
+            if ($instance->entityType === $entityType && $instance->fieldName === $fieldName && $instance->isUnique()) {
                 $bundles[] = $instance->bundle;
             }
         }

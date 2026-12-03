@@ -1154,6 +1154,7 @@ final class EntityModuleIntegrationTest extends TestCase
             revisionsTable: 'custom_revisions',
             referencesTable: 'custom_references',
             fieldIndexTable: 'custom_field_index',
+            uniqueValuesTable: 'custom_unique_values',
         );
         $dbModule->register($builder);
         $entityModule->register($builder);
@@ -1171,6 +1172,7 @@ final class EntityModuleIntegrationTest extends TestCase
             'custom_revisions',
             'custom_references',
             'custom_field_index',
+            'custom_unique_values',
         ];
 
         $beforeStatus = $runner->status();
@@ -1209,6 +1211,7 @@ final class EntityModuleIntegrationTest extends TestCase
                 EntitySchemaInstaller::REVISIONS_TABLE,
                 EntitySchemaInstaller::REFERENCES_TABLE,
                 EntitySchemaInstaller::FIELD_INDEX_TABLE,
+                EntitySchemaInstaller::UNIQUE_VALUES_TABLE,
             ],
             $kernelStatus[EntityModule::NAME]['tables'],
         );

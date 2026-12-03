@@ -376,6 +376,7 @@ final class MachineNameAndDefinitionsTest extends TestCase
         self::assertTrue($defaults->apiVisible);
         self::assertSame(0, $defaults->weight);
         self::assertSame(0, $defaults->toArray()['weight']);
+        self::assertFalse($defaults->isUnique());
 
         $positiveWeight = new FieldInstanceDefinition(
             entityType: 'content',
@@ -386,6 +387,50 @@ final class MachineNameAndDefinitionsTest extends TestCase
         );
         self::assertSame(25, $positiveWeight->weight);
         self::assertSame(25, $positiveWeight->toArray()['weight']);
+
+        $uniqueTrue = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'slug',
+            label: 'Slug',
+            constraints: ['unique' => true],
+        );
+        self::assertTrue($uniqueTrue->isUnique());
+
+        $uniqueFalse = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'slug',
+            label: 'Slug',
+            constraints: ['unique' => false],
+        );
+        self::assertFalse($uniqueFalse->isUnique());
+    }
+
+    #[DataProvider('invalidUniqueConstraintProvider')]
+    public function testFieldInstanceDefinitionRejectsNonBooleanUniqueConstraint(mixed $value): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Constraint "unique"');
+        new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'slug',
+            label: 'Slug',
+            constraints: ['unique' => $value],
+        );
+    }
+
+    /**
+     * @return iterable<string, array{mixed}>
+     */
+    public static function invalidUniqueConstraintProvider(): iterable
+    {
+        yield 'string' => ['true'];
+        yield 'integer one' => [1];
+        yield 'integer zero' => [0];
+        yield 'null' => [null];
+        yield 'array' => [['unique']];
     }
 
     public function testFieldInstanceDefinitionRejectsInvalidNames(): void

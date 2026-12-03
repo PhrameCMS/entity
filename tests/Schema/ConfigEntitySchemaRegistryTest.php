@@ -16,7 +16,9 @@ use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Core\Event\EventDispatcher;
 use PhrameCms\Core\Event\ListenerProvider;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
@@ -300,6 +302,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             'field.instance bad weight string' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => '10']],
             'field.instance bad weight float' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => 1.5]],
             'field.instance bad weight null' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => null]],
+            'field.instance bad constraints.unique type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'constraints' => ['unique' => 'yes']]],
             'field.instance extra prop' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'unknownProp' => true]],
         ];
 
@@ -861,6 +864,199 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('weight');
         $registry->getFieldInstance('content', 'article', 'bad_weight');
+    }
+
+    public function testUniqueConstraintSchemaValidationEligibilityAndStorageMutationGuards(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+
+        // Register optional scalar types (url, email, color) plus an ineligible custom type to verify allowlist behavior.
+        foreach (['url', 'email', 'color', 'custom_blob'] as $extraType) {
+            $fieldTypes->register(new class ($extraType) implements FieldTypeInterface {
+                public function __construct(private readonly string $typeName) {}
+
+                public function type(): string
+                {
+                    return $this->typeName;
+                }
+
+                public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+                {
+                    return ['type' => 'string'];
+                }
+
+                public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
+                {
+                    return ValidationResult::valid();
+                }
+
+                public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+                {
+                    return $value;
+                }
+
+                public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+                {
+                    return $value;
+                }
+            });
+        }
+
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        $registry->saveBundle(new BundleDefinition('content', 'page', 'Page'));
+
+        // 1. All allowlisted single-value scalar types accept unique: true and round-trip cleanly.
+        foreach (['slug', 'string', 'integer', 'entity_reference', 'url', 'email', 'color'] as $eligibleType) {
+            $fieldName = 'u_' . $eligibleType;
+            $settings = $eligibleType === 'entity_reference' ? ['target_entity_type' => 'content'] : [];
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', $fieldName, $eligibleType, cardinality: 1, settings: $settings));
+            $registry->saveFieldInstance(new FieldInstanceDefinition(
+                entityType: 'content',
+                bundle: 'article',
+                fieldName: $fieldName,
+                label: ucfirst($eligibleType),
+                constraints: ['unique' => true],
+            ));
+
+            $loaded = $registry->getFieldInstance('content', 'article', $fieldName);
+            self::assertNotNull($loaded);
+            self::assertTrue($loaded->isUnique());
+        }
+
+        // 2. All ineligible built-in and custom field types are rejected with SchemaConflictException.
+        foreach (['text', 'json', 'boolean', 'float', 'datetime', 'custom_blob'] as $ineligibleType) {
+            $fieldName = 'bad_' . $ineligibleType;
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', $fieldName, $ineligibleType, cardinality: 1));
+
+            try {
+                $registry->saveFieldInstance(new FieldInstanceDefinition(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fieldName: $fieldName,
+                    label: ucfirst($ineligibleType),
+                    constraints: ['unique' => true],
+                ));
+                self::fail(sprintf('Expected SchemaConflictException for unique "%s" field.', $ineligibleType));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString($ineligibleType, $e->getMessage());
+                self::assertStringContainsString('not eligible for unique constraints', $e->getMessage());
+            }
+
+            self::assertFalse($storage->exists('field.instance.content.article.' . $fieldName));
+
+            // Non-unique attachment on the same ineligible type succeeds.
+            $registry->saveFieldInstance(new FieldInstanceDefinition(
+                entityType: 'content',
+                bundle: 'article',
+                fieldName: $fieldName,
+                label: ucfirst($ineligibleType),
+                constraints: ['unique' => false],
+            ));
+            self::assertFalse($registry->getFieldInstance('content', 'article', $fieldName)?->isUnique());
+        }
+
+        // 3. Multi-value storages (cardinality: 2 and cardinality: -1) reject unique: true.
+        foreach ([2 => 'multi_two', FieldStorageDefinition::UNLIMITED_CARDINALITY => 'multi_unlimited'] as $cardinality => $fieldName) {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', $fieldName, 'string', cardinality: $cardinality));
+
+            try {
+                $registry->saveFieldInstance(new FieldInstanceDefinition(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fieldName: $fieldName,
+                    label: 'Multi',
+                    constraints: ['unique' => true],
+                ));
+                self::fail(sprintf('Expected SchemaConflictException for unique field with cardinality %d.', $cardinality));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString((string) $cardinality, $e->getMessage());
+                self::assertStringContainsString('cardinality 1', $e->getMessage());
+            }
+
+            self::assertFalse($storage->exists('field.instance.content.article.' . $fieldName));
+        }
+
+        // 4. Mutating an existing storage's cardinality to 2 or -1 while a unique instance is attached is rejected.
+        $registry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'page',
+            fieldName: 'u_string',
+            label: 'Page String',
+            constraints: ['unique' => false],
+        ));
+
+        foreach ([2, FieldStorageDefinition::UNLIMITED_CARDINALITY] as $newCardinality) {
+            try {
+                $registry->saveFieldStorage(new FieldStorageDefinition('content', 'u_string', 'string', cardinality: $newCardinality));
+                self::fail(sprintf('Expected SchemaConflictException when changing cardinality to %d with unique instance attached.', $newCardinality));
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString('article', $e->getMessage());
+                self::assertStringNotContainsString('page', $e->getMessage());
+                self::assertStringContainsString((string) $newCardinality, $e->getMessage());
+            }
+
+            self::assertSame(1, $registry->getFieldStorage('content', 'u_string')?->cardinality);
+        }
+
+        // Changing storage type from string to text while unique instance is attached is also rejected.
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'u_string', 'text', cardinality: 1));
+            self::fail('Expected SchemaConflictException when changing type while unique instance is attached.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('article', $e->getMessage());
+        }
+
+        // If raw config already has an ineligible type + unique instance, updating storage settings still blocks.
+        $storage->write('field.storage.content.legacy_text', [
+            'entityType' => 'content',
+            'name' => 'legacy_text',
+            'type' => 'text',
+            'cardinality' => 1,
+            'settings' => [],
+        ]);
+        $storage->write('field.instance.content.article.legacy_text', [
+            'entityType' => 'content',
+            'bundle' => 'article',
+            'fieldName' => 'legacy_text',
+            'label' => 'Legacy Text',
+            'constraints' => ['unique' => true],
+        ]);
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'legacy_text', 'text', cardinality: 1, settings: ['maxLength' => 500]));
+            self::fail('Expected SchemaConflictException when saving ineligible storage type while unique instance is attached.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('article', $e->getMessage());
+            self::assertStringContainsString('legacy_text', $e->getMessage());
+        }
+
+        // Updating cardinality succeeds when ONLY non-unique instances are attached.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'non_unique_code', 'string', cardinality: 1));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'non_unique_code', 'Code'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'non_unique_code', 'string', cardinality: 3));
+        self::assertSame(3, $registry->getFieldStorage('content', 'non_unique_code')?->cardinality);
+
+        // Updating settings (keeping cardinality 1 and eligible type) succeeds even when unique instance is attached.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'u_string', 'string', cardinality: 1, settings: ['maxLength' => 120]));
+        self::assertSame(120, $registry->getFieldStorage('content', 'u_string')?->settings['maxLength']);
+
+        // ConfigManager import accepts boolean unique: true/false.
+        $configManager->import([
+            'entity.type.content' => ['id' => 'content', 'label' => 'Content'],
+            'entity.bundle.content.article' => ['entityType' => 'content', 'id' => 'article', 'label' => 'Article'],
+            'field.storage.content.imported_slug' => ['entityType' => 'content', 'name' => 'imported_slug', 'type' => 'slug'],
+            'field.instance.content.article.imported_slug' => [
+                'entityType' => 'content',
+                'bundle' => 'article',
+                'fieldName' => 'imported_slug',
+                'label' => 'Imported Slug',
+                'constraints' => ['unique' => true, 'maxLength' => 64],
+            ],
+        ]);
+        self::assertTrue($registry->getFieldInstance('content', 'article', 'imported_slug')?->isUnique());
     }
 
     private function createConfigManager(ConfigStorageInterface $storage): ConfigManager

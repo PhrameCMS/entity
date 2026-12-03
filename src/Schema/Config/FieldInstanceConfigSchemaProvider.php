@@ -50,6 +50,11 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
                 ],
                 'constraints' => [
                     'type' => 'object',
+                    'properties' => [
+                        'unique' => [
+                            'type' => 'boolean',
+                        ],
+                    ],
                 ],
                 'apiVisible' => [
                     'type' => 'boolean',

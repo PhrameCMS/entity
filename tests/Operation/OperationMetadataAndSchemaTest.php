@@ -425,6 +425,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article']]]]]],
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'Bad', 'label' => 'T']]]]]],
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'extra' => 1]]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'constraints' => ['unique' => 'yes']]]]]]],
 
             // entity.list
             ['entity.list', ['bundle' => 'article']],

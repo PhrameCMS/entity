@@ -365,6 +365,45 @@ final class BundleSchemaCompilerTest extends TestCase
         ], $compiled)->isValid());
     }
 
+    public function testCompileEmitsUniqueExtensionOnlyWhenEnabled(): void
+    {
+        $schemaRegistry = $this->createBaseRegistry();
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string'));
+        $schemaRegistry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'string'));
+
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'slug',
+            label: 'Slug',
+            required: true,
+            constraints: ['unique' => true],
+        ));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'title',
+            label: 'Title',
+            constraints: ['unique' => false],
+        ));
+        $schemaRegistry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'code',
+            label: 'Code',
+        ));
+
+        $compiler = new BundleSchemaCompiler($schemaRegistry, FieldTypeRegistry::withBuiltInTypes());
+        $compiled = $compiler->compile('content', 'article');
+
+        /** @var array<string, array<string, mixed>> $properties */
+        $properties = $compiled['properties'];
+        self::assertTrue($properties['slug']['x-phrame-unique'] ?? null);
+        self::assertArrayNotHasKey('x-phrame-unique', $properties['title']);
+        self::assertArrayNotHasKey('x-phrame-unique', $properties['code']);
+    }
+
     public function testCompileThrowsOnInvalidMachineNames(): void
     {
         $schemaRegistry = $this->createBaseRegistry();

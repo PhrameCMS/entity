@@ -29,6 +29,21 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
         MachineNameValidator::assertValid($entityType, 'entity type');
         MachineNameValidator::assertValid($bundle, 'bundle');
         MachineNameValidator::assertValid($fieldName, 'field name');
+
+        if (array_key_exists('unique', $constraints) && !is_bool($constraints['unique'])) {
+            throw new EntityException(sprintf(
+                'Constraint "unique" for field "%s.%s.%s" must be a boolean, got %s.',
+                $entityType,
+                $bundle,
+                $fieldName,
+                get_debug_type($constraints['unique']),
+            ));
+        }
+    }
+
+    public function isUnique(): bool
+    {
+        return ($this->constraints['unique'] ?? false) === true;
     }
 
     /**

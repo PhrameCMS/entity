@@ -177,7 +177,13 @@ final readonly class SchemaApplyOperation implements OperationInterface
                                             ],
                                             'constraints' => [
                                                 'type' => 'object',
-                                                'description' => 'Optional per-bundle validation overrides (e.g. minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
+                                                'properties' => [
+                                                    'unique' => [
+                                                        'type' => 'boolean',
+                                                        'description' => 'Whether field values must be unique within this bundle across all workflow states (single-value scalar fields only).',
+                                                    ],
+                                                ],
+                                                'description' => 'Optional per-bundle validation overrides (e.g. unique, minLength, maxLength, pattern, enum, minimum, maximum, target_bundles).',
                                             ],
                                             'api_visible' => [
                                                 'type' => 'boolean',
