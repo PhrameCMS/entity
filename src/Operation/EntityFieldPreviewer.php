@@ -13,7 +13,6 @@ use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
-use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 
 /**
  * Validates, normalizes, and denormalizes entity field payloads for dry-run previews without mutating storage.
@@ -64,9 +63,7 @@ final readonly class EntityFieldPreviewer
             $this->repository->findById(...),
         );
 
-        if ($this->repository instanceof DatabaseEntityRepository) {
-            $this->repository->assertUniqueConstraints($entityType, $bundle, $normalized);
-        }
+        $this->repository->assertUniqueConstraints($entityType, $bundle, $normalized);
 
         return $this->fieldCodec->roundTripAndDenormalize($entityType, $normalized);
     }
@@ -99,9 +96,7 @@ final readonly class EntityFieldPreviewer
             $this->repository->findById(...),
         );
 
-        if ($this->repository instanceof DatabaseEntityRepository) {
-            $this->repository->assertUniqueConstraints($entityType, $bundle, $normalized, $entityId);
-        }
+        $this->repository->assertUniqueConstraints($entityType, $bundle, $normalized, $entityId);
 
         return $this->fieldCodec->roundTripAndDenormalize($entityType, $normalized);
     }

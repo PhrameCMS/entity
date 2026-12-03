@@ -72,4 +72,30 @@ interface EntityRepositoryInterface
      * @throws EntityNotFoundException
      */
     public function delete(string $entityId): void;
+
+    /**
+     * Looks up the entity ID currently owning a unique field value within a bundle, or null if unused.
+     *
+     * @throws EntityException
+     */
+    public function findEntityIdByUniqueValue(
+        string $entityType,
+        string $bundle,
+        string $fieldName,
+        mixed $normalizedValue,
+    ): ?string;
+
+    /**
+     * Validates all per-bundle unique field constraints for normalized fields without mutating storage.
+     *
+     * @param array<string, mixed> $normalizedFields
+     *
+     * @throws EntityException|ValidationException
+     */
+    public function assertUniqueConstraints(
+        string $entityType,
+        string $bundle,
+        array $normalizedFields,
+        ?string $excludeEntityId = null,
+    ): void;
 }
