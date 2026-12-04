@@ -3,25 +3,11 @@
     "description": "Dynamic Entity Types, Bundles, reusable Field Storage & Field Instances, pluggable Field Types, Revisions, and Editorial Workflow States for PhrameCMS.",
     "type": "library",
     "license": "MIT",
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "https://github.com/PhrameCMS/core.git"
-        },
-        {
-            "type": "vcs",
-            "url": "https://github.com/PhrameCMS/database.git"
-        },
-        {
-            "type": "vcs",
-            "url": "https://github.com/PhrameCMS/config.git"
-        }
-    ],
     "require": {
         "php": "^8.5",
-        "phramecms/config": "dev-main",
-        "phramecms/core": "dev-main",
-        "phramecms/database": "dev-main"
+        "phramecms/config": "^0.1",
+        "phramecms/core": "^0.1",
+        "phramecms/database": "^0.1"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
@@ -38,6 +24,11 @@
     "autoload-dev": {
         "psr-4": {
             "PhrameCms\\Entity\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "0.1.x-dev"
         }
     },
     "config": {
