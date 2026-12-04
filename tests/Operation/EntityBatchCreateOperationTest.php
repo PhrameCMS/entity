@@ -739,20 +739,23 @@ final class EntityBatchCreateOperationTest extends TestCase
                 {
                     $builder->singleton(PolicyEnforcerInterface::class, fn(): PolicyEnforcerInterface => $this->enforcer);
 
-                    if ($this->auditLogger !== null) {
-                        $builder->singleton(AuditLoggerInterface::class, fn(): AuditLoggerInterface => $this->auditLogger);
+                    $auditLogger = $this->auditLogger;
+                    if ($auditLogger !== null) {
+                        $builder->singleton(AuditLoggerInterface::class, static fn(): AuditLoggerInterface => $auditLogger);
                     }
 
-                    if ($this->subscriber !== null) {
+                    $subscriber = $this->subscriber;
+                    if ($subscriber !== null) {
                         $builder->singleton(
                             'test.batch.subscriber',
-                            fn(): EventSubscriberInterface => $this->subscriber,
+                            static fn(): EventSubscriberInterface => $subscriber,
                             [EventSubscriberInterface::SERVICE_TAG],
                         );
                     }
 
-                    if ($this->clock !== null) {
-                        $builder->singleton(ClockInterface::class, fn(): ClockInterface => $this->clock);
+                    $clock = $this->clock;
+                    if ($clock !== null) {
+                        $builder->singleton(ClockInterface::class, static fn(): ClockInterface => $clock);
                     }
                 }
 
