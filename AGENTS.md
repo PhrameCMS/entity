@@ -10,8 +10,8 @@
 - No MCP protocol handling (`phramecms/mcp`)
 - No user credential storage (`phramecms/user`) — only reference actor IDs
 
-## Dependencies (Early `0.x` GitHub VCS)
-- `phramecms/core`, `phramecms/database`, `phramecms/config` via `https://github.com/PhrameCMS/*.git`
+## Dependencies
+- `phramecms/core`, `phramecms/database`, `phramecms/config` (`^0.1` via Packagist)
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
