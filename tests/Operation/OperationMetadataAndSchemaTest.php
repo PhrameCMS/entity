@@ -94,9 +94,13 @@ final class OperationMetadataAndSchemaTest extends TestCase
         $expected = [
             'entity.schema' => ['perms' => ['schema.read'], 'discovery' => [], 'mutates' => false, 'dryRun' => false],
             'entity_type.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'entity_type.delete' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'bundle.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'bundle.delete' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_storage.create' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'field_storage.delete' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'field_instance.attach' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
+            'field_instance.detach' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'schema.apply' => ['perms' => ['schema.modify'], 'discovery' => [], 'mutates' => true, 'dryRun' => true],
             'entity.list' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
             'entity.get' => ['perms' => [], 'discovery' => ['entity.*.*.read', 'entity.*.*.read_published'], 'mutates' => false, 'dryRun' => false],
@@ -134,6 +138,9 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'revisionable' => 'boolean',
                 'translatable' => 'boolean',
             ],
+            'entity_type.delete' => [
+                'id' => 'string',
+            ],
             'bundle.create' => [
                 'entity_type' => 'string',
                 'id' => 'string',
@@ -142,11 +149,19 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'default_state' => 'string',
                 'label_template' => ['string', 'null'],
             ],
+            'bundle.delete' => [
+                'entity_type' => 'string',
+                'id' => 'string',
+            ],
             'field_storage.create' => [
                 'entity_type' => 'string',
                 'name' => 'string',
                 'cardinality' => 'integer',
                 'settings' => 'object',
+            ],
+            'field_storage.delete' => [
+                'entity_type' => 'string',
+                'name' => 'string',
             ],
             'field_instance.attach' => [
                 'entity_type' => 'string',
@@ -159,6 +174,11 @@ final class OperationMetadataAndSchemaTest extends TestCase
                 'constraints' => 'object',
                 'api_visible' => 'boolean',
                 'weight' => 'integer',
+            ],
+            'field_instance.detach' => [
+                'entity_type' => 'string',
+                'bundle' => 'string',
+                'field_name' => 'string',
             ],
             'schema.apply' => [
                 'entity_types' => 'array',
@@ -396,6 +416,34 @@ final class OperationMetadataAndSchemaTest extends TestCase
             new ExecutionContext($this->actor, 'o-15'),
         ));
         $this->assertValidOutput('entity.batch_create', $r15->data);
+
+        $r16 = $this->bus->execute(new OperationRequest(
+            'field_instance.detach',
+            ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'field_name' => 'name'],
+            new ExecutionContext($this->actor, 'o-16'),
+        ));
+        $this->assertValidOutput('field_instance.detach', $r16->data);
+
+        $r17 = $this->bus->execute(new OperationRequest(
+            'field_storage.delete',
+            ['entity_type' => 'taxonomy', 'name' => 'name'],
+            new ExecutionContext($this->actor, 'o-17'),
+        ));
+        $this->assertValidOutput('field_storage.delete', $r17->data);
+
+        $r18 = $this->bus->execute(new OperationRequest(
+            'bundle.delete',
+            ['entity_type' => 'taxonomy', 'id' => 'tag'],
+            new ExecutionContext($this->actor, 'o-18'),
+        ));
+        $this->assertValidOutput('bundle.delete', $r18->data);
+
+        $r19 = $this->bus->execute(new OperationRequest(
+            'entity_type.delete',
+            ['id' => 'taxonomy'],
+            new ExecutionContext($this->actor, 'o-19'),
+        ));
+        $this->assertValidOutput('entity_type.delete', $r19->data);
     }
 
     public function testInputSchemaValidationRejectsMissingBadTypesBoundariesAndExtraKeys(): void
@@ -458,6 +506,34 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => null]],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'weight' => true]],
             ['field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'T', 'extra' => 1]],
+
+            // entity_type.delete
+            ['entity_type.delete', []],
+            ['entity_type.delete', ['id' => 'Bad']],
+            ['entity_type.delete', ['id' => 'node', 'extra' => 1]],
+
+            // bundle.delete
+            ['bundle.delete', ['id' => 'article']],
+            ['bundle.delete', ['entity_type' => 'node']],
+            ['bundle.delete', ['entity_type' => 'Bad', 'id' => 'article']],
+            ['bundle.delete', ['entity_type' => 'node', 'id' => 'Bad']],
+            ['bundle.delete', ['entity_type' => 'node', 'id' => 'article', 'extra' => 1]],
+
+            // field_storage.delete
+            ['field_storage.delete', ['name' => 'title']],
+            ['field_storage.delete', ['entity_type' => 'node']],
+            ['field_storage.delete', ['entity_type' => 'Bad', 'name' => 'title']],
+            ['field_storage.delete', ['entity_type' => 'node', 'name' => 'Bad']],
+            ['field_storage.delete', ['entity_type' => 'node', 'name' => 'title', 'extra' => 1]],
+
+            // field_instance.detach
+            ['field_instance.detach', ['bundle' => 'article', 'field_name' => 'title']],
+            ['field_instance.detach', ['entity_type' => 'node', 'field_name' => 'title']],
+            ['field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article']],
+            ['field_instance.detach', ['entity_type' => 'Bad', 'bundle' => 'article', 'field_name' => 'title']],
+            ['field_instance.detach', ['entity_type' => 'node', 'bundle' => 'Bad', 'field_name' => 'title']],
+            ['field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'Bad']],
+            ['field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'extra' => 1]],
 
             // schema.apply
             ['schema.apply', ['extra' => true]],
