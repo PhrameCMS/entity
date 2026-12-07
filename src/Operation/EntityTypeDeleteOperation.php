@@ -164,6 +164,8 @@ final readonly class EntityTypeDeleteOperation implements OperationInterface
     private function findIncomingEntityTypeReferences(string $entityType): array
     {
         $sources = [];
+        /** @var array<string, list<BundleDefinition>> $bundlesByEntityType */
+        $bundlesByEntityType = [];
 
         foreach ($this->schemaRegistry->listFieldStorages() as $storage) {
             if ($storage->type !== 'entity_reference' || $storage->entityType === $entityType) {
@@ -174,7 +176,10 @@ final readonly class EntityTypeDeleteOperation implements OperationInterface
                 $sources[] = sprintf('field.storage.%s.%s', $storage->entityType, $storage->name);
             }
 
-            foreach ($this->schemaRegistry->listBundles($storage->entityType) as $candidateBundle) {
+            $candidateBundles = $bundlesByEntityType[$storage->entityType]
+                ??= $this->schemaRegistry->listBundles($storage->entityType);
+
+            foreach ($candidateBundles as $candidateBundle) {
                 $instance = $this->schemaRegistry->getFieldInstance($storage->entityType, $candidateBundle->id, $storage->name);
                 if ($instance === null) {
                     continue;
@@ -191,7 +196,6 @@ final readonly class EntityTypeDeleteOperation implements OperationInterface
             }
         }
 
-        $sources = array_values(array_unique($sources));
         sort($sources, SORT_STRING);
 
         return $sources;

@@ -14,7 +14,9 @@ use PhrameCms\Core\Exception\AuthorizationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\JsonSchemaValidator;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\DatabaseModule;
@@ -23,6 +25,7 @@ use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\EntityModule;
+use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PHPUnit\Framework\TestCase;
@@ -39,7 +42,13 @@ final class SchemaDeletionOperationsTest extends TestCase
         $config = $this->getService($container, ConfigManager::class);
         $repository = $this->getService($container, EntityRepositoryInterface::class);
         $schemaRegistry = $this->getService($container, EntitySchemaRegistryInterface::class);
-        $admin = $this->actor('usr-admin', ['schema.modify', 'schema.read', 'entity.node.article.create', 'entity.node.article.read']);
+        $admin = $this->actor('usr-admin', [
+            'schema.modify',
+            'schema.read',
+            'entity.node.article.create',
+            'entity.node.article.read',
+            'entity.node.article.update',
+        ]);
 
         $this->seedNodeArticleSchema($bus, $admin);
 
@@ -103,8 +112,73 @@ final class SchemaDeletionOperationsTest extends TestCase
         // Historical revision payload is preserved untouched
         $revisions = $repository->revisions($entityId);
         self::assertCount(1, $revisions);
+        $originalRevisionId = $revisions[0]->revisionId;
         self::assertSame('Keep me in history', $revisions[0]->fields['subtitle'] ?? null);
         self::assertSame('Hello World', $revisions[0]->fields['title'] ?? null);
+
+        // Existing entity with stored detached field can still be updated via entity.update (dry-run & live) and entity.upsert
+        $dryUpdate = $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $entityId, 'fields' => ['title' => 'Updated Title']],
+            new ExecutionContext($admin, 'c-upd-after-detach-dry', dryRun: true),
+        ));
+        self::assertTrue($dryUpdate->dryRun);
+        /** @var array{fields: array<string, mixed>} $dryUpdatedEntity */
+        $dryUpdatedEntity = $dryUpdate->data['entity'];
+        self::assertSame(['title' => 'Updated Title'], $dryUpdatedEntity['fields']);
+
+        $liveUpdate = $bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => $entityId, 'fields' => ['title' => 'Updated Title']],
+            new ExecutionContext($admin, 'c-upd-after-detach-live'),
+        ));
+        self::assertFalse($liveUpdate->dryRun);
+        /** @var array{fields: array<string, mixed>} $liveUpdatedEntity */
+        $liveUpdatedEntity = $liveUpdate->data['entity'];
+        self::assertSame(['title' => 'Updated Title'], $liveUpdatedEntity['fields']);
+
+        // Explicitly patching the detached field (non-null or null) MUST still fail validation
+        $this->assertThrows(EntityException::class, static function () use ($bus, $admin, $entityId): void {
+            $bus->execute(new OperationRequest(
+                'entity.update',
+                ['id' => $entityId, 'fields' => ['subtitle' => 'Rejected']],
+                new ExecutionContext($admin, 'c-upd-detached-rejected'),
+            ));
+        });
+        $this->assertThrows(EntityException::class, static function () use ($bus, $admin, $entityId): void {
+            $bus->execute(new OperationRequest(
+                'entity.update',
+                ['id' => $entityId, 'fields' => ['subtitle' => null]],
+                new ExecutionContext($admin, 'c-upd-detached-null-rejected'),
+            ));
+        });
+
+        // entity.upsert on the existing entity also succeeds cleanly after detach
+        $upserted = $bus->execute(new OperationRequest(
+            'entity.upsert',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'id' => $entityId,
+                'fields' => ['title' => 'Upserted Title'],
+            ],
+            new ExecutionContext($admin, 'c-upsert-after-detach'),
+        ));
+        self::assertSame('update', $upserted->data['action']);
+
+        // Immutable historical revision #1 STILL preserves the original detached field value untouched
+        $revisionsAfterUpdates = $repository->revisions($entityId);
+        self::assertCount(3, $revisionsAfterUpdates);
+        $preservedOriginal = null;
+        foreach ($revisionsAfterUpdates as $rev) {
+            if ($rev->revisionId === $originalRevisionId) {
+                $preservedOriginal = $rev;
+            } else {
+                self::assertArrayNotHasKey('subtitle', $rev->fields);
+            }
+        }
+        self::assertNotNull($preservedOriginal);
+        self::assertSame('Keep me in history', $preservedOriginal->fields['subtitle'] ?? null);
 
         // Snapshot was created before live mutation and rollback restores the detached field instance
         $snapshotsAfterLive = $config->snapshots();
@@ -273,6 +347,28 @@ final class SchemaDeletionOperationsTest extends TestCase
             ],
             new ExecutionContext($admin, 'b-9'),
         ));
+        // Also test instance overriding target_entity_type while inheriting storage target_bundles
+        $bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'node',
+                'name' => 'retargeted_ref',
+                'type' => 'entity_reference',
+                'settings' => ['target_entity_type' => 'node', 'target_bundles' => ['tag']],
+            ],
+            new ExecutionContext($admin, 'b-9b'),
+        ));
+        $bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'retargeted_ref',
+                'label' => 'Retargeted Ref',
+                'constraints' => ['target_entity_type' => 'taxonomy'],
+            ],
+            new ExecutionContext($admin, 'b-9c'),
+        ));
 
         $tagEntity = $bus->execute(new OperationRequest(
             'entity.create',
@@ -281,7 +377,7 @@ final class SchemaDeletionOperationsTest extends TestCase
         ));
         $tagEntityId = (string) $tagEntity->target;
 
-        // 1. All 3 blockers reported together (1 entity, 1 attached field, 2 incoming references)
+        // 1. All 3 blockers reported together (1 entity, 1 attached field, 3 incoming references)
         try {
             $bus->execute(new OperationRequest(
                 'bundle.delete',
@@ -293,13 +389,18 @@ final class SchemaDeletionOperationsTest extends TestCase
             self::assertSame(1, $e->details['entity_count'] ?? null);
             self::assertSame(['name'], $e->details['attached_fields'] ?? null);
             self::assertSame(
-                ['field.instance.node.article.primary_term', 'field.storage.node.tags'],
+                [
+                    'field.instance.node.article.primary_term',
+                    'field.instance.node.article.retargeted_ref',
+                    'field.storage.node.tags',
+                ],
                 $e->details['incoming_references'] ?? null,
             );
             self::assertStringContainsString('1 existing entity(ies)', $e->getMessage());
             self::assertStringContainsString('name', $e->getMessage());
             self::assertStringContainsString('field.storage.node.tags', $e->getMessage());
             self::assertStringContainsString('field.instance.node.article.primary_term', $e->getMessage());
+            self::assertStringContainsString('field.instance.node.article.retargeted_ref', $e->getMessage());
         }
 
         // Remove blockers step by step and verify each individual blocker still refuses deletion
@@ -319,10 +420,11 @@ final class SchemaDeletionOperationsTest extends TestCase
             self::fail('Expected SchemaConflictException while incoming entity_reference constraints remain.');
         } catch (SchemaConflictException $e) {
             self::assertSame([], $e->details['attached_fields'] ?? null);
-            self::assertSame(2, $e->details['incoming_reference_count'] ?? null);
+            self::assertSame(3, $e->details['incoming_reference_count'] ?? null);
         }
 
         $bus->execute(new OperationRequest('field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'primary_term'], new ExecutionContext($admin, 'b-rm-ref-i')));
+        $bus->execute(new OperationRequest('field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'retargeted_ref'], new ExecutionContext($admin, 'b-rm-ref-i2')));
         $bus->execute(new OperationRequest('field_storage.delete', ['entity_type' => 'node', 'name' => 'tags'], new ExecutionContext($admin, 'b-rm-ref-s')));
 
         // 2. Dry-run delete now succeeds without mutating or creating snapshots
@@ -385,6 +487,7 @@ final class SchemaDeletionOperationsTest extends TestCase
         $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy', 'name' => 'name', 'type' => 'string'], new ExecutionContext($admin, 'et-3')));
 
         $bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($admin, 'et-4')));
+        $bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($admin, 'et-4b')));
         $bus->execute(new OperationRequest(
             'field_storage.create',
             [
@@ -395,8 +498,29 @@ final class SchemaDeletionOperationsTest extends TestCase
             ],
             new ExecutionContext($admin, 'et-5'),
         ));
+        $bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'node',
+                'name' => 'override_ref',
+                'type' => 'entity_reference',
+                'settings' => ['target_entity_type' => 'node'],
+            ],
+            new ExecutionContext($admin, 'et-5b'),
+        ));
+        $bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'override_ref',
+                'label' => 'Override Ref',
+                'constraints' => ['target_entity_type' => 'taxonomy'],
+            ],
+            new ExecutionContext($admin, 'et-5c'),
+        ));
 
-        // 1. Refuses deletion while bundles, field storages, and incoming references remain
+        // 1. Refuses deletion while bundles, field storages, and both storage/instance incoming references remain
         try {
             $bus->execute(new OperationRequest(
                 'entity_type.delete',
@@ -407,10 +531,14 @@ final class SchemaDeletionOperationsTest extends TestCase
         } catch (SchemaConflictException $e) {
             self::assertSame(['tag'], $e->details['bundles'] ?? null);
             self::assertSame(['name'], $e->details['field_storages'] ?? null);
-            self::assertSame(['field.storage.node.category'], $e->details['incoming_references'] ?? null);
+            self::assertSame(
+                ['field.instance.node.article.override_ref', 'field.storage.node.category'],
+                $e->details['incoming_references'] ?? null,
+            );
             self::assertStringContainsString('1 remaining bundle(s)', $e->getMessage());
             self::assertStringContainsString('1 remaining field storage(s)', $e->getMessage());
             self::assertStringContainsString('field.storage.node.category', $e->getMessage());
+            self::assertStringContainsString('field.instance.node.article.override_ref', $e->getMessage());
         }
 
         // Clean up dependencies step by step and verify each individual blocker still refuses deletion
@@ -430,9 +558,13 @@ final class SchemaDeletionOperationsTest extends TestCase
             self::fail('Expected SchemaConflictException while incoming entity_reference targets remain.');
         } catch (SchemaConflictException $e) {
             self::assertSame([], $e->details['field_storages'] ?? null);
-            self::assertSame(['field.storage.node.category'], $e->details['incoming_references'] ?? null);
+            self::assertSame(
+                ['field.instance.node.article.override_ref', 'field.storage.node.category'],
+                $e->details['incoming_references'] ?? null,
+            );
         }
 
+        $bus->execute(new OperationRequest('field_instance.detach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'override_ref'], new ExecutionContext($admin, 'et-rm-ref-inst')));
         $bus->execute(new OperationRequest('field_storage.delete', ['entity_type' => 'node', 'name' => 'category'], new ExecutionContext($admin, 'et-rm-ref')));
 
         // 2. Dry-run delete succeeds without mutating or creating snapshot
@@ -496,6 +628,130 @@ final class SchemaDeletionOperationsTest extends TestCase
             $this->assertThrows(AuthorizationException::class, static function () use ($bus, $reader, $opName, $input, $idx): void {
                 $bus->execute(new OperationRequest($opName, $input, new ExecutionContext($reader, 'rbac-' . $idx)));
             });
+        }
+    }
+
+    public function testOutputSchemasStrictlyValidateTopLevelAndImpactSubSchemas(): void
+    {
+        $kernel = $this->bootKernel(new InMemoryConnection());
+        $registry = $this->getService($kernel->container(), OperationRegistry::class);
+        $validator = new JsonSchemaValidator();
+
+        $cases = [
+            'field_instance.detach' => [
+                'valid' => [
+                    'entity_type' => 'node',
+                    'bundle' => 'article',
+                    'field_name' => 'subtitle',
+                    'detached' => true,
+                    'field_instance' => ['fieldName' => 'subtitle'],
+                    'diff' => ['before' => ['fieldName' => 'subtitle'], 'after' => null],
+                    'impact' => ['entity_count' => 0, 'preserves_revisions' => true],
+                ],
+                'invalid' => [
+                    ['entity_type' => 123],
+                    ['bundle' => 123],
+                    ['field_name' => 123],
+                    ['detached' => 'yes'],
+                    ['field_instance' => 'not-obj'],
+                    ['impact' => 'not-obj'],
+                    ['impact' => ['entity_count' => -1, 'preserves_revisions' => true]],
+                    ['impact' => ['entity_count' => '0', 'preserves_revisions' => true]],
+                    ['impact' => ['entity_count' => 0, 'preserves_revisions' => 'yes']],
+                    ['impact' => ['entity_count' => 0]],
+                    ['impact' => ['preserves_revisions' => true]],
+                    ['impact' => ['entity_count' => 0, 'preserves_revisions' => true, 'extra' => 1]],
+                ],
+            ],
+            'field_storage.delete' => [
+                'valid' => [
+                    'entity_type' => 'node',
+                    'name' => 'subtitle',
+                    'deleted' => true,
+                    'field_storage' => ['name' => 'subtitle'],
+                    'diff' => ['before' => ['name' => 'subtitle'], 'after' => null],
+                    'impact' => ['attached_bundles' => [], 'attached_bundle_count' => 0],
+                ],
+                'invalid' => [
+                    ['entity_type' => 123],
+                    ['name' => 123],
+                    ['deleted' => 'yes'],
+                    ['field_storage' => 'not-obj'],
+                    ['impact' => 'not-obj'],
+                    ['impact' => ['attached_bundles' => 'bad', 'attached_bundle_count' => 0]],
+                    ['impact' => ['attached_bundles' => [123], 'attached_bundle_count' => 0]],
+                    ['impact' => ['attached_bundles' => [], 'attached_bundle_count' => -1]],
+                    ['impact' => ['attached_bundles' => [], 'attached_bundle_count' => '0']],
+                    ['impact' => ['attached_bundles' => []]],
+                    ['impact' => ['attached_bundle_count' => 0]],
+                    ['impact' => ['attached_bundles' => [], 'attached_bundle_count' => 0, 'extra' => 1]],
+                ],
+            ],
+            'bundle.delete' => [
+                'valid' => [
+                    'entity_type' => 'node',
+                    'id' => 'article',
+                    'deleted' => true,
+                    'bundle' => ['id' => 'article'],
+                    'diff' => ['before' => ['id' => 'article'], 'after' => null],
+                    'impact' => ['entity_count' => 0, 'attached_fields' => [], 'incoming_references' => []],
+                ],
+                'invalid' => [
+                    ['entity_type' => 123],
+                    ['id' => 123],
+                    ['deleted' => 'yes'],
+                    ['bundle' => 'not-obj'],
+                    ['impact' => 'not-obj'],
+                    ['impact' => ['entity_count' => -1, 'attached_fields' => [], 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => '0', 'attached_fields' => [], 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => 'bad', 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => [1], 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => [], 'incoming_references' => 'bad']],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => [], 'incoming_references' => [1]]],
+                    ['impact' => ['attached_fields' => [], 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => 0, 'incoming_references' => []]],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => []]],
+                    ['impact' => ['entity_count' => 0, 'attached_fields' => [], 'incoming_references' => [], 'extra' => 1]],
+                ],
+            ],
+            'entity_type.delete' => [
+                'valid' => [
+                    'id' => 'node',
+                    'deleted' => true,
+                    'entity_type' => ['id' => 'node'],
+                    'diff' => ['before' => ['id' => 'node'], 'after' => null],
+                    'impact' => ['bundles' => [], 'field_storages' => [], 'incoming_references' => []],
+                ],
+                'invalid' => [
+                    ['id' => 123],
+                    ['deleted' => 'yes'],
+                    ['entity_type' => 'not-obj'],
+                    ['impact' => 'not-obj'],
+                    ['impact' => ['bundles' => 'bad', 'field_storages' => [], 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [1], 'field_storages' => [], 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [], 'field_storages' => 'bad', 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [], 'field_storages' => [1], 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [], 'field_storages' => [], 'incoming_references' => 'bad']],
+                    ['impact' => ['bundles' => [], 'field_storages' => [], 'incoming_references' => [1]]],
+                    ['impact' => ['field_storages' => [], 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [], 'incoming_references' => []]],
+                    ['impact' => ['bundles' => [], 'field_storages' => []]],
+                    ['impact' => ['bundles' => [], 'field_storages' => [], 'incoming_references' => [], 'extra' => 1]],
+                ],
+            ],
+        ];
+
+        foreach ($cases as $opName => $spec) {
+            $schema = $registry->get($opName)->metadata()->outputSchema;
+            self::assertTrue($validator->validate($spec['valid'], $schema)->isValid(), $opName . ' valid sample must pass.');
+
+            foreach ($spec['invalid'] as $idx => $override) {
+                $mutated = array_merge($spec['valid'], $override);
+                self::assertFalse(
+                    $validator->validate($mutated, $schema)->isValid(),
+                    sprintf('%s invalid output case #%d must fail outputSchema validation.', $opName, $idx),
+                );
+            }
         }
     }
 

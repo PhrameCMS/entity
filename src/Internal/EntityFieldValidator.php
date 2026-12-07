@@ -73,7 +73,13 @@ final readonly class EntityFieldValidator
             $instancesByName[$instance->fieldName] = $instance;
         }
 
-        $merged = $existingFields;
+        $merged = [];
+        foreach ($existingFields as $fieldName => $value) {
+            if (isset($instancesByName[$fieldName])) {
+                $merged[$fieldName] = $value;
+            }
+        }
+
         foreach ($patchFields as $fieldName => $value) {
             if ($value === null && isset($instancesByName[$fieldName]) && !$instancesByName[$fieldName]->required) {
                 unset($merged[$fieldName]);

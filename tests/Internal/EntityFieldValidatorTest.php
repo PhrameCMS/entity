@@ -107,6 +107,16 @@ final class EntityFieldValidatorTest extends TestCase
         self::assertNull($keptNulls['title']);
         self::assertArrayHasKey('unknown_field', $keptNulls);
         self::assertNull($keptNulls['unknown_field']);
+
+        // Existing detached field keys are stripped from $merged while explicit patches for detached fields stay for validation.
+        $registry->deleteFieldInstance('node', 'article', 'subtitle');
+        $afterDetach = $validator->mergeUpdateFields('node', 'article', $existing, ['title' => 'After Detach']);
+        self::assertSame(['title' => 'After Detach', 'note' => 'Keep me'], $afterDetach);
+        self::assertArrayNotHasKey('subtitle', $afterDetach);
+
+        $explicitDetachedPatch = $validator->mergeUpdateFields('node', 'article', $existing, ['subtitle' => 'Attempt']);
+        self::assertArrayHasKey('subtitle', $explicitDetachedPatch);
+        self::assertSame('Attempt', $explicitDetachedPatch['subtitle']);
     }
 
     public function testValidateAndNormalizeScalarsMultiValueJsonDateTimeAndEntityReferences(): void

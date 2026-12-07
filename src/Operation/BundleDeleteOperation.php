@@ -13,6 +13,7 @@ use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Model\EntityQuery;
+use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 
 final readonly class BundleDeleteOperation implements OperationInterface
@@ -168,6 +169,8 @@ final readonly class BundleDeleteOperation implements OperationInterface
     private function findIncomingBundleReferences(string $entityType, string $bundleId): array
     {
         $sources = [];
+        /** @var array<string, list<BundleDefinition>> $bundlesByEntityType */
+        $bundlesByEntityType = [];
 
         foreach ($this->schemaRegistry->listFieldStorages() as $storage) {
             if ($storage->type !== 'entity_reference') {
@@ -185,7 +188,10 @@ final readonly class BundleDeleteOperation implements OperationInterface
                 $sources[] = sprintf('field.storage.%s.%s', $storage->entityType, $storage->name);
             }
 
-            foreach ($this->schemaRegistry->listBundles($storage->entityType) as $candidateBundle) {
+            $candidateBundles = $bundlesByEntityType[$storage->entityType]
+                ??= $this->schemaRegistry->listBundles($storage->entityType);
+
+            foreach ($candidateBundles as $candidateBundle) {
                 if ($storage->entityType === $entityType && $candidateBundle->id === $bundleId) {
                     continue;
                 }
@@ -195,17 +201,23 @@ final readonly class BundleDeleteOperation implements OperationInterface
                     continue;
                 }
 
-                if (!array_key_exists('target_bundles', $instance->constraints)) {
+                $hasBundleOverride = array_key_exists('target_bundles', $instance->constraints);
+                $hasTypeOverride = array_key_exists('target_entity_type', $instance->constraints);
+                if (!$hasBundleOverride && !$hasTypeOverride) {
                     continue;
                 }
 
-                $effectiveTargetType = $instance->constraints['target_entity_type'] ?? $storageTargetType;
-                $instanceTargetBundles = $instance->constraints['target_bundles'];
+                $effectiveTargetType = $hasTypeOverride
+                    ? $instance->constraints['target_entity_type']
+                    : $storageTargetType;
+                $effectiveTargetBundles = $hasBundleOverride
+                    ? $instance->constraints['target_bundles']
+                    : $storageTargetBundles;
 
                 if (
                     $effectiveTargetType === $entityType
-                    && is_array($instanceTargetBundles)
-                    && in_array($bundleId, $instanceTargetBundles, true)
+                    && is_array($effectiveTargetBundles)
+                    && in_array($bundleId, $effectiveTargetBundles, true)
                 ) {
                     $sources[] = sprintf(
                         'field.instance.%s.%s.%s',
@@ -217,7 +229,6 @@ final readonly class BundleDeleteOperation implements OperationInterface
             }
         }
 
-        $sources = array_values(array_unique($sources));
         sort($sources, SORT_STRING);
 
         return $sources;
