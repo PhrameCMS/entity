@@ -367,7 +367,7 @@ final class SqlEntityQueryPlanner
         }
 
         return [
-            sprintf("LOWER(%s) LIKE ? ESCAPE '!'", $columnRef),
+            self::containsPredicate($columnRef, $driverName),
             ['%' . self::escapeLike(strtolower($operand)) . '%'],
         ];
     }
@@ -588,7 +588,7 @@ final class SqlEntityQueryPlanner
         }
 
         return [
-            sprintf("EXISTS (%s AND LOWER(%s.%s) LIKE ? ESCAPE '!')", $existsBase, $alias, $qValueCol),
+            sprintf('EXISTS (%s AND %s)', $existsBase, self::containsPredicate($rawValueRef, $driverName)),
             [...$baseParams, '%' . self::escapeLike(strtolower($operand)) . '%'],
         ];
     }
@@ -695,6 +695,13 @@ final class SqlEntityQueryPlanner
     private static function stringParamPlaceholder(string $driverName): string
     {
         return $driverName === 'mysql' ? 'CAST(? AS BINARY)' : '?';
+    }
+
+    private static function containsPredicate(string $columnRef, string $driverName): string
+    {
+        return $driverName === 'mysql'
+            ? sprintf("CAST(LOWER(%s) AS BINARY) LIKE CAST(? AS BINARY) ESCAPE '!'", $columnRef)
+            : sprintf("LOWER(%s) LIKE ? ESCAPE '!'", $columnRef);
     }
 
     private static function isAscii(string $value): bool
