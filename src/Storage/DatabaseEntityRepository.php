@@ -128,6 +128,16 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         );
     }
 
+    /**
+     * Ensures entity storage tables exist before entering an external transaction.
+     *
+     * @throws EntityException
+     */
+    public function ensureSchema(): void
+    {
+        $this->schemaInstaller->ensureSchema();
+    }
+
     public function fieldIndex(): EntityFieldIndexInterface
     {
         return $this->fieldIndex;

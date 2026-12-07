@@ -396,6 +396,22 @@ final class EntitySchemaInstallerTest extends TestCase
             );
         }
 
+        // Seed parent entity rows so foreign key constraints on phrame_entity_unique_values are satisfied.
+        foreach (['ent_1' => 'article', 'ent_2' => 'page', 'ent_3' => 'article'] as $entityId => $bundle) {
+            $connection->query()->table(EntitySchemaInstaller::ENTITIES_TABLE)->insert([
+                'id' => $entityId,
+                'entity_type' => 'content',
+                'bundle' => $bundle,
+                'revision_id' => 'rev_' . $entityId,
+                'state' => 'draft',
+                'fields' => '{}',
+                'created_at' => '2026-01-01T00:00:00Z',
+                'updated_at' => '2026-01-01T00:00:00Z',
+                'created_by' => 'usr_1',
+                'updated_by' => 'usr_1',
+            ]);
+        }
+
         $hash = hash('sha256', '"my-slug"');
         $connection->query()->table(EntitySchemaInstaller::UNIQUE_VALUES_TABLE)->insert([
             'entity_type' => 'content',

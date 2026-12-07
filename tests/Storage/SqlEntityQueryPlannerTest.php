@@ -124,7 +124,9 @@ final class SqlEntityQueryPlannerTest extends TestCase
         self::assertStringNotContainsString('AS s2', $pgPlan->selectSql);
         self::assertStringContainsString('CASE WHEN s0."value_int" IS NULL THEN 1 ELSE 0 END ASC, s0."value_int" DESC', $pgPlan->selectSql);
         self::assertStringContainsString('CASE WHEN s1."value_float" IS NULL THEN 0 ELSE 1 END ASC, s1."value_float" ASC', $pgPlan->selectSql);
-        self::assertStringContainsString('e."created_at" DESC, e."id" ASC LIMIT ? OFFSET ?', $pgPlan->selectSql);
+        self::assertStringContainsString('e."created_at" COLLATE "C" DESC, e."id" COLLATE "C" ASC LIMIT ? OFFSET ?', $pgPlan->selectSql);
+        self::assertStringContainsString('f3."value_string" COLLATE "C" IN (?, ?)', $pgPlan->countSql);
+        self::assertStringContainsString('e."created_by" COLLATE "C" != ?', $pgPlan->countSql);
         self::assertSame(
             [
                 'content', 'article', 'published',
@@ -147,12 +149,84 @@ final class SqlEntityQueryPlannerTest extends TestCase
             $pgPlan->selectParams,
         );
 
-        // MySQL/MariaDB uses backtick identifier quoting
+        // MySQL/MariaDB uses backtick identifier quoting and CAST(... AS BINARY) for case-sensitive string parity
         $mysqlPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'mysql', $storages);
         self::assertNotNull($mysqlPlan);
         self::assertStringContainsString('FROM `phrame_entities` AS e', $mysqlPlan->countSql);
         self::assertStringContainsString('FROM `phrame_entity_field_index` AS f0', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(f3.`value_string` AS BINARY) IN (CAST(? AS BINARY), CAST(? AS BINARY))', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(e.`created_by` AS BINARY) != CAST(? AS BINARY)', $mysqlPlan->countSql);
         self::assertStringContainsString('s0.`value_int` DESC', $mysqlPlan->selectSql);
+        self::assertStringContainsString('CAST(e.`created_at` AS BINARY) DESC, CAST(e.`id` AS BINARY) ASC LIMIT ? OFFSET ?', $mysqlPlan->selectSql);
+    }
+
+    public function testPlansBaseAndIndexedStringPredicatesAcrossSqlitePgsqlAndMysql(): void
+    {
+        $storages = [
+            'title' => new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'id' => 'ent_1',
+                'createdBy' => ['in' => ['usr_1', 'usr_2']],
+                'createdAt' => ['>=' => '2026-01-01T00:00:00Z', '<' => '2026-12-31T00:00:00Z'],
+                'title' => ['=' => 'Alpha', '<' => 'Zeta'],
+            ],
+            sort: [['field' => 'title', 'direction' => 'asc']],
+            limit: 10,
+            offset: 0,
+        );
+
+        $sqlitePlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'sqlite', $storages);
+        self::assertNotNull($sqlitePlan);
+        self::assertStringContainsString('e."id" = ?', $sqlitePlan->countSql);
+        self::assertStringContainsString('e."created_by" IN (?, ?)', $sqlitePlan->countSql);
+        self::assertStringContainsString('e."created_at" >= ?', $sqlitePlan->countSql);
+        self::assertStringContainsString('e."created_at" < ?', $sqlitePlan->countSql);
+        self::assertStringContainsString('s0."value_string" ASC, e."id" ASC', $sqlitePlan->selectSql);
+        self::assertSame(
+            [
+                'content', 'article',
+                'ent_1',
+                'usr_1', 'usr_2',
+                '2026-01-01T00:00:00Z', '2026-12-31T00:00:00Z',
+                'content', 'article', 'title', 'Alpha',
+                'content', 'article', 'title', 'Zeta',
+            ],
+            $sqlitePlan->countParams,
+        );
+
+        $pgPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'pgsql', $storages);
+        self::assertNotNull($pgPlan);
+        self::assertStringContainsString('e."id" COLLATE "C" = ?', $pgPlan->countSql);
+        self::assertStringContainsString('e."created_by" COLLATE "C" IN (?, ?)', $pgPlan->countSql);
+        self::assertStringContainsString('e."created_at" COLLATE "C" >= ?', $pgPlan->countSql);
+        self::assertStringContainsString('f0."value_string" COLLATE "C" = ?', $pgPlan->countSql);
+        self::assertStringContainsString('f1."value_string" COLLATE "C" < ?', $pgPlan->countSql);
+        self::assertStringContainsString('s0."value_string" COLLATE "C" ASC, e."id" COLLATE "C" ASC', $pgPlan->selectSql);
+
+        $mysqlPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'mysql', $storages);
+        self::assertNotNull($mysqlPlan);
+        self::assertStringContainsString('CAST(e.`id` AS BINARY) = CAST(? AS BINARY)', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(e.`created_by` AS BINARY) IN (CAST(? AS BINARY), CAST(? AS BINARY))', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(e.`created_at` AS BINARY) >= CAST(? AS BINARY)', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(f0.`value_string` AS BINARY) = CAST(? AS BINARY)', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(f1.`value_string` AS BINARY) < CAST(? AS BINARY)', $mysqlPlan->countSql);
+        self::assertStringContainsString('CAST(s0.`value_string` AS BINARY) ASC, CAST(e.`id` AS BINARY) ASC', $mysqlPlan->selectSql);
+
+        // Non-string base column range operand compiles to always-false predicate
+        $badRangePlan = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['createdAt' => ['<' => 123]]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($badRangePlan);
+        self::assertStringContainsString('AND 1 = 0', $badRangePlan->countSql);
     }
 
     public function testReturnsNullForNonIndexedMixedMultiValueSortOrNonAsciiContains(): void

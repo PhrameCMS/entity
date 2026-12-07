@@ -24,6 +24,7 @@ use PhrameCms\Entity\Internal\UniqueValueHasher;
 use PhrameCms\Entity\Model\EntityRecord;
 use PhrameCms\Entity\Schema\EntityLabelResolver;
 use PhrameCms\Entity\Schema\MachineNameValidator;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
 
@@ -203,6 +204,12 @@ final readonly class EntityBatchCreateOperation implements OperationInterface
                 items: $parsedItems,
                 actorId: $actorId,
             );
+        }
+
+        // Ensure storage tables exist before opening the transaction so engines that
+        // implicitly commit on DDL (MariaDB/MySQL) cannot break batch atomicity.
+        if ($this->repository instanceof DatabaseEntityRepository) {
+            $this->repository->ensureSchema();
         }
 
         /** @var list<EntityRecord> $createdRecords */
