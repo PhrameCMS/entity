@@ -1315,7 +1315,7 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         };
 
         [$indexedRepo] = $this->createIndexedShowcaseRepository(indexed: true, clock: $clock);
-        [$plainRepo] = $this->createIndexedShowcaseRepository(indexed: false, clock: $clock);
+        [$plainRepo] = $this->createIndexedShowcaseRepository(indexed: false, clock: $clock, tablePrefix: 'plain_');
 
         $seed = static function (DatabaseEntityRepository $repo) use ($clock): void {
             $clock->current = new DateTimeImmutable('2026-11-23T10:00:00+00:00', new DateTimeZone('UTC'));
@@ -1977,6 +1977,7 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         bool $indexed,
         ?ClockInterface $clock = null,
         ?ConnectionInterface $connection = null,
+        string $tablePrefix = 'phrame_',
     ): array {
         $configManager = new ConfigManager(
             storage: new InMemoryConfigStorage(),
@@ -2032,6 +2033,11 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
             schemaRegistry: $registry,
             fieldTypeRegistry: $fieldTypes,
             clock: $clock,
+            entitiesTable: $tablePrefix . 'entities',
+            revisionsTable: $tablePrefix . 'entity_revisions',
+            referencesTable: $tablePrefix . 'entity_references',
+            fieldIndexTable: $tablePrefix . 'entity_field_index',
+            uniqueValuesTable: $tablePrefix . 'entity_unique_values',
         );
 
         return [$repository, $registry, $resolvedConnection];

@@ -96,6 +96,7 @@ final class SqlEntityQueryPlanner
                         operand: $operand,
                         qFieldIndex: $qFieldIndex,
                         quote: $quote,
+                        driverName: $driverName,
                         aliasCounter: $filterAliasCounter,
                     );
 
@@ -119,7 +120,7 @@ final class SqlEntityQueryPlanner
             $columnRef = 'e.' . $quote(self::BASE_COLUMN_MAP[$field]);
 
             foreach ($operations as [$operator, $operand]) {
-                $compiled = self::compileBaseColumnPredicate($columnRef, $operator, $operand);
+                $compiled = self::compileBaseColumnPredicate($columnRef, $operator, $operand, $driverName);
                 if ($compiled === null) {
                     return null;
                 }
@@ -140,7 +141,8 @@ final class SqlEntityQueryPlanner
             $direction = $clause['direction'] === 'desc' ? 'DESC' : 'ASC';
 
             if (isset(self::BASE_COLUMN_MAP[$field])) {
-                $orderByParts[] = sprintf('e.%s %s', $quote(self::BASE_COLUMN_MAP[$field]), $direction);
+                $baseRef = 'e.' . $quote(self::BASE_COLUMN_MAP[$field]);
+                $orderByParts[] = sprintf('%s %s', self::stringComparisonExpr($baseRef, $driverName), $direction);
                 continue;
             }
 
@@ -189,11 +191,14 @@ final class SqlEntityQueryPlanner
             $orderByParts[] = $direction === 'ASC'
                 ? sprintf('CASE WHEN %s IS NULL THEN 0 ELSE 1 END ASC', $valueRef)
                 : sprintf('CASE WHEN %s IS NULL THEN 1 ELSE 0 END ASC', $valueRef);
-            $orderByParts[] = sprintf('%s %s', $valueRef, $direction);
+            $sortExpr = $join['valueColumn'] === 'value_string'
+                ? self::stringComparisonExpr($valueRef, $driverName)
+                : $valueRef;
+            $orderByParts[] = sprintf('%s %s', $sortExpr, $direction);
         }
 
         // Deterministic tie-breaker matching PHP fallback strcmp($left->id, $right->id).
-        $orderByParts[] = sprintf('e.%s ASC', $quote('id'));
+        $orderByParts[] = sprintf('%s ASC', self::stringComparisonExpr('e.' . $quote('id'), $driverName));
 
         $whereSql = implode(' AND ', $whereParts);
         $countSql = sprintf(
@@ -310,17 +315,21 @@ final class SqlEntityQueryPlanner
         string $columnRef,
         string $operator,
         mixed $operand,
+        string $driverName,
     ): ?array {
+        $cmpRef = self::stringComparisonExpr($columnRef, $driverName);
+        $placeholder = self::stringParamPlaceholder($driverName);
+
         if ($operator === '=') {
-            return is_string($operand) ? [sprintf('%s = ?', $columnRef), [$operand]] : ['1 = 0', []];
+            return is_string($operand) ? [sprintf('%s = %s', $cmpRef, $placeholder), [$operand]] : ['1 = 0', []];
         }
 
         if ($operator === '!=') {
-            return is_string($operand) ? [sprintf('%s != ?', $columnRef), [$operand]] : ['1 = 1', []];
+            return is_string($operand) ? [sprintf('%s != %s', $cmpRef, $placeholder), [$operand]] : ['1 = 1', []];
         }
 
         if ($operator === '<' || $operator === '<=' || $operator === '>' || $operator === '>=') {
-            return is_string($operand) ? [sprintf('%s %s ?', $columnRef, $operator), [$operand]] : ['1 = 0', []];
+            return is_string($operand) ? [sprintf('%s %s %s', $cmpRef, $operator, $placeholder), [$operand]] : ['1 = 0', []];
         }
 
         if ($operator === 'in') {
@@ -339,9 +348,9 @@ final class SqlEntityQueryPlanner
                 return ['1 = 0', []];
             }
 
-            $placeholders = implode(', ', array_fill(0, count($candidates), '?'));
+            $placeholders = implode(', ', array_fill(0, count($candidates), $placeholder));
 
-            return [sprintf('%s IN (%s)', $columnRef, $placeholders), $candidates];
+            return [sprintf('%s IN (%s)', $cmpRef, $placeholders), $candidates];
         }
 
         // contains
@@ -379,10 +388,18 @@ final class SqlEntityQueryPlanner
         mixed $operand,
         string $qFieldIndex,
         callable $quote,
+        string $driverName,
         int &$aliasCounter,
     ): ?array {
         $alias = 'f' . $aliasCounter++;
         $qValueCol = $quote($valueColumn);
+        $rawValueRef = sprintf('%s.%s', $alias, $qValueCol);
+        $cmpValueRef = $valueColumn === 'value_string'
+            ? self::stringComparisonExpr($rawValueRef, $driverName)
+            : $rawValueRef;
+        $cmpPlaceholder = $valueColumn === 'value_string'
+            ? self::stringParamPlaceholder($driverName)
+            : '?';
         $existsBase = sprintf(
             'SELECT 1 FROM %s AS %s WHERE %s.%s = e.%s AND %s.%s = ? AND %s.%s = ? AND %s.%s = ?',
             $qFieldIndex,
@@ -419,7 +436,7 @@ final class SqlEntityQueryPlanner
             }
 
             return [
-                sprintf('EXISTS (%s AND %s.%s = ?)', $existsBase, $alias, $qValueCol),
+                sprintf('EXISTS (%s AND %s = %s)', $existsBase, $cmpValueRef, $cmpPlaceholder),
                 [...$baseParams, $bound],
             ];
         }
@@ -443,7 +460,7 @@ final class SqlEntityQueryPlanner
             }
 
             return [
-                sprintf('NOT EXISTS (%s AND %s.%s = ?)', $existsBase, $alias, $qValueCol),
+                sprintf('NOT EXISTS (%s AND %s = %s)', $existsBase, $cmpValueRef, $cmpPlaceholder),
                 [...$baseParams, $bound],
             ];
         }
@@ -459,7 +476,7 @@ final class SqlEntityQueryPlanner
                 }
 
                 return [
-                    sprintf('EXISTS (%s AND %s.%s %s ?)', $existsBase, $alias, $qValueCol, $operator),
+                    sprintf('EXISTS (%s AND %s %s %s)', $existsBase, $cmpValueRef, $operator, $cmpPlaceholder),
                     [...$baseParams, $operand],
                 ];
             }
@@ -519,12 +536,11 @@ final class SqlEntityQueryPlanner
                 return [sprintf('NOT EXISTS (%s)', $existsBase), $baseParams];
             }
 
-            $placeholders = implode(', ', array_fill(0, count($typedValues), '?'));
+            $placeholders = implode(', ', array_fill(0, count($typedValues), $cmpPlaceholder));
             $existsInSql = sprintf(
-                'EXISTS (%s AND %s.%s IN (%s))',
+                'EXISTS (%s AND %s IN (%s))',
                 $existsBase,
-                $alias,
-                $qValueCol,
+                $cmpValueRef,
                 $placeholders,
             );
             $existsInParams = [...$baseParams, ...$typedValues];
@@ -665,6 +681,20 @@ final class SqlEntityQueryPlanner
         return $driverName === 'mysql'
             ? '`' . $identifier . '`'
             : '"' . $identifier . '"';
+    }
+
+    private static function stringComparisonExpr(string $columnRef, string $driverName): string
+    {
+        return match ($driverName) {
+            'mysql' => sprintf('CAST(%s AS BINARY)', $columnRef),
+            'pgsql' => sprintf('%s COLLATE "C"', $columnRef),
+            default => $columnRef,
+        };
+    }
+
+    private static function stringParamPlaceholder(string $driverName): string
+    {
+        return $driverName === 'mysql' ? 'CAST(? AS BINARY)' : '?';
     }
 
     private static function isAscii(string $value): bool
