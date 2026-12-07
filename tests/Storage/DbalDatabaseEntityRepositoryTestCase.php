@@ -414,4 +414,115 @@ abstract class DbalDatabaseEntityRepositoryTestCase extends DatabaseEntityReposi
         );
         self::assertSame(['ent_upper_a', 'ent_upper_b', 'ent_lower_a', 'ent_lower_b'], $ascIds);
     }
+
+    public function testContainsFilteringMaintainsDiacriticAndWildcardParity(): void
+    {
+        [$indexedRepo] = $this->createIndexedShowcaseRepository(indexed: true);
+        [$plainRepo] = $this->createIndexedShowcaseRepository(indexed: false, tablePrefix: 'plain_');
+
+        $fixtures = [
+            ['id' => 'ent_cafe_ascii_lower', 'title' => 'Cafe Menu', 'slug' => 'cafe-lower', 'actor' => 'usr_cafe_team'],
+            ['id' => 'ent_cafe_ascii_upper', 'title' => 'CAFE SPECIALS', 'slug' => 'cafe-upper', 'actor' => 'usr_CAFE_admin'],
+            ['id' => 'ent_cafe_diacritic_lower', 'title' => 'Café Menu', 'slug' => 'cafe-diacritic-lower', 'actor' => 'usr_café_owner'],
+            ['id' => 'ent_cafe_diacritic_upper', 'title' => 'CAFÉ SPECIALS', 'slug' => 'cafe-diacritic-upper', 'actor' => 'usr_CAFÉ_owner'],
+            ['id' => 'ent_wildcard_literal', 'title' => '100%_safe!a', 'slug' => 'wildcard-literal', 'actor' => 'usr_100%_a!b'],
+            ['id' => 'ent_wildcard_noise', 'title' => '100X_safe!a', 'slug' => 'wildcard-noise', 'actor' => 'usr_100X_a!b'],
+        ];
+
+        foreach ([$indexedRepo, $plainRepo] as $repo) {
+            foreach ($fixtures as $fixture) {
+                $repo->create(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fields: [
+                        'title' => $fixture['title'],
+                        'slug' => $fixture['slug'],
+                        'summary' => 'shared',
+                    ],
+                    actorId: $fixture['actor'],
+                    actorType: ActorType::Human,
+                    state: WorkflowState::Published,
+                    id: $fixture['id'],
+                );
+            }
+        }
+
+        $cases = [
+            // Indexed field: ASCII contains must be case-insensitive without matching accented characters ('Café'/'CAFÉ')
+            [
+                'label' => 'indexed title contains lowercase cafe',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'cafe']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'cafe']]),
+                'expectedIds' => ['ent_cafe_ascii_lower', 'ent_cafe_ascii_upper'],
+            ],
+            [
+                'label' => 'indexed title contains uppercase CAFE',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'CAFE']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'CAFE']]),
+                'expectedIds' => ['ent_cafe_ascii_lower', 'ent_cafe_ascii_upper'],
+            ],
+            // Base column: ASCII contains must also exclude diacritic rows on MariaDB/MySQL collations
+            // (fallbackQuery adds non-indexed summary filter to force PHP mb_stripos() path for parity)
+            [
+                'label' => 'base createdBy contains lowercase cafe',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => 'cafe']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => 'cafe'], 'summary' => 'shared']),
+                'expectedIds' => ['ent_cafe_ascii_lower', 'ent_cafe_ascii_upper'],
+            ],
+            [
+                'label' => 'base createdBy contains uppercase CAFE',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => 'CAFE']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => 'CAFE'], 'summary' => 'shared']),
+                'expectedIds' => ['ent_cafe_ascii_lower', 'ent_cafe_ascii_upper'],
+            ],
+            // Escaped LIKE wildcards (%, _, !) remain literal under binary LIKE on MariaDB/MySQL
+            [
+                'label' => 'indexed title contains escaped wildcards',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => '100%_SAFE!A']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => '100%_SAFE!A']]),
+                'expectedIds' => ['ent_wildcard_literal'],
+            ],
+            [
+                'label' => 'base createdBy contains escaped wildcards',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => '100%_A!B']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['createdBy' => ['contains' => '100%_A!B'], 'summary' => 'shared']),
+                'expectedIds' => ['ent_wildcard_literal'],
+            ],
+            // Non-ASCII contains falls back to PHP mb_stripos() and matches both 'Café' and 'CAFÉ'
+            [
+                'label' => 'indexed title contains non-ASCII café',
+                'indexedQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'café']]),
+                'fallbackQuery' => new EntityQuery('content', 'article', filters: ['title' => ['contains' => 'café']]),
+                'expectedIds' => ['ent_cafe_diacritic_lower', 'ent_cafe_diacritic_upper'],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $indexedPage = $indexedRepo->list($case['indexedQuery']);
+            $fallbackPage = $plainRepo->list($case['fallbackQuery']);
+            $indexedIds = array_map(static fn($r): string => $r->id, $indexedPage->items);
+            $fallbackIds = array_map(static fn($r): string => $r->id, $fallbackPage->items);
+
+            self::assertSame(
+                count($case['expectedIds']),
+                $indexedPage->total,
+                sprintf('Unexpected indexed total for "%s"', $case['label']),
+            );
+            self::assertSame(
+                $case['expectedIds'],
+                $indexedIds,
+                sprintf('Unexpected indexed IDs for "%s"', $case['label']),
+            );
+            self::assertSame(
+                $fallbackPage->total,
+                $indexedPage->total,
+                sprintf('Indexed vs PHP fallback total mismatch for "%s"', $case['label']),
+            );
+            self::assertSame(
+                $fallbackIds,
+                $indexedIds,
+                sprintf('Indexed vs PHP fallback IDs mismatch for "%s"', $case['label']),
+            );
+        }
+    }
 }

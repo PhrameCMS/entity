@@ -229,6 +229,49 @@ final class SqlEntityQueryPlannerTest extends TestCase
         self::assertStringContainsString('AND 1 = 0', $badRangePlan->countSql);
     }
 
+    public function testPlansContainsPredicatesAcrossSqlitePgsqlAndMysql(): void
+    {
+        $storages = [
+            'title' => new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'createdBy' => ['contains' => 'Cafe_1!%'],
+                'title' => ['contains' => 'CAFE'],
+            ],
+        );
+
+        $expectedParams = [
+            'content', 'article',
+            '%cafe!_1!!!%%',
+            'content', 'article', 'title', '%cafe%',
+        ];
+
+        $sqlitePlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'sqlite', $storages);
+        self::assertNotNull($sqlitePlan);
+        self::assertStringContainsString("LOWER(e.\"created_by\") LIKE ? ESCAPE '!'", $sqlitePlan->countSql);
+        self::assertStringContainsString("LOWER(f0.\"value_string\") LIKE ? ESCAPE '!'", $sqlitePlan->countSql);
+        self::assertStringNotContainsString('AS BINARY', $sqlitePlan->countSql);
+        self::assertSame($expectedParams, $sqlitePlan->countParams);
+
+        $pgPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'pgsql', $storages);
+        self::assertNotNull($pgPlan);
+        self::assertStringContainsString("LOWER(e.\"created_by\") LIKE ? ESCAPE '!'", $pgPlan->countSql);
+        self::assertStringContainsString("LOWER(f0.\"value_string\") LIKE ? ESCAPE '!'", $pgPlan->countSql);
+        self::assertStringNotContainsString('AS BINARY', $pgPlan->countSql);
+        self::assertSame($expectedParams, $pgPlan->countParams);
+
+        // MySQL/MariaDB wraps LOWER(...) and parameter in CAST(... AS BINARY) to preserve diacritic sensitivity
+        $mysqlPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'mysql', $storages);
+        self::assertNotNull($mysqlPlan);
+        self::assertStringContainsString("CAST(LOWER(e.`created_by`) AS BINARY) LIKE CAST(? AS BINARY) ESCAPE '!'", $mysqlPlan->countSql);
+        self::assertStringContainsString("CAST(LOWER(f0.`value_string`) AS BINARY) LIKE CAST(? AS BINARY) ESCAPE '!'", $mysqlPlan->countSql);
+        self::assertSame($expectedParams, $mysqlPlan->countParams);
+    }
+
     public function testReturnsNullForNonIndexedMixedMultiValueSortOrNonAsciiContains(): void
     {
         $storages = [
