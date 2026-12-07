@@ -90,9 +90,13 @@ final class EntityModuleIntegrationTest extends TestCase
         $expectedOperations = [
             'entity.schema',
             'entity_type.create',
+            'entity_type.delete',
             'bundle.create',
+            'bundle.delete',
             'field_storage.create',
+            'field_storage.delete',
             'field_instance.attach',
+            'field_instance.detach',
             'schema.apply',
             'entity.list',
             'entity.get',

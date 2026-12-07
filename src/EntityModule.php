@@ -40,6 +40,7 @@ use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
 use PhrameCms\Entity\Operation\BundleCreateOperation;
+use PhrameCms\Entity\Operation\BundleDeleteOperation;
 use PhrameCms\Entity\Operation\EntityBatchCreateOperation;
 use PhrameCms\Entity\Operation\EntityCreateOperation;
 use PhrameCms\Entity\Operation\EntityDeleteOperation;
@@ -51,10 +52,13 @@ use PhrameCms\Entity\Operation\EntityRevisionsOperation;
 use PhrameCms\Entity\Operation\EntitySchemaOperation;
 use PhrameCms\Entity\Operation\EntityTransitionOperation;
 use PhrameCms\Entity\Operation\EntityTypeCreateOperation;
+use PhrameCms\Entity\Operation\EntityTypeDeleteOperation;
 use PhrameCms\Entity\Operation\EntityUpdateOperation;
 use PhrameCms\Entity\Operation\EntityUpsertOperation;
 use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
+use PhrameCms\Entity\Operation\FieldInstanceDetachOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Operation\FieldStorageDeleteOperation;
 use PhrameCms\Entity\Operation\SchemaApplyOperation;
 use PhrameCms\Entity\Schema\BundleSchemaCompiler;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
@@ -304,9 +308,26 @@ final class EntityModule implements ModuleInterface
         );
 
         $builder->singleton(
+            EntityTypeDeleteOperation::class,
+            static fn(ContainerInterface $container): EntityTypeDeleteOperation => new EntityTypeDeleteOperation(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
             BundleCreateOperation::class,
             static fn(ContainerInterface $container): BundleCreateOperation => new BundleCreateOperation(
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            BundleDeleteOperation::class,
+            static fn(ContainerInterface $container): BundleDeleteOperation => new BundleDeleteOperation(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                repository: self::resolveTyped($container, EntityRepositoryInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
@@ -321,10 +342,28 @@ final class EntityModule implements ModuleInterface
         );
 
         $builder->singleton(
+            FieldStorageDeleteOperation::class,
+            static fn(ContainerInterface $container): FieldStorageDeleteOperation => new FieldStorageDeleteOperation(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
             FieldInstanceAttachOperation::class,
             static fn(ContainerInterface $container): FieldInstanceAttachOperation => new FieldInstanceAttachOperation(
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
                 fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+            ),
+            [OperationRegistry::OPERATION_TAG],
+        );
+
+        $builder->singleton(
+            FieldInstanceDetachOperation::class,
+            static fn(ContainerInterface $container): FieldInstanceDetachOperation => new FieldInstanceDetachOperation(
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                repository: self::resolveTyped($container, EntityRepositoryInterface::class),
+                schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
