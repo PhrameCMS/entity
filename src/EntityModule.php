@@ -21,6 +21,7 @@ use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\EntityUrlProviderInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
@@ -69,6 +70,7 @@ use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Storage\DatabaseEntityFieldIndex;
 use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Url\EntityUrlResolver;
 use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -150,6 +152,30 @@ final class EntityModule implements ModuleInterface
             },
         );
         $builder->alias(FieldTypeRegistryInterface::class, FieldTypeRegistry::class);
+
+        $builder->singleton(
+            EntityUrlResolver::class,
+            static function (ContainerInterface $container): EntityUrlResolver {
+                $providers = [];
+
+                if ($container instanceof TaggedContainerInterface) {
+                    foreach ($container->tagged(EntityUrlProviderInterface::SERVICE_TAG) as $provider) {
+                        if (!$provider instanceof EntityUrlProviderInterface) {
+                            throw new EntityException(sprintf(
+                                'Service tagged "%s" must implement %s, got %s.',
+                                EntityUrlProviderInterface::SERVICE_TAG,
+                                EntityUrlProviderInterface::class,
+                                get_debug_type($provider),
+                            ));
+                        }
+
+                        $providers[] = $provider;
+                    }
+                }
+
+                return new EntityUrlResolver($providers);
+            },
+        );
 
         $configSchemaClasses = [
             EntityTypeConfigSchemaProvider::class,

@@ -29,6 +29,26 @@ enum WorkflowState: string
         return in_array($target, $this->allowedTransitions(), true);
     }
 
+    public function label(): string
+    {
+        return match ($this) {
+            self::Draft => 'Draft',
+            self::InReview => 'In Review',
+            self::Published => 'Published',
+            self::Archived => 'Archived',
+        };
+    }
+
+    public function transitionVerb(): string
+    {
+        return match ($this) {
+            self::Published => 'Publish',
+            self::InReview => 'Submit for Review',
+            self::Draft => 'Move to Draft',
+            self::Archived => 'Archive',
+        };
+    }
+
     /**
      * @return list<string>
      */
