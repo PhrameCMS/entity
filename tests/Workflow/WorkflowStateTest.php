@@ -24,6 +24,48 @@ final class WorkflowStateTest extends TestCase
         self::assertSame(WorkflowState::Published, WorkflowState::from('published'));
     }
 
+    #[DataProvider('displayLabelsProvider')]
+    public function testLabelReturnsExpectedDisplayText(WorkflowState $state, string $expectedLabel): void
+    {
+        self::assertSame($expectedLabel, $state->label());
+    }
+
+    /**
+     * @return iterable<string, array{WorkflowState, string}>
+     */
+    public static function displayLabelsProvider(): iterable
+    {
+        yield 'draft' => [WorkflowState::Draft, 'Draft'];
+        yield 'in_review' => [WorkflowState::InReview, 'In Review'];
+        yield 'published' => [WorkflowState::Published, 'Published'];
+        yield 'archived' => [WorkflowState::Archived, 'Archived'];
+    }
+
+    #[DataProvider('transitionVerbsProvider')]
+    public function testTransitionVerbReturnsExpectedActionText(WorkflowState $state, string $expectedVerb): void
+    {
+        self::assertSame($expectedVerb, $state->transitionVerb());
+    }
+
+    /**
+     * @return iterable<string, array{WorkflowState, string}>
+     */
+    public static function transitionVerbsProvider(): iterable
+    {
+        yield 'published' => [WorkflowState::Published, 'Publish'];
+        yield 'in_review' => [WorkflowState::InReview, 'Submit for Review'];
+        yield 'draft' => [WorkflowState::Draft, 'Move to Draft'];
+        yield 'archived' => [WorkflowState::Archived, 'Archive'];
+    }
+
+    public function testAllEnumCasesHaveNonEmptyLabelsAndTransitionVerbs(): void
+    {
+        foreach (WorkflowState::cases() as $state) {
+            self::assertNotSame('', trim($state->label()));
+            self::assertNotSame('', trim($state->transitionVerb()));
+        }
+    }
+
     #[DataProvider('transitionMatrixProvider')]
     public function testWorkflowTransitionMatrix(WorkflowState $from, WorkflowState $to, bool $expected): void
     {
