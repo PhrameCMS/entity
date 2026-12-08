@@ -442,6 +442,220 @@ final class SchemaApplyOperationTest extends TestCase
         self::assertSame(-15, $preservedInstance->weight);
     }
 
+    public function testWeightCreateAtomicReorderDryRunDiffAndOmissionPreservation(): void
+    {
+        [$kernel, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+
+        $registry = $kernel->container()->get(EntitySchemaRegistryInterface::class);
+        self::assertInstanceOf(EntitySchemaRegistryInterface::class, $registry);
+        $compiler = $kernel->container()->get(BundleSchemaCompilerInterface::class);
+        self::assertInstanceOf(BundleSchemaCompilerInterface::class, $compiler);
+
+        // 1. Create instances with explicit negative/positive weights and one omitting weight (defaults to 0).
+        $initial = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'title',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Title', 'weight' => 10],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'summary',
+                        'type' => 'text',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Summary'],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'eyebrow',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Eyebrow', 'weight' => -5],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'weight-init'),
+        ));
+
+        self::assertTrue($initial->data['changed']);
+        self::assertCount(1, $configManager->snapshots());
+        self::assertCount(1, $configEvents->events);
+
+        self::assertSame(-5, $registry->getFieldInstance('content', 'article', 'eyebrow')?->weight);
+        self::assertSame(0, $registry->getFieldInstance('content', 'article', 'summary')?->weight);
+        self::assertSame(10, $registry->getFieldInstance('content', 'article', 'title')?->weight);
+
+        self::assertSame(
+            ['eyebrow', 'summary', 'title'],
+            array_map(
+                static fn(FieldInstanceDefinition $inst): string => $inst->fieldName,
+                $registry->listFieldInstances('content', 'article'),
+            ),
+        );
+        self::assertSame(
+            ['eyebrow', 'summary', 'title'],
+            array_keys(self::requireMap($compiler->compile('content', 'article')['properties'])),
+        );
+
+        // 2. Dry-run atomic reorder: explicitly reset eyebrow to 0, move title to -20, move summary to 20.
+        $reorderInput = [
+            'fields' => [
+                [
+                    'entity_type' => 'content',
+                    'name' => 'title',
+                    'type' => 'string',
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Title', 'weight' => -20],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'eyebrow',
+                    'type' => 'string',
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Eyebrow', 'weight' => 0],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'summary',
+                    'type' => 'text',
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Summary', 'weight' => 20],
+                    ],
+                ],
+            ],
+        ];
+
+        $dryRun = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $reorderInput,
+            context: new ExecutionContext($actor, 'weight-dry-run', dryRun: true),
+        ));
+
+        self::assertTrue($dryRun->dryRun);
+        self::assertTrue($dryRun->data['changed']);
+        self::assertNull($dryRun->data['snapshot_id']);
+
+        $drySummary = self::requireMap($dryRun->data['summary']);
+        self::assertSame([], $drySummary['created']);
+        self::assertSame([
+            'field.instance.content.article.eyebrow',
+            'field.instance.content.article.summary',
+            'field.instance.content.article.title',
+        ], $drySummary['updated']);
+        self::assertSame([
+            'field.storage.content.eyebrow',
+            'field.storage.content.summary',
+            'field.storage.content.title',
+        ], $drySummary['unchanged']);
+
+        $dryDiff = self::requireMap($dryRun->data['diff']);
+        self::assertSame([], $dryDiff['added']);
+        self::assertSame([], $dryDiff['removed']);
+        $modified = self::requireList($dryDiff['modified']);
+        self::assertCount(3, $modified);
+
+        $modifiedByName = [];
+        foreach ($modified as $entry) {
+            $entryMap = self::requireMap($entry);
+            self::assertIsString($entryMap['name']);
+            $modifiedByName[$entryMap['name']] = $entryMap;
+        }
+
+        self::assertSame(-5, self::requireMap($modifiedByName['field.instance.content.article.eyebrow']['before'])['weight']);
+        self::assertSame(0, self::requireMap($modifiedByName['field.instance.content.article.eyebrow']['after'])['weight']);
+        self::assertSame(0, self::requireMap($modifiedByName['field.instance.content.article.summary']['before'])['weight']);
+        self::assertSame(20, self::requireMap($modifiedByName['field.instance.content.article.summary']['after'])['weight']);
+        self::assertSame(10, self::requireMap($modifiedByName['field.instance.content.article.title']['before'])['weight']);
+        self::assertSame(-20, self::requireMap($modifiedByName['field.instance.content.article.title']['after'])['weight']);
+
+        // Dry-run must leave stored weights, snapshot count, and events untouched.
+        self::assertSame(-5, $registry->getFieldInstance('content', 'article', 'eyebrow')->weight);
+        self::assertSame(0, $registry->getFieldInstance('content', 'article', 'summary')->weight);
+        self::assertSame(10, $registry->getFieldInstance('content', 'article', 'title')->weight);
+        self::assertCount(1, $configManager->snapshots());
+        self::assertCount(1, $configEvents->events);
+
+        // 3. Apply atomic reorder live -> single snapshot and single ConfigChangedEvent for all 3 instances.
+        $live = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $reorderInput,
+            context: new ExecutionContext($actor, 'weight-live'),
+        ));
+
+        self::assertFalse($live->dryRun);
+        self::assertTrue($live->data['changed']);
+        $reorderSnapshotId = $live->data['snapshot_id'];
+        self::assertIsString($reorderSnapshotId);
+        self::assertCount(2, $configManager->snapshots());
+        self::assertCount(2, $configEvents->events);
+
+        self::assertSame(-20, $registry->getFieldInstance('content', 'article', 'title')->weight);
+        self::assertSame(0, $registry->getFieldInstance('content', 'article', 'eyebrow')->weight);
+        self::assertSame(20, $registry->getFieldInstance('content', 'article', 'summary')->weight);
+
+        self::assertSame(
+            ['title', 'eyebrow', 'summary'],
+            array_map(
+                static fn(FieldInstanceDefinition $inst): string => $inst->fieldName,
+                $registry->listFieldInstances('content', 'article'),
+            ),
+        );
+        self::assertSame(
+            ['title', 'eyebrow', 'summary'],
+            array_keys(self::requireMap($compiler->compile('content', 'article')['properties'])),
+        );
+
+        // 4. Replaying the same weights is an idempotent no-op with zero new snapshots.
+        $replay = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: $reorderInput,
+            context: new ExecutionContext($actor, 'weight-replay'),
+        ));
+        self::assertFalse($replay->data['changed']);
+        self::assertNull($replay->data['snapshot_id']);
+        self::assertCount(2, $configManager->snapshots());
+
+        // 5. Updating another attribute while omitting weight preserves the existing non-zero weight.
+        $omitWeight = $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'title',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Headline'],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($actor, 'weight-omit'),
+        ));
+        self::assertTrue($omitWeight->data['changed']);
+        self::assertSame('Headline', $registry->getFieldInstance('content', 'article', 'title')->label);
+        self::assertSame(-20, $registry->getFieldInstance('content', 'article', 'title')->weight);
+
+        // 6. Rolling back the reorder snapshot restores exact pre-reorder weights atomically.
+        $configManager->rollback($reorderSnapshotId, 'architect');
+        self::assertSame(-5, $registry->getFieldInstance('content', 'article', 'eyebrow')->weight);
+        self::assertSame(0, $registry->getFieldInstance('content', 'article', 'summary')->weight);
+        self::assertSame(10, $registry->getFieldInstance('content', 'article', 'title')->weight);
+    }
+
     public function testDryRunPreviewsAccurateDiffWithoutWritingOrCreatingSnapshots(): void
     {
         [$kernel, $bus, $configManager, , $configEvents] = $this->bootEnvironment();
@@ -1064,6 +1278,7 @@ final class SchemaApplyOperationTest extends TestCase
             'invalid default_state' => ['bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'A', 'default_state' => 'bogus']]],
             'non-int cardinality' => ['fields' => [['entity_type' => 'content', 'name' => 'title', 'type' => 'string', 'cardinality' => 'many']]],
             'non-list instances' => ['fields' => [['entity_type' => 'content', 'name' => 'title', 'type' => 'string', 'instances' => ['bundle' => 'article']]]],
+            'non-int instance weight' => ['fields' => [['entity_type' => 'content', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'Title', 'weight' => '10']]]]],
         ];
 
         foreach ($badDirectInputs as $label => $badInput) {
