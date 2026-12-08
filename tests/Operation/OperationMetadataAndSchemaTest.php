@@ -300,6 +300,15 @@ final class OperationMetadataAndSchemaTest extends TestCase
         self::assertStringContainsString('email', $schemaApplyTypeDescription);
         self::assertStringContainsString('color', $schemaApplyTypeDescription);
 
+        self::assertIsArray($schemaApplyProps['fields']['items']['properties']['instances']);
+        self::assertIsArray($schemaApplyProps['fields']['items']['properties']['instances']['items']);
+        self::assertIsArray($schemaApplyProps['fields']['items']['properties']['instances']['items']['properties']);
+        $schemaApplyInstanceWeight = $schemaApplyProps['fields']['items']['properties']['instances']['items']['properties']['weight'] ?? null;
+        self::assertIsArray($schemaApplyInstanceWeight);
+        self::assertSame('integer', $schemaApplyInstanceWeight['type'] ?? null);
+        self::assertIsString($schemaApplyInstanceWeight['description'] ?? null);
+        self::assertNotSame('', trim($schemaApplyInstanceWeight['description']));
+
         // entity.update, entity.delete, and entity.transition keep entity_type and bundle optional with machine-name pattern.
         $expectedRequired = [
             'entity.update' => ['id', 'fields'],
@@ -559,6 +568,10 @@ final class OperationMetadataAndSchemaTest extends TestCase
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'Bad', 'label' => 'T']]]]]],
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'extra' => 1]]]]]],
             ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'constraints' => ['unique' => 'yes']]]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'weight' => '10']]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'weight' => 1.5]]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'weight' => null]]]]]],
+            ['schema.apply', ['fields' => [['entity_type' => 'node', 'name' => 'title', 'type' => 'string', 'instances' => [['bundle' => 'article', 'label' => 'T', 'weight' => true]]]]]],
 
             // entity.list
             ['entity.list', ['bundle' => 'article']],

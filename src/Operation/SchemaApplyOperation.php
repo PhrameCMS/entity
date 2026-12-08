@@ -189,6 +189,10 @@ final readonly class SchemaApplyOperation implements OperationInterface
                                                 'type' => 'boolean',
                                                 'description' => 'Whether this field is exposed in public API schemas and responses (default: true).',
                                             ],
+                                            'weight' => [
+                                                'type' => 'integer',
+                                                'description' => 'Optional display ordering weight for forms and compiled schemas (lower weights appear first; default: 0 on new instances, preserved if omitted when updating).',
+                                            ],
                                         ],
                                         'additionalProperties' => false,
                                     ],
@@ -381,7 +385,8 @@ final readonly class SchemaApplyOperation implements OperationInterface
                 $apiVisible = array_key_exists('api_visible', $instanceItem)
                     ? EntityOperationSchemas::requireBool($instanceItem, 'api_visible')
                     : ($existingInstance !== null ? $existingInstance->apiVisible : true);
-                $weight = $existingInstance !== null ? $existingInstance->weight : 0;
+                $requestedWeight = EntityOperationSchemas::optionalPresentInt($instanceItem, 'weight');
+                $weight = $requestedWeight ?? ($existingInstance !== null ? $existingInstance->weight : 0);
 
                 $fieldInstances[] = new FieldInstanceDefinition(
                     entityType: $entityType,
