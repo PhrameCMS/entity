@@ -42,6 +42,7 @@ use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
 use PhrameCms\Entity\Workflow\WorkflowState;
+use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PHPUnit\Framework\TestCase;
 
 final class EntityOperationsEdgeCasesTest extends TestCase
@@ -58,6 +59,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $this->kernel->boot();
 

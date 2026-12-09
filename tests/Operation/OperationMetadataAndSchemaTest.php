@@ -28,6 +28,7 @@ use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
+use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PHPUnit\Framework\TestCase;
 
 final class OperationMetadataAndSchemaTest extends TestCase
@@ -46,6 +47,7 @@ final class OperationMetadataAndSchemaTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 

@@ -49,6 +49,7 @@ use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 use PhrameCms\Entity\Workflow\WorkflowState;
+use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
@@ -66,6 +67,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             $entityModule,
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
@@ -263,6 +265,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new ConfigModule(),
             new EntityModule(),
             $auditModule,
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
@@ -603,6 +606,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
@@ -766,6 +770,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
@@ -1018,6 +1023,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new ConfigModule(),
             new EntityModule(),
             $subscriberModule,
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
@@ -1205,6 +1211,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new DatabaseModule('memory'),
             new ConfigModule(),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 

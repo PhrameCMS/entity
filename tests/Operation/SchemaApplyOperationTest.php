@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhrameCms\Entity\Tests\Operation;
 
 use DateTimeZone;
+use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PHPUnit\Framework\TestCase;
 use PhrameCms\Config\ConfigDiffer;
 use PhrameCms\Config\ConfigManager;
@@ -1889,6 +1890,8 @@ final class SchemaApplyOperationTest extends TestCase
 
                 public function boot(ContainerInterface $container): void {}
             };
+        } else {
+            $modules[] = new AllowAllPolicyTestModule();
         }
 
         $kernel = new Kernel($modules);
