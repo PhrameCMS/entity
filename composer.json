@@ -5,9 +5,9 @@
     "license": "MIT",
     "require": {
         "php": "^8.5",
-        "phramecms/config": "^0.1",
-        "phramecms/core": "^0.1",
-        "phramecms/database": "^0.1"
+        "phramecms/config": "^0.2",
+        "phramecms/core": "^0.2",
+        "phramecms/database": "^0.2"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
@@ -28,7 +28,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.1.x-dev"
+            "dev-main": "0.2.x-dev"
         }
     },
     "config": {
