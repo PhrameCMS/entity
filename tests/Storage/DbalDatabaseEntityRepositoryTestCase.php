@@ -26,6 +26,7 @@ use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PhrameCms\Entity\Workflow\WorkflowState;
 
 abstract class DbalDatabaseEntityRepositoryTestCase extends DatabaseEntityRepositoryTestCase
@@ -212,6 +213,7 @@ abstract class DbalDatabaseEntityRepositoryTestCase extends DatabaseEntityReposi
                 snapshotStore: new InMemorySnapshotStore(),
             ),
             new EntityModule(),
+            new AllowAllPolicyTestModule(),
         ]);
         $kernel->boot();
 
