@@ -99,6 +99,10 @@ final readonly class EntityTransitionOperation implements OperationInterface
             throw new EntityException(sprintf('Invalid state "%s".', $stateRaw));
         }
 
+        if ($expectedEntityType !== null && $expectedBundle !== null) {
+            $this->assertTransitionAllowed($expectedEntityType, $expectedBundle, $targetState, $input, $context);
+        }
+
         $existing = $this->repository->findById($id);
         if ($existing === null) {
             throw EntityNotFoundException::forId($id, $expectedEntityType);
@@ -106,22 +110,9 @@ final readonly class EntityTransitionOperation implements OperationInterface
 
         EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
-        $action = $targetState === WorkflowState::Published ? 'publish' : 'update';
-        $permission = sprintf('entity.%s.%s.%s', $existing->entityType, $existing->bundle, $action);
-
-        $this->policyEnforcer->assertAllowed(
-            actor: $context->actor,
-            operation: $this->metadata()->name,
-            requiredPermissions: [$permission],
-            context: [
-                'input' => $input,
-                'dryRun' => $context->dryRun,
-                'correlationId' => $context->correlationId,
-                'entity_type' => $existing->entityType,
-                'bundle' => $existing->bundle,
-                'target_state' => $targetState->value,
-            ],
-        );
+        if ($expectedEntityType === null || $expectedBundle === null) {
+            $this->assertTransitionAllowed($existing->entityType, $existing->bundle, $targetState, $input, $context);
+        }
 
         if (!$existing->state->canTransitionTo($targetState)) {
             throw InvalidWorkflowTransitionException::between($existing->state, $targetState);
@@ -198,6 +189,34 @@ final readonly class EntityTransitionOperation implements OperationInterface
             target: $transitioned->id,
             beforeHash: $beforeHash,
             afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     */
+    private function assertTransitionAllowed(
+        string $entityType,
+        string $bundle,
+        WorkflowState $targetState,
+        array $input,
+        ExecutionContext $context,
+    ): void {
+        $action = $targetState === WorkflowState::Published ? 'publish' : 'update';
+        $permission = sprintf('entity.%s.%s.%s', $entityType, $bundle, $action);
+
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $entityType,
+                'bundle' => $bundle,
+                'target_state' => $targetState->value,
+            ],
         );
     }
 }

@@ -82,6 +82,10 @@ final readonly class EntityDeleteOperation implements OperationInterface
         $expectedBundle = EntityOperationSchemas::optionalPresentString($input, 'bundle');
         $force = EntityOperationSchemas::optionalBool($input, 'force', false);
 
+        if ($expectedEntityType !== null && $expectedBundle !== null) {
+            $this->assertDeleteAllowed($expectedEntityType, $expectedBundle, $input, $context);
+        }
+
         $existing = $this->repository->findById($id);
         if ($existing === null) {
             throw EntityNotFoundException::forId($id, $expectedEntityType);
@@ -89,19 +93,9 @@ final readonly class EntityDeleteOperation implements OperationInterface
 
         EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
-        $permission = sprintf('entity.%s.%s.delete', $existing->entityType, $existing->bundle);
-        $this->policyEnforcer->assertAllowed(
-            actor: $context->actor,
-            operation: $this->metadata()->name,
-            requiredPermissions: [$permission],
-            context: [
-                'input' => $input,
-                'dryRun' => $context->dryRun,
-                'correlationId' => $context->correlationId,
-                'entity_type' => $existing->entityType,
-                'bundle' => $existing->bundle,
-            ],
-        );
+        if ($expectedEntityType === null || $expectedBundle === null) {
+            $this->assertDeleteAllowed($existing->entityType, $existing->bundle, $input, $context);
+        }
 
         $referenceCount = $this->referenceIndex->countReferencing($id);
         if ($referenceCount > 0 && !$force) {
@@ -134,6 +128,30 @@ final readonly class EntityDeleteOperation implements OperationInterface
             target: $id,
             beforeHash: EntityOperationSchemas::hashArray($before),
             afterHash: null,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     */
+    private function assertDeleteAllowed(
+        string $entityType,
+        string $bundle,
+        array $input,
+        ExecutionContext $context,
+    ): void {
+        $permission = sprintf('entity.%s.%s.delete', $entityType, $bundle);
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $entityType,
+                'bundle' => $bundle,
+            ],
         );
     }
 }
