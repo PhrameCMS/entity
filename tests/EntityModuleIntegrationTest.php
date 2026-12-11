@@ -862,6 +862,7 @@ final class EntityModuleIntegrationTest extends TestCase
 
         $refsLimited = $bus->execute(new OperationRequest('entity.references', ['id' => 'topic_php', 'limit' => 1], new ExecutionContext($actor, 'r-24')));
         self::assertSame(2, $refsLimited->data['count']);
+        self::assertSame(0, $refsLimited->data['redacted_count']);
         self::assertCount(1, self::requireMap($refsLimited->data['references']));
 
         // 4. entity.delete in dryRun: true MUST block with EntityReferencedException carrying count & displayLabels!
