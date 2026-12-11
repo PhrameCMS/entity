@@ -1090,6 +1090,163 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertFalse($storage->exists('field.storage.content.contact_email'));
     }
 
+    public function testIndexedStringMappedFieldsEnforceVarchar255MaxLengthInvariant(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $registry = new ConfigEntitySchemaRegistry($configManager);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+        $registry->saveBundle(new BundleDefinition('content', 'page', 'Page'));
+
+        // 1. Indexed url, slug, and email without maxLength are rejected fail-fast.
+        foreach (['url', 'slug', 'email'] as $type) {
+            $name = 'unbounded_' . $type;
+            try {
+                $registry->saveFieldStorage(new FieldStorageDefinition(
+                    entityType: 'content',
+                    name: $name,
+                    type: $type,
+                    settings: ['indexed' => true],
+                ));
+                self::fail(sprintf('Expected EntityException for unbounded indexed %s field.', $type));
+            } catch (EntityException $e) {
+                self::assertStringContainsString('maxLength', $e->getMessage());
+                self::assertStringContainsString('255', $e->getMessage());
+            }
+            self::assertFalse($storage->exists('field.storage.content.' . $name));
+        }
+
+        // 2. Indexed string, url, slug, and email with maxLength > 255 are rejected fail-fast.
+        foreach (['string', 'url', 'slug', 'email'] as $type) {
+            $name = 'over255_' . $type;
+            try {
+                $registry->saveFieldStorage(new FieldStorageDefinition(
+                    entityType: 'content',
+                    name: $name,
+                    type: $type,
+                    settings: ['indexed' => true, 'maxLength' => 256],
+                ));
+                self::fail(sprintf('Expected EntityException for indexed %s with maxLength=256.', $type));
+            } catch (EntityException $e) {
+                self::assertStringContainsString('256', $e->getMessage());
+                self::assertStringContainsString('255', $e->getMessage());
+            }
+            self::assertFalse($storage->exists('field.storage.content.' . $name));
+        }
+
+        // 3. Indexed string with omitted maxLength (defaults to 255) and url/slug/email with maxLength <= 255 succeed.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_string_default', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_string_255', 'string', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_slug_255', 'slug', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_url_255', 'url', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_email_255', 'email', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_color', 'color', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_datetime', 'datetime', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_views', 'integer', settings: ['indexed' => true]));
+
+        // 4. Unindexed fields may omit maxLength or exceed 255 freely.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_string_500', 'string', settings: ['indexed' => false, 'maxLength' => 500]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_url', 'url'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_email', 'email'));
+
+        // 5. FieldInstanceDefinition overrides exceeding 255 or clearing maxLength to null on indexed storages are rejected.
+        foreach (['idx_string_default', 'idx_slug_255', 'idx_url_255', 'idx_email_255'] as $fieldName) {
+            try {
+                $registry->saveFieldInstance(new FieldInstanceDefinition(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fieldName: $fieldName,
+                    label: 'Overbound',
+                    constraints: ['maxLength' => 256],
+                ));
+                self::fail(sprintf('Expected EntityException for instance maxLength=256 on indexed %s.', $fieldName));
+            } catch (EntityException $e) {
+                self::assertStringContainsString('256', $e->getMessage());
+            }
+            self::assertFalse($storage->exists('field.instance.content.article.' . $fieldName));
+        }
+
+        // Clearing storage maxLength with explicit null on instance for url/slug/email is also rejected.
+        foreach (['idx_slug_255', 'idx_url_255', 'idx_email_255'] as $fieldName) {
+            try {
+                $registry->saveFieldInstance(new FieldInstanceDefinition(
+                    entityType: 'content',
+                    bundle: 'article',
+                    fieldName: $fieldName,
+                    label: 'Unbounded Override',
+                    constraints: ['maxLength' => null],
+                ));
+                self::fail(sprintf('Expected EntityException for instance maxLength=null on indexed %s.', $fieldName));
+            } catch (EntityException $e) {
+                self::assertStringContainsString('maxLength', $e->getMessage());
+            }
+        }
+
+        // Valid <= 255 instance overrides succeed.
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_string_default', 'Title', constraints: ['maxLength' => 255]));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_url_255', 'URL', constraints: ['maxLength' => 200]));
+
+        // 6. Toggling an existing unindexed storage to indexed=true fails if an attached instance has maxLength > 255.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'later_indexed', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'later_indexed',
+            label: 'Long Summary',
+            constraints: ['maxLength' => 300],
+        ));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                entityType: 'content',
+                name: 'later_indexed',
+                type: 'string',
+                settings: ['indexed' => true],
+            ));
+            self::fail('Expected EntityException when enabling indexed=true while an attached instance has maxLength=300.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('300', $e->getMessage());
+            self::assertStringContainsString('content.article.later_indexed', $e->getMessage());
+        }
+        self::assertFalse($registry->getFieldStorage('content', 'later_indexed')?->isIndexed());
+
+        // 7. applySchemaBatch enforces the same invariant on dry-run and live for storages, incoming instances, and existing instances.
+        foreach ([true, false] as $dryRun) {
+            try {
+                $registry->applySchemaBatch(
+                    fieldStorages: [new FieldStorageDefinition('content', 'batch_bad_url', 'url', settings: ['indexed' => true])],
+                    dryRun: $dryRun,
+                );
+                self::fail('Expected EntityException in applySchemaBatch for unbounded indexed url.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('maxLength', $e->getMessage());
+            }
+
+            try {
+                $registry->applySchemaBatch(
+                    fieldInstances: [new FieldInstanceDefinition('content', 'page', 'idx_url_255', 'Bad Page URL', constraints: ['maxLength' => 300])],
+                    dryRun: $dryRun,
+                );
+                self::fail('Expected EntityException in applySchemaBatch for indexed instance maxLength=300.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('300', $e->getMessage());
+            }
+
+            try {
+                $registry->applySchemaBatch(
+                    fieldStorages: [new FieldStorageDefinition('content', 'later_indexed', 'string', settings: ['indexed' => true])],
+                    dryRun: $dryRun,
+                );
+                self::fail('Expected EntityException in applySchemaBatch when enabling indexed=true on storage with maxLength=300 instance.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('300', $e->getMessage());
+            }
+        }
+    }
+
     private function createConfigManager(ConfigStorageInterface $storage): ConfigManager
     {
         $clock = new SystemClock(new DateTimeZone('UTC'));

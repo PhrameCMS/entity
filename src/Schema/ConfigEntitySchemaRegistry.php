@@ -15,6 +15,7 @@ use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Field\Type\EmailFieldType;
+use PhrameCms\Entity\Field\Type\SlugFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
@@ -25,6 +26,16 @@ use PhrameCms\Entity\Workflow\WorkflowState;
 
 final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryInterface
 {
+    public const int MAX_INDEXED_STRING_LENGTH = 255;
+
+    /** @var list<string> */
+    public const array BOUNDED_INDEXED_STRING_TYPES = [
+        'string',
+        'slug',
+        'url',
+        'email',
+    ];
+
     /** @var list<string> */
     public const array UNIQUE_ELIGIBLE_FIELD_TYPES = [
         'slug',
@@ -82,6 +93,54 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                 implode(', ', self::UNIQUE_ELIGIBLE_FIELD_TYPES),
             ));
         }
+    }
+
+    /**
+     * Validates that an indexed string-mapped field storage or instance enforces a <= 255 maxLength bound
+     * matching phrame_entity_field_index.value_string (VARCHAR(255)).
+     *
+     * @param array<string, mixed> $compiledSchema
+     *
+     * @throws EntityException
+     */
+    public static function assertIndexedStringLengthSupported(
+        FieldStorageDefinition $storage,
+        array $compiledSchema,
+        ?FieldInstanceDefinition $instance = null,
+    ): void {
+        if (
+            !$storage->isIndexed()
+            || !in_array($storage->type, self::BOUNDED_INDEXED_STRING_TYPES, true)
+        ) {
+            return;
+        }
+
+        $maxLength = $compiledSchema['maxLength'] ?? null;
+        if (is_int($maxLength) && $maxLength <= self::MAX_INDEXED_STRING_LENGTH) {
+            return;
+        }
+
+        $target = $instance !== null
+            ? sprintf('field instance "%s.%s.%s"', $instance->entityType, $instance->bundle, $instance->fieldName)
+            : sprintf('field storage "%s.%s"', $storage->entityType, $storage->name);
+
+        if (!is_int($maxLength)) {
+            throw new EntityException(sprintf(
+                'Indexed %s of type "%s" requires an explicit "maxLength" <= %d to fit in the VARCHAR(%d) field index.',
+                $target,
+                $storage->type,
+                self::MAX_INDEXED_STRING_LENGTH,
+                self::MAX_INDEXED_STRING_LENGTH,
+            ));
+        }
+
+        throw new EntityException(sprintf(
+            'Indexed %s of type "%s" has "maxLength" %d, which exceeds the maximum indexed length of %d.',
+            $target,
+            $storage->type,
+            $maxLength,
+            self::MAX_INDEXED_STRING_LENGTH,
+        ));
     }
 
     /**
@@ -359,6 +418,13 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         $fieldType = $this->fieldTypeRegistry->get($definition->type);
         self::validateStorageSettings($fieldType, $definition);
 
+        if ($existing !== null && $definition->isIndexed()) {
+            foreach ($this->findAttachedInstances($definition->entityType, $definition->name) as $attachedInstance) {
+                $instanceSchema = $fieldType->jsonSchema($definition, $attachedInstance);
+                self::assertIndexedStringLengthSupported($definition, $instanceSchema, $attachedInstance);
+            }
+        }
+
         $configName = self::fieldStorageConfigName($definition->entityType, $definition->name);
 
         try {
@@ -489,7 +555,8 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             self::assertUniqueConstraintSupported($storage, $definition);
         }
 
-        $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
+        $compiledSchema = $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
+        self::assertIndexedStringLengthSupported($storage, $compiledSchema, $definition);
 
         $configName = self::fieldInstanceConfigName($definition->entityType, $definition->bundle, $definition->fieldName);
 
@@ -774,7 +841,8 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                     self::assertUniqueConstraintSupported($storage, $existingInstance);
                 }
 
-                $fieldType->jsonSchema($storage, $existingInstance);
+                $instanceSchema = $fieldType->jsonSchema($storage, $existingInstance);
+                self::assertIndexedStringLengthSupported($storage, $instanceSchema, $existingInstance);
             }
         }
 
@@ -808,7 +876,8 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
                 self::assertUniqueConstraintSupported($storage, $instance);
             }
 
-            $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $instance);
+            $instanceSchema = $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $instance);
+            self::assertIndexedStringLengthSupported($storage, $instanceSchema, $instance);
         }
 
         /** @var array<string, array<string, mixed>> $configs */
@@ -887,13 +956,15 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
     {
         if (
             $fieldType instanceof StringFieldType
+            || $fieldType instanceof SlugFieldType
             || $fieldType instanceof UrlFieldType
             || $fieldType instanceof EmailFieldType
         ) {
-            $fieldType->jsonSchema(
+            $compiledSchema = $fieldType->jsonSchema(
                 $storage,
                 new FieldInstanceDefinition($storage->entityType, 'validation', $storage->name, $storage->name),
             );
+            self::assertIndexedStringLengthSupported($storage, $compiledSchema);
         }
     }
 
@@ -938,6 +1009,32 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         sort($bundles, SORT_STRING);
 
         return array_values(array_unique($bundles));
+    }
+
+    /**
+     * @return list<FieldInstanceDefinition>
+     *
+     * @throws EntityException
+     */
+    private function findAttachedInstances(string $entityType, string $fieldName): array
+    {
+        $prefix = FieldInstanceConfigSchemaProvider::PREFIX . $entityType . '.';
+        $entries = $this->configManager->readAll($prefix);
+        $instances = [];
+
+        foreach ($entries as $configName => $data) {
+            $instance = self::hydrateFieldInstance($configName, $data);
+            if ($instance->entityType === $entityType && $instance->fieldName === $fieldName) {
+                $instances[] = $instance;
+            }
+        }
+
+        usort(
+            $instances,
+            static fn(FieldInstanceDefinition $a, FieldInstanceDefinition $b): int => strcmp($a->bundle, $b->bundle),
+        );
+
+        return $instances;
     }
 
     /**

@@ -14,6 +14,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\Type\EmailFieldType;
+use PhrameCms\Entity\Field\Type\SlugFieldType;
 use PhrameCms\Entity\Field\Type\StringFieldType;
 use PhrameCms\Entity\Field\Type\UrlFieldType;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
@@ -175,13 +176,27 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
         $fieldType = $this->fieldTypeRegistry->get($type);
         if (
             $fieldType instanceof StringFieldType
+            || $fieldType instanceof SlugFieldType
             || $fieldType instanceof UrlFieldType
             || $fieldType instanceof EmailFieldType
         ) {
-            $fieldType->jsonSchema(
+            $compiledSchema = $fieldType->jsonSchema(
                 $definition,
                 new FieldInstanceDefinition($entityType, 'validation', $name, $name),
             );
+            ConfigEntitySchemaRegistry::assertIndexedStringLengthSupported($definition, $compiledSchema);
+        }
+
+        if ($existing !== null && $definition->isIndexed()) {
+            foreach ($this->schemaRegistry->listBundles($entityType) as $bundleDef) {
+                $attachedInstance = $this->schemaRegistry->getFieldInstance($entityType, $bundleDef->id, $name);
+                if ($attachedInstance === null) {
+                    continue;
+                }
+
+                $instanceSchema = $fieldType->jsonSchema($definition, $attachedInstance);
+                ConfigEntitySchemaRegistry::assertIndexedStringLengthSupported($definition, $instanceSchema, $attachedInstance);
+            }
         }
 
         $before = $existing?->toArray();

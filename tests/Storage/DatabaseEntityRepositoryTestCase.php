@@ -43,8 +43,10 @@ use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Storage\DatabaseEntityFieldIndex;
 use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
 
@@ -1774,13 +1776,13 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
             entityType: 'directory',
             name: 'website',
             type: 'url',
-            settings: ['indexed' => true],
+            settings: ['indexed' => true, 'maxLength' => 255],
         ));
         $registry->saveFieldStorage(new FieldStorageDefinition(
             entityType: 'directory',
             name: 'contact_email',
             type: 'email',
-            settings: ['indexed' => true],
+            settings: ['indexed' => true, 'maxLength' => 255],
         ));
         $registry->saveFieldStorage(new FieldStorageDefinition(
             entityType: 'directory',
@@ -1998,7 +2000,7 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
 
         $idx = ['indexed' => $indexed];
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string', settings: $idx));
-        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug', settings: $idx));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug', settings: $indexed ? ['indexed' => true, 'maxLength' => 255] : $idx));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'published_at', 'datetime', settings: $idx));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'views', 'integer', settings: $idx));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'rating', 'float', settings: $idx));
@@ -2739,5 +2741,190 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         self::assertTrue(is_int($value) || (is_string($value) && ctype_digit($value)), 'Expected integer database column value.');
 
         return (int) $value;
+    }
+
+    public function testIndexedStringMappedFieldsHandle255CharAndReject256CharWithoutSqlState22001(): void
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $registry->saveBundle(new BundleDefinition('directory', 'entry', 'Entry'));
+
+        // Indexed fields bounded <= 255 (string relies on its default maxLength=255).
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'title', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'slug', 'slug', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'website', 'url', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'contact_email', 'email', settings: ['indexed' => true, 'maxLength' => 255]));
+
+        // Unindexed counterparts allow > 255 characters without touching the VARCHAR(255) field index.
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_note', 'string', settings: ['maxLength' => 500]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_url', 'url'));
+
+        foreach (['title', 'slug', 'website', 'contact_email', 'long_note', 'long_slug', 'long_url'] as $fieldName) {
+            $registry->saveFieldInstance(new FieldInstanceDefinition('directory', 'entry', $fieldName, ucfirst($fieldName)));
+        }
+
+        $connection = $this->createConnection();
+        $repository = new DatabaseEntityRepository(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+        $fieldIndex = new DatabaseEntityFieldIndex(
+            connection: $connection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+
+        // Exact 255-character values (including multibyte UTF-8 on string) and max valid 254-char RFC 5321 email.
+        $str255 = str_repeat('é', 255);
+        $slug255 = str_repeat('a', 255);
+        $url255 = 'https://example.com/' . str_repeat('p', 235);
+        $email254 = str_repeat('a', 64) . '@' . str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.' . str_repeat('d', 63) . '.com';
+
+        self::assertSame(255, mb_strlen($str255, 'UTF-8'));
+        self::assertSame(255, strlen($slug255));
+        self::assertSame(255, strlen($url255));
+        self::assertSame(254, strlen($email254));
+
+        // 256-character values for unindexed fields.
+        $str256 = str_repeat('x', 256);
+        $slug256 = str_repeat('z', 256);
+        $url256 = 'https://example.com/' . str_repeat('q', 236);
+        $email255 = str_repeat('a', 60) . '@' . str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.' . str_repeat('d', 60) . '.' . str_repeat('e', 7) . '.com';
+        $email256 = str_repeat('a', 60) . '@' . str_repeat('b', 60) . '.' . str_repeat('c', 60) . '.' . str_repeat('d', 60) . '.' . str_repeat('e', 8) . '.com';
+
+        self::assertSame(256, strlen($str256));
+        self::assertSame(256, strlen($slug256));
+        self::assertSame(256, strlen($url256));
+        self::assertSame(255, strlen($email255));
+        self::assertSame(256, strlen($email256));
+
+        // 1. Create with exact max-length indexed values + 256-char unindexed values succeeds cleanly.
+        $created = $repository->create(
+            entityType: 'directory',
+            bundle: 'entry',
+            fields: [
+                'title' => $str255,
+                'slug' => $slug255,
+                'website' => $url255,
+                'contact_email' => $email254,
+                'long_note' => $str256,
+                'long_slug' => $slug256,
+                'long_url' => $url256,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+            id: 'entry_255',
+        );
+        self::assertSame($str255, $created->fields['title']);
+        self::assertSame($slug255, $created->fields['slug']);
+        self::assertSame($url255, $created->fields['website']);
+        self::assertSame($email254, $created->fields['contact_email']);
+
+        // 2. Indexed queries match exact 255-char values.
+        $found = $repository->list(new EntityQuery(
+            entityType: 'directory',
+            bundle: 'entry',
+            filters: [
+                'title' => $str255,
+                'slug' => $slug255,
+                'website' => $url255,
+                'contact_email' => $email254,
+            ],
+        ));
+        self::assertSame(1, $found->total);
+        self::assertSame('entry_255', $found->items[0]->id);
+
+        // 3. Update with alternate 255-char indexed values succeeds cleanly.
+        $str255Updated = str_repeat('ü', 255);
+        $slug255Updated = str_repeat('b', 255);
+        $url255Updated = 'https://example.org/' . str_repeat('r', 235);
+        $updated = $repository->update(
+            entityId: 'entry_255',
+            fields: [
+                'title' => $str255Updated,
+                'slug' => $slug255Updated,
+                'website' => $url255Updated,
+                'contact_email' => $email254,
+            ],
+            actorId: 'usr_1',
+            actorType: ActorType::Human,
+        );
+        self::assertSame($str255Updated, $updated->fields['title']);
+
+        // 4. rebuild() succeeds with zero SQLSTATE[22001] errors and preserves 4 indexed entries.
+        self::assertSame(4, $fieldIndex->rebuild('directory'));
+
+        // 5. 256-char values (and 255/256-char emails) are rejected cleanly with ValidationException on create AND update.
+        $invalidPayloads = [
+            'title' => $str256,
+            'slug' => $slug256,
+            'website' => $url256,
+            'contact_email_255' => $email255,
+            'contact_email_256' => $email256,
+        ];
+        foreach ($invalidPayloads as $case => $badValue) {
+            $field = str_starts_with($case, 'contact_email') ? 'contact_email' : $case;
+
+            $createRejected = false;
+            try {
+                $repository->create(
+                    entityType: 'directory',
+                    bundle: 'entry',
+                    fields: [$field => $badValue],
+                    actorId: 'usr_1',
+                    actorType: ActorType::Human,
+                );
+            } catch (EntityException $e) {
+                $createRejected = true;
+                self::assertStringContainsString('validation failed', $e->getMessage());
+                self::assertStringNotContainsString('SQLSTATE', $e->getMessage());
+            }
+            self::assertTrue($createRejected, sprintf('Expected validation EntityException on create for %s.', $case));
+
+            $updateRejected = false;
+            try {
+                $repository->update(
+                    entityId: 'entry_255',
+                    fields: [$field => $badValue],
+                    actorId: 'usr_1',
+                    actorType: ActorType::Human,
+                );
+            } catch (EntityException $e) {
+                $updateRejected = true;
+                self::assertStringContainsString('validation failed', $e->getMessage());
+                self::assertStringNotContainsString('SQLSTATE', $e->getMessage());
+            }
+            self::assertTrue($updateRejected, sprintf('Expected validation EntityException on update for %s.', $case));
+        }
+
+        // 6. Defense-in-depth: DatabaseEntityFieldIndex rejects >255-char values with EntityException even if schema registry was bypassed.
+        $unvalidatedRegistry = new InMemoryEntitySchemaRegistry();
+        $unvalidatedRegistry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
+        $unvalidatedRegistry->saveBundle(new BundleDefinition('directory', 'entry', 'Entry'));
+        $unvalidatedRegistry->saveFieldStorage(new FieldStorageDefinition('directory', 'title', 'string', settings: ['indexed' => true, 'maxLength' => 500]));
+        $unvalidatedRegistry->saveFieldInstance(new FieldInstanceDefinition('directory', 'entry', 'title', 'Title'));
+        $bypassIndex = new DatabaseEntityFieldIndex(
+            connection: $connection,
+            schemaRegistry: $unvalidatedRegistry,
+            fieldTypeRegistry: $fieldTypes,
+        );
+
+        try {
+            $bypassIndex->indexEntity('entry_255', 'directory', 'entry', ['title' => $str256]);
+            self::fail('Expected EntityException from DatabaseEntityFieldIndex for 256-char indexed value.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('255', $e->getMessage());
+            self::assertStringContainsString('256', $e->getMessage());
+        }
     }
 }

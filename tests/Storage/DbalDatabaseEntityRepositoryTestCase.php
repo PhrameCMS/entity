@@ -223,7 +223,7 @@ abstract class DbalDatabaseEntityRepositoryTestCase extends DatabaseEntityReposi
         $registry->saveBundle(new BundleDefinition('content', 'note', 'Note'));
         $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'title', 'string', settings: ['indexed' => true]));
-        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'slug', 'slug', settings: ['indexed' => true, 'maxLength' => 255]));
         $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'note', 'title', 'Title', required: true));
         $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title', required: true));
         $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', required: true, constraints: ['unique' => true]));

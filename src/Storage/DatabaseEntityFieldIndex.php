@@ -11,6 +11,7 @@ use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\MachineNameValidator;
 use Throwable;
 
@@ -294,6 +295,14 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
             case 'value_string':
                 if (!is_string($value)) {
                     return null;
+                }
+                if (mb_strlen($value, 'UTF-8') > ConfigEntitySchemaRegistry::MAX_INDEXED_STRING_LENGTH) {
+                    throw new EntityException(sprintf(
+                        'Cannot index field "%s" value of length %d: exceeds maximum VARCHAR(%d) index length.',
+                        $fieldName,
+                        mb_strlen($value, 'UTF-8'),
+                        ConfigEntitySchemaRegistry::MAX_INDEXED_STRING_LENGTH,
+                    ));
                 }
                 $valueString = $value;
                 break;
