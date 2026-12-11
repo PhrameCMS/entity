@@ -121,26 +121,28 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertCount(2, $repo->revisions('art_upsert_1'));
         self::assertSame('Title changed', $repo->revisions('art_upsert_1')[0]->logMessage);
 
-        // 4. Cross-bundle id collision (same entity_type, different bundle) is rejected with SchemaConflictException
-        try {
-            $bus->execute(new OperationRequest(
-                operation: 'entity.upsert',
-                input: [
-                    'entity_type' => 'node',
-                    'bundle' => 'page',
-                    'id' => 'art_upsert_1',
-                    'fields' => ['title' => 'Hijack Page', 'slug' => 'hijack-page'],
-                ],
-                context: new ExecutionContext($editor, 'u-4'),
-            ));
-            self::fail('Expected SchemaConflictException for cross-bundle ID collision.');
-        } catch (SchemaConflictException $e) {
-            self::assertStringContainsString('art_upsert_1', $e->getMessage());
-            self::assertStringContainsString('node.article', $e->getMessage());
-            self::assertStringContainsString('node.page', $e->getMessage());
+        // 4. Cross-bundle id collision (same entity_type, different bundle) is rejected with SchemaConflictException without leaking foreign bundle
+        foreach ([false, true] as $dryRun) {
+            try {
+                $bus->execute(new OperationRequest(
+                    operation: 'entity.upsert',
+                    input: [
+                        'entity_type' => 'node',
+                        'bundle' => 'page',
+                        'id' => 'art_upsert_1',
+                        'fields' => ['title' => 'Hijack Page', 'slug' => 'hijack-page'],
+                    ],
+                    context: new ExecutionContext($editor, 'u-4-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+                self::fail('Expected SchemaConflictException for cross-bundle ID collision.');
+            } catch (SchemaConflictException $e) {
+                self::assertStringContainsString('art_upsert_1', $e->getMessage());
+                self::assertStringContainsString('node.page', $e->getMessage());
+                self::assertStringNotContainsString('article', $e->getMessage());
+            }
         }
 
-        // 5. Cross-entity-type id collision is also rejected with SchemaConflictException
+        // 5. Cross-entity-type id collision is also rejected with SchemaConflictException without leaking foreign entityType or bundle
         try {
             $bus->execute(new OperationRequest(
                 operation: 'entity.upsert',
@@ -155,6 +157,9 @@ final class EntityUpsertOperationTest extends TestCase
             self::fail('Expected SchemaConflictException for cross-entity-type ID collision.');
         } catch (SchemaConflictException $e) {
             self::assertStringContainsString('art_upsert_1', $e->getMessage());
+            self::assertStringContainsString('taxonomy.tag', $e->getMessage());
+            self::assertStringNotContainsString('node', $e->getMessage());
+            self::assertStringNotContainsString('article', $e->getMessage());
         }
 
         // Original entity remains untouched
@@ -458,9 +463,19 @@ final class EntityUpsertOperationTest extends TestCase
             }
         };
 
-        $kernel = $this->bootKernel(subscriber: $subscriber);
+        $enforcer = $this->createPolicyEnforcer();
+        $kernel = $this->bootKernel(enforcer: $enforcer, subscriber: $subscriber);
         $bus = $this->bus($kernel);
         $repo = $this->repository($kernel);
+
+        $upsertOp = $kernel->container()->get(EntityUpsertOperation::class);
+        self::assertInstanceOf(EntityUpsertOperation::class, $upsertOp);
+        $upsertMeta = $upsertOp->metadata();
+        self::assertSame(['entity.*.*.create', 'entity.*.*.update'], $upsertMeta->discoveryPermissionPatterns);
+        $stateProps = self::requireMap(self::requireMap($upsertMeta->inputSchema['properties'])['state']);
+        self::assertIsString($stateProps['description'] ?? null);
+        self::assertStringContainsString('publish permission', $stateProps['description']);
+        self::assertStringNotContainsString('transition permission', $stateProps['description']);
 
         $creatorPublisher = $this->actor('creator_pub', [
             'entity.node.article.create',
@@ -473,8 +488,24 @@ final class EntityUpsertOperationTest extends TestCase
             'entity.node.article.update',
             'entity.node.article.transition',
         ]);
+        $updateAndPublish = $this->actor('updater_pub', [
+            'entity.node.article.update',
+            'entity.node.article.publish',
+        ]);
 
-        // 1. Seed a published entity
+        // 1. Seed a draft entity and a published entity
+        $bus->execute(new OperationRequest(
+            'entity.upsert',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'id' => 'art_draft',
+                'fields' => ['title' => 'Draft Post', 'slug' => 'draft-post'],
+                'state' => 'draft',
+            ],
+            new ExecutionContext($creatorPublisher, 'wf-0'),
+        ));
+
         $bus->execute(new OperationRequest(
             'entity.upsert',
             [
@@ -507,7 +538,7 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertNotNull($afterPreserve);
         self::assertSame('published', $afterPreserve->state->value);
 
-        // 3. Passing the SAME state ('published') does NOT require .transition permission
+        // 3. Passing the SAME state ('published') does NOT require .publish permission
         $sameState = $bus->execute(new OperationRequest(
             'entity.upsert',
             [
@@ -522,29 +553,75 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertSame('noop', $sameState->data['action']);
         self::assertSame('published', self::requireMap($sameState->data['entity'])['state']);
 
-        // 4. Passing a DIFFERENT state without .transition fails with AuthorizationException
-        try {
-            $bus->execute(new OperationRequest(
-                'entity.upsert',
-                [
-                    'entity_type' => 'node',
-                    'bundle' => 'article',
-                    'id' => 'art_pub',
-                    'fields' => ['title' => 'Should Not Save'],
-                    'state' => 'archived',
-                ],
-                new ExecutionContext($updateOnly, 'wf-4'),
-            ));
-            self::fail('Expected AuthorizationException when missing .transition permission.');
-        } catch (AuthorizationException $e) {
-            self::assertSame(['entity.node.article.transition'], $e->requiredPermissions());
-        }
-        $afterDenied = $repo->findById('art_pub');
-        self::assertNotNull($afterDenied);
-        self::assertSame('Published Post v2', $afterDenied->fields['title']);
-        self::assertSame('published', $afterDenied->state->value);
+        // 4. Actor with .update transitions draft -> in_review cleanly without .publish or .transition
+        $inReview = $bus->execute(new OperationRequest(
+            'entity.upsert',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'id' => 'art_draft',
+                'fields' => ['title' => 'Draft Post Ready'],
+                'state' => 'in_review',
+            ],
+            new ExecutionContext($updateOnly, 'wf-4a'),
+        ));
+        self::assertSame('update', $inReview->data['action']);
+        self::assertSame('in_review', self::requireMap($inReview->data['entity'])['state']);
 
-        // 5. Disallowed transition (published -> in_review) fails with InvalidWorkflowTransitionException even with .transition
+        // 5. Actor with .update + .transition (WITHOUT .publish) is DENIED publishing an existing entity (live + dry-run)
+        foreach ([false, true] as $dryRun) {
+            try {
+                $bus->execute(new OperationRequest(
+                    'entity.upsert',
+                    [
+                        'entity_type' => 'node',
+                        'bundle' => 'article',
+                        'id' => 'art_draft',
+                        'fields' => ['title' => 'Should Not Publish'],
+                        'state' => 'published',
+                    ],
+                    new ExecutionContext($updateAndTransition, 'wf-4b-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+                self::fail('Expected AuthorizationException when missing .publish permission.');
+            } catch (AuthorizationException $e) {
+                self::assertSame(['entity.node.article.publish'], $e->requiredPermissions());
+            }
+        }
+        $afterDeniedPublish = $repo->findById('art_draft');
+        self::assertNotNull($afterDeniedPublish);
+        self::assertSame('Draft Post Ready', $afterDeniedPublish->fields['title']);
+        self::assertSame('in_review', $afterDeniedPublish->state->value);
+
+        // 6. Actor with .update + .publish succeeds publishing an existing entity atomically
+        $checkOffset = count($enforcer->checks);
+        $subscriber->eventLog = [];
+        $nowPublished = $bus->execute(new OperationRequest(
+            'entity.upsert',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'id' => 'art_draft',
+                'fields' => ['title' => 'Published From Review'],
+                'state' => 'published',
+            ],
+            new ExecutionContext($updateAndPublish, 'wf-4c'),
+        ));
+        self::assertSame('update', $nowPublished->data['action']);
+        self::assertSame('published', self::requireMap($nowPublished->data['entity'])['state']);
+        self::assertSame(
+            ['pre_save:art_draft', 'post_save:art_draft', 'transitioned:art_draft:published'],
+            $subscriber->eventLog,
+        );
+        $publishChecks = array_values(array_filter(
+            array_slice($enforcer->checks, $checkOffset),
+            static fn(array $check): bool => $check['permissions'] === ['entity.node.article.publish'],
+        ));
+        self::assertCount(1, $publishChecks);
+        self::assertSame('published', $publishChecks[0]['context']['target_state'] ?? null);
+        self::assertSame('node', $publishChecks[0]['context']['entity_type'] ?? null);
+        self::assertSame('article', $publishChecks[0]['context']['bundle'] ?? null);
+
+        // 7. Disallowed transition (published -> in_review) fails with InvalidWorkflowTransitionException
         try {
             $bus->execute(new OperationRequest(
                 'entity.upsert',
@@ -555,7 +632,7 @@ final class EntityUpsertOperationTest extends TestCase
                     'fields' => ['title' => 'Disallowed Transition'],
                     'state' => 'in_review',
                 ],
-                new ExecutionContext($updateAndTransition, 'wf-5'),
+                new ExecutionContext($updateOnly, 'wf-5'),
             ));
             self::fail('Expected InvalidWorkflowTransitionException for published -> in_review.');
         } catch (InvalidWorkflowTransitionException $e) {
@@ -566,7 +643,7 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertNotNull($afterDisallowed);
         self::assertSame('Published Post v2', $afterDisallowed->fields['title']);
 
-        // 6. Valid field update + state transition with .update + .transition succeeds atomically
+        // 8. Valid field update + non-published state transition with .update succeeds atomically
         $subscriber->eventLog = [];
         $archived = $bus->execute(new OperationRequest(
             'entity.upsert',
@@ -578,7 +655,7 @@ final class EntityUpsertOperationTest extends TestCase
                 'state' => 'archived',
                 'log_message' => 'Retiring post',
             ],
-            new ExecutionContext($updateAndTransition, 'wf-6'),
+            new ExecutionContext($updateOnly, 'wf-6'),
         ));
         self::assertSame('update', $archived->data['action']);
         self::assertFalse($archived->data['created']);
@@ -591,7 +668,7 @@ final class EntityUpsertOperationTest extends TestCase
             $subscriber->eventLog,
         );
 
-        // 7. State-only change (no field change) transitions cleanly without appending a redundant field-only revision
+        // 9. State-only change (no field change) transitions cleanly without appending a redundant field-only revision
         $revCountBefore = count($repo->revisions('art_pub'));
         $subscriber->eventLog = [];
         $backToDraft = $bus->execute(new OperationRequest(
@@ -603,14 +680,14 @@ final class EntityUpsertOperationTest extends TestCase
                 'fields' => ['title' => 'Archived Post'],
                 'state' => 'draft',
             ],
-            new ExecutionContext($updateAndTransition, 'wf-7'),
+            new ExecutionContext($updateOnly, 'wf-7'),
         ));
         self::assertSame('update', $backToDraft->data['action']);
         self::assertSame('draft', self::requireMap($backToDraft->data['entity'])['state']);
         self::assertCount($revCountBefore + 1, $repo->revisions('art_pub'));
         self::assertSame(['transitioned:art_pub:draft'], $subscriber->eventLog);
 
-        // 8. Disallowed transition from archived -> published also fails cleanly
+        // 10. Disallowed transition from archived -> published fails with InvalidWorkflowTransitionException for .update + .publish actor
         $bus->execute(new OperationRequest(
             'entity.upsert',
             [
@@ -620,7 +697,7 @@ final class EntityUpsertOperationTest extends TestCase
                 'fields' => [],
                 'state' => 'archived',
             ],
-            new ExecutionContext($updateAndTransition, 'wf-8a'),
+            new ExecutionContext($updateOnly, 'wf-8a'),
         ));
         $this->expectException(InvalidWorkflowTransitionException::class);
         $bus->execute(new OperationRequest(
@@ -632,7 +709,7 @@ final class EntityUpsertOperationTest extends TestCase
                 'fields' => ['title' => 'Skip Draft'],
                 'state' => 'published',
             ],
-            new ExecutionContext($updateAndTransition, 'wf-8b'),
+            new ExecutionContext($updateAndPublish, 'wf-8b'),
         ));
     }
 
@@ -1442,10 +1519,9 @@ final class EntityUpsertOperationTest extends TestCase
             'entity.node.article.read',
             'entity.node.article.update',
             'entity.node.article.publish',
-            'entity.node.article.transition',
             'entity.node.page.create',
             'entity.node.page.update',
-            'entity.node.page.transition',
+            'entity.node.page.publish',
             'entity.taxonomy.tag.create',
             'entity.taxonomy.tag.update',
         ]);

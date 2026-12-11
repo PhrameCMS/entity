@@ -82,7 +82,7 @@ final readonly class EntityUpsertOperation implements OperationInterface
                     'state' => [
                         'type' => 'string',
                         'enum' => WorkflowState::values(),
-                        'description' => 'Optional workflow state. Defaults to bundle default_state on create; preserves current state on update unless explicitly provided and different (requires transition permission).',
+                        'description' => 'Optional workflow state. Defaults to bundle default_state on create; preserves current state on update unless explicitly provided and different (transitioning to "published" requires publish permission; other transitions require update permission).',
                     ],
                     'log_message' => [
                         'type' => 'string',
@@ -271,10 +271,8 @@ final readonly class EntityUpsertOperation implements OperationInterface
             $existing = $this->repository->findById($id);
             if ($existing !== null && ($existing->entityType !== $entityType || $existing->bundle !== $bundle)) {
                 throw new SchemaConflictException(sprintf(
-                    'Entity "%s" belongs to "%s.%s" and cannot be upserted as "%s.%s".',
+                    'Entity "%s" cannot be upserted as "%s.%s" because it belongs to a different entity type or bundle.',
                     $id,
-                    $existing->entityType,
-                    $existing->bundle,
                     $entityType,
                     $bundle,
                 ));
@@ -343,10 +341,8 @@ final readonly class EntityUpsertOperation implements OperationInterface
         $existing = $this->repository->findById($matchedId);
         if ($existing !== null && ($existing->entityType !== $entityType || $existing->bundle !== $bundle)) {
             throw new SchemaConflictException(sprintf(
-                'Entity "%s" belongs to "%s.%s" and cannot be upserted as "%s.%s".',
+                'Entity "%s" cannot be upserted as "%s.%s" because it belongs to a different entity type or bundle.',
                 $matchedId,
-                $existing->entityType,
-                $existing->bundle,
                 $entityType,
                 $bundle,
             ));
@@ -500,16 +496,18 @@ final readonly class EntityUpsertOperation implements OperationInterface
 
         $stateChanged = $explicitState !== null && $explicitState !== $existing->state;
         if ($stateChanged) {
-            $transitionPermission = sprintf('entity.%s.%s.transition', $existing->entityType, $existing->bundle);
-            $this->policyEnforcer->assertAllowed(
-                actor: $context->actor,
-                operation: $this->metadata()->name,
-                requiredPermissions: [$transitionPermission],
-                context: [
-                    ...$policyContext,
-                    'target_state' => $explicitState->value,
-                ],
-            );
+            if ($explicitState === WorkflowState::Published) {
+                $publishPermission = sprintf('entity.%s.%s.publish', $existing->entityType, $existing->bundle);
+                $this->policyEnforcer->assertAllowed(
+                    actor: $context->actor,
+                    operation: $this->metadata()->name,
+                    requiredPermissions: [$publishPermission],
+                    context: [
+                        ...$policyContext,
+                        'target_state' => $explicitState->value,
+                    ],
+                );
+            }
 
             if (!$existing->state->canTransitionTo($explicitState)) {
                 throw InvalidWorkflowTransitionException::between($existing->state, $explicitState);
