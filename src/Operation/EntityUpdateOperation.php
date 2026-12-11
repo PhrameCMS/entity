@@ -92,6 +92,10 @@ final readonly class EntityUpdateOperation implements OperationInterface
         $fields = EntityOperationSchemas::requireObject($input, 'fields');
         $logMessage = EntityOperationSchemas::optionalString($input, 'log_message');
 
+        if ($expectedEntityType !== null && $expectedBundle !== null) {
+            $this->assertUpdateAllowed($expectedEntityType, $expectedBundle, $input, $context);
+        }
+
         $existing = $this->repository->findById($id);
         if ($existing === null) {
             throw EntityNotFoundException::forId($id, $expectedEntityType);
@@ -99,19 +103,9 @@ final readonly class EntityUpdateOperation implements OperationInterface
 
         EntityOperationSchemas::assertMatchesScope($existing, $expectedEntityType, $expectedBundle);
 
-        $permission = sprintf('entity.%s.%s.update', $existing->entityType, $existing->bundle);
-        $this->policyEnforcer->assertAllowed(
-            actor: $context->actor,
-            operation: $this->metadata()->name,
-            requiredPermissions: [$permission],
-            context: [
-                'input' => $input,
-                'dryRun' => $context->dryRun,
-                'correlationId' => $context->correlationId,
-                'entity_type' => $existing->entityType,
-                'bundle' => $existing->bundle,
-            ],
-        );
+        if ($expectedEntityType === null || $expectedBundle === null) {
+            $this->assertUpdateAllowed($existing->entityType, $existing->bundle, $input, $context);
+        }
 
         $before = $existing->toArray();
         $beforeHash = EntityOperationSchemas::hashArray($before);
@@ -190,6 +184,30 @@ final readonly class EntityUpdateOperation implements OperationInterface
             target: $updated->id,
             beforeHash: $beforeHash,
             afterHash: EntityOperationSchemas::hashArray($after),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     */
+    private function assertUpdateAllowed(
+        string $entityType,
+        string $bundle,
+        array $input,
+        ExecutionContext $context,
+    ): void {
+        $permission = sprintf('entity.%s.%s.update', $entityType, $bundle);
+        $this->policyEnforcer->assertAllowed(
+            actor: $context->actor,
+            operation: $this->metadata()->name,
+            requiredPermissions: [$permission],
+            context: [
+                'input' => $input,
+                'dryRun' => $context->dryRun,
+                'correlationId' => $context->correlationId,
+                'entity_type' => $entityType,
+                'bundle' => $bundle,
+            ],
         );
     }
 }
