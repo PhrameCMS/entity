@@ -319,6 +319,91 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertSame([], $storage->listAll());
     }
 
+    public function testRawConfigSetAndImportRejectReservedFieldStorageNamesAndZeroCardinality(): void
+    {
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+
+        self::assertCount(9, FieldStorageDefinition::RESERVED_FIELD_NAMES);
+
+        foreach (FieldStorageDefinition::RESERVED_FIELD_NAMES as $reservedName) {
+            $configName = 'field.storage.content.' . $reservedName;
+            $payload = [
+                'entityType' => 'content',
+                'name' => $reservedName,
+                'type' => 'string',
+                'cardinality' => 1,
+            ];
+
+            try {
+                $configManager->set($configName, $payload);
+                self::fail(sprintf('Expected ConfigValidationException from ConfigManager::set() for reserved name "%s".', $reservedName));
+            } catch (ConfigValidationException $e) {
+                self::assertArrayHasKey('/name', $e->validationResult()->errorsByPath());
+            }
+
+            try {
+                $configManager->import([$configName => $payload]);
+                self::fail(sprintf('Expected ConfigValidationException from ConfigManager::import() for reserved name "%s".', $reservedName));
+            } catch (ConfigValidationException $e) {
+                self::assertArrayHasKey('/name', $e->validationResult()->errorsByPath());
+            }
+        }
+
+        // Reject cardinality === 0 via both set() and import()
+        $zeroCardinalityPayload = [
+            'entityType' => 'content',
+            'name' => 'tags',
+            'type' => 'string',
+            'cardinality' => 0,
+        ];
+
+        try {
+            $configManager->set('field.storage.content.tags', $zeroCardinalityPayload);
+            self::fail('Expected ConfigValidationException from ConfigManager::set() for cardinality 0.');
+        } catch (ConfigValidationException $e) {
+            self::assertArrayHasKey('/cardinality', $e->validationResult()->errorsByPath());
+        }
+
+        try {
+            $configManager->import(['field.storage.content.tags' => $zeroCardinalityPayload]);
+            self::fail('Expected ConfigValidationException from ConfigManager::import() for cardinality 0.');
+        } catch (ConfigValidationException $e) {
+            self::assertArrayHasKey('/cardinality', $e->validationResult()->errorsByPath());
+        }
+
+        // Nothing invalid was persisted
+        self::assertSame([], $storage->listAll());
+
+        // Non-reserved lookalike names and valid cardinalities (-1, 1, 3) succeed
+        $configManager->set('field.storage.content.id_ref', [
+            'entityType' => 'content',
+            'name' => 'id_ref',
+            'type' => 'string',
+            'cardinality' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+        ]);
+        $configManager->import([
+            'field.storage.content.state_code' => [
+                'entityType' => 'content',
+                'name' => 'state_code',
+                'type' => 'string',
+                'cardinality' => 1,
+            ],
+            'field.storage.content.created_at_override' => [
+                'entityType' => 'content',
+                'name' => 'created_at_override',
+                'type' => 'string',
+                'cardinality' => 3,
+            ],
+        ]);
+
+        self::assertSame([
+            'field.storage.content.created_at_override',
+            'field.storage.content.id_ref',
+            'field.storage.content.state_code',
+        ], $storage->listAll());
+    }
+
     public function testIntegrityConflictsThrowSchemaConflictAndUnknownFieldTypeExceptions(): void
     {
         $configManager = $this->createConfigManager(new InMemoryConfigStorage());
