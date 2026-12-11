@@ -12,6 +12,23 @@ final readonly class FieldStorageDefinition implements JsonSerializable
     public const int UNLIMITED_CARDINALITY = -1;
 
     /**
+     * Base entity column names reserved by entity storage and query semantics.
+     *
+     * @var list<string>
+     */
+    public const array RESERVED_FIELD_NAMES = [
+        'id',
+        'entity_type',
+        'bundle',
+        'revision_id',
+        'state',
+        'created_at',
+        'updated_at',
+        'created_by',
+        'updated_by',
+    ];
+
+    /**
      * @param array<string, mixed> $settings
      *
      * @throws EntityException
@@ -25,6 +42,15 @@ final readonly class FieldStorageDefinition implements JsonSerializable
     ) {
         MachineNameValidator::assertValid($entityType, 'entity type');
         MachineNameValidator::assertValid($name, 'field name');
+
+        if (self::isReservedFieldName($name)) {
+            throw new EntityException(sprintf(
+                'Field name "%s" on entity type "%s" is reserved for base entity columns (%s).',
+                $name,
+                $entityType,
+                implode(', ', self::RESERVED_FIELD_NAMES),
+            ));
+        }
 
         if (trim($type) === '') {
             throw new EntityException('Field type must be a non-empty string.');
@@ -47,6 +73,11 @@ final readonly class FieldStorageDefinition implements JsonSerializable
                 get_debug_type($settings['indexed']),
             ));
         }
+    }
+
+    public static function isReservedFieldName(string $name): bool
+    {
+        return in_array($name, self::RESERVED_FIELD_NAMES, true);
     }
 
     public function isMultiple(): bool

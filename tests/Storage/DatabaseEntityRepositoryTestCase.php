@@ -3112,4 +3112,269 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         self::assertSame(10, $fieldIndex->rebuild('event'));
         $assertParity();
     }
+
+    public function testInvalidFilterOperatorsAndOperandsThrowOnEmptyBundleAndShortCircuitedQueries(): void
+    {
+        $setupRepo = function (bool $indexed, string $prefix): DatabaseEntityRepository {
+            $configManager = new ConfigManager(
+                storage: new InMemoryConfigStorage(),
+                snapshotStore: new InMemorySnapshotStore(),
+                schemaValidator: new JsonSchemaValidator(),
+                schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            );
+            $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+            $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+            $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+            $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                'content',
+                'title',
+                'string',
+                settings: ['maxLength' => 120, 'indexed' => $indexed],
+            ));
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'summary', 'text'));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title'));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'summary', 'Summary'));
+
+            return new DatabaseEntityRepository(
+                connection: $this->createConnection(),
+                schemaRegistry: $registry,
+                fieldTypeRegistry: $fieldTypes,
+                entitiesTable: $prefix . 'entities',
+                revisionsTable: $prefix . 'revisions',
+                referencesTable: $prefix . 'references',
+                fieldIndexTable: $prefix . 'field_index',
+                uniqueValuesTable: $prefix . 'unique_values',
+            );
+        };
+
+        $indexedRepo = $setupRepo(true, 'empty_idx_');
+        $plainRepo = $setupRepo(false, 'empty_plain_');
+
+        $invalidCases = [
+            'unsupported operator on dynamic field' => [
+                ['title' => ['bogus' => 'hello']],
+                'Unsupported filter operator "bogus" on field "title".',
+            ],
+            'unsupported operator on base column' => [
+                ['state' => ['regex' => '^published$']],
+                'Unsupported filter operator "regex" on field "state".',
+            ],
+            'non-array in operand' => [
+                ['title' => ['in' => 'not-an-array']],
+                'Filter operator "in" on field "title" requires an array.',
+            ],
+            'non-string contains operand' => [
+                ['title' => ['contains' => 123]],
+                'Filter operator "contains" on field "title" requires a string operand, got int.',
+            ],
+            'invalid second filter after unindexed fallback trigger' => [
+                ['summary' => 'no-match', 'title' => ['bogus' => 'x']],
+                'Unsupported filter operator "bogus" on field "title".',
+            ],
+        ];
+
+        // 1. Empty bundle (0 rows): BOTH SQL pushdown and PHP fallback reject invalid filters identically.
+        foreach (['indexed' => $indexedRepo, 'plain' => $plainRepo] as $mode => $repo) {
+            foreach ($invalidCases as $label => [$filters, $expectedMessage]) {
+                try {
+                    $repo->list(new EntityQuery('content', 'article', filters: $filters));
+                    self::fail(sprintf('[%s/empty] Expected EntityException for "%s".', $mode, $label));
+                } catch (EntityException $e) {
+                    self::assertSame($expectedMessage, $e->getMessage(), sprintf('[%s/empty] Wrong message for "%s".', $mode, $label));
+                }
+            }
+        }
+
+        // 2. Non-empty bundle where first filter matches 0 rows (short-circuit): invalid second filter STILL throws.
+        foreach (['indexed' => $indexedRepo, 'plain' => $plainRepo] as $mode => $repo) {
+            $repo->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Hello', 'summary' => 'Different'],
+                actorId: 'usr_1',
+                actorType: ActorType::Human,
+                id: 'art_1',
+            );
+
+            try {
+                $repo->list(new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['summary' => 'does-not-match', 'title' => ['contains' => 99]],
+                ));
+                self::fail(sprintf('[%s/short-circuit] Expected EntityException.', $mode));
+            } catch (EntityException $e) {
+                self::assertSame(
+                    'Filter operator "contains" on field "title" requires a string operand, got int.',
+                    $e->getMessage(),
+                );
+            }
+        }
+    }
+
+    public function testBaseColumnFilterAndSortParityAcrossSqlAndPhpFallbackIncludingReadPublishedState(): void
+    {
+        $setupRepo = function (bool $indexed, string $prefix): array {
+            $configManager = new ConfigManager(
+                storage: new InMemoryConfigStorage(),
+                snapshotStore: new InMemorySnapshotStore(),
+                schemaValidator: new JsonSchemaValidator(),
+                schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            );
+            $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+            $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+            $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+            $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                'content',
+                'title',
+                'string',
+                settings: ['maxLength' => 120, 'indexed' => $indexed],
+            ));
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'notes', 'text'));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'title', 'Title'));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'notes', 'Notes'));
+
+            $connection = $this->createConnection();
+            $entitiesTable = $prefix . 'entities';
+
+            $repo = new DatabaseEntityRepository(
+                connection: $connection,
+                schemaRegistry: $registry,
+                fieldTypeRegistry: $fieldTypes,
+                entitiesTable: $entitiesTable,
+                revisionsTable: $prefix . 'revisions',
+                referencesTable: $prefix . 'references',
+                fieldIndexTable: $prefix . 'field_index',
+                uniqueValuesTable: $prefix . 'unique_values',
+            );
+
+            $repo->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Alpha', 'notes' => 'shared'],
+                actorId: 'usr_a',
+                actorType: ActorType::Human,
+                state: WorkflowState::Draft,
+                id: 'art_draft',
+            );
+            $repo->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Beta', 'notes' => 'shared'],
+                actorId: 'usr_b',
+                actorType: ActorType::Human,
+                state: WorkflowState::Published,
+                id: 'art_pub_1',
+            );
+            $repo->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Gamma', 'notes' => 'shared'],
+                actorId: 'usr_a',
+                actorType: ActorType::Human,
+                state: WorkflowState::Published,
+                id: 'art_pub_2',
+            );
+            $repo->create(
+                entityType: 'content',
+                bundle: 'article',
+                fields: ['title' => 'Delta', 'notes' => 'shared'],
+                actorId: 'usr_c',
+                actorType: ActorType::Human,
+                state: WorkflowState::Archived,
+                id: 'art_arch',
+            );
+
+            // Simulate a legacy stored JSON payload containing a colliding "state" key on a published entity:
+            // base-column precedence ensures BOTH SQL pushdown and PHP fallback still resolve base `state`.
+            $connection->query()
+                ->table($entitiesTable)
+                ->where('id', '=', 'art_pub_1')
+                ->update([
+                    'fields' => json_encode(
+                        ['title' => 'Beta', 'notes' => 'shared', 'state' => 'draft'],
+                        JSON_THROW_ON_ERROR,
+                    ),
+                ]);
+
+            return [$repo];
+        };
+
+        /** @var DatabaseEntityRepository $indexedRepo */
+        [$indexedRepo] = $setupRepo(true, 'base_idx_');
+        /** @var DatabaseEntityRepository $plainRepo */
+        [$plainRepo] = $setupRepo(false, 'base_plain_');
+
+        $queries = [
+            'read_published state filter + workflow state' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['state' => 'published'],
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    state: WorkflowState::Published,
+                ),
+                ['art_pub_1', 'art_pub_2'],
+            ],
+            'read_published state filter forced to PHP fallback via unindexed field' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['state' => 'published', 'notes' => 'shared'],
+                    sort: [['field' => 'state', 'direction' => 'asc'], ['field' => 'id', 'direction' => 'asc']],
+                    state: WorkflowState::Published,
+                ),
+                ['art_pub_1', 'art_pub_2'],
+            ],
+            'filter state draft ignores legacy JSON state key on published entity' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['state' => 'draft'],
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                ),
+                ['art_draft'],
+            ],
+            'sort by state asc then id asc ignores legacy JSON state key' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    sort: [['field' => 'state', 'direction' => 'asc'], ['field' => 'id', 'direction' => 'asc']],
+                ),
+                ['art_arch', 'art_draft', 'art_pub_1', 'art_pub_2'],
+            ],
+            'filter created_by and sort by title desc' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['created_by' => 'usr_a'],
+                    sort: [['field' => 'title', 'direction' => 'desc']],
+                ),
+                ['art_pub_2', 'art_draft'],
+            ],
+            'filter state in list forced to PHP fallback via unindexed field' => [
+                new EntityQuery(
+                    entityType: 'content',
+                    bundle: 'article',
+                    filters: ['state' => ['in' => ['draft', 'archived']], 'notes' => 'shared'],
+                    sort: [['field' => 'state', 'direction' => 'desc']],
+                ),
+                ['art_draft', 'art_arch'],
+            ],
+        ];
+
+        foreach ($queries as $label => [$query, $expectedIds]) {
+            $indexedPage = $indexedRepo->list($query);
+            $plainPage = $plainRepo->list($query);
+
+            $indexedIds = array_map(static fn($r): string => $r->id, $indexedPage->items);
+            $plainIds = array_map(static fn($r): string => $r->id, $plainPage->items);
+
+            self::assertSame($expectedIds, $indexedIds, sprintf('Indexed mismatch for "%s".', $label));
+            self::assertSame($expectedIds, $plainIds, sprintf('PHP fallback mismatch for "%s".', $label));
+            self::assertSame($plainPage->total, $indexedPage->total, sprintf('Total mismatch for "%s".', $label));
+        }
+    }
 }

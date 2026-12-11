@@ -552,11 +552,14 @@ final class SqlEntityQueryPlannerTest extends TestCase
             $this->addToAssertionCount(1);
         }
 
-        // Invalid filter operators/operands throw EntityException
+        // Invalid filter operators/operands throw EntityException even when combined with an unindexed field
         foreach ([
             ['title' => ['regex' => '.*']],
             ['title' => ['contains' => 123]],
             ['title' => ['in' => 'not-an-array']],
+            ['body' => 'unindexed', 'title' => ['regex' => '.*']],
+            ['body' => 'unindexed', 'title' => ['in' => 'not-an-array']],
+            ['body' => 'unindexed', 'title' => ['contains' => 42]],
         ] as $badFilter) {
             try {
                 SqlEntityQueryPlanner::plan(
@@ -571,6 +574,24 @@ final class SqlEntityQueryPlannerTest extends TestCase
                 $this->addToAssertionCount(1);
             }
         }
+
+        // Base-column filters and sorts always target the base entity table columns.
+        $baseColumnPlan = SqlEntityQueryPlanner::plan(
+            new EntityQuery(
+                entityType: 'content',
+                bundle: 'article',
+                filters: ['state' => 'published', 'created_by' => ['in' => ['usr_1', 'usr_2']]],
+                sort: [['field' => 'state', 'direction' => 'asc']],
+            ),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($baseColumnPlan);
+        self::assertStringContainsString('e."state" = ?', $baseColumnPlan->countSql);
+        self::assertStringContainsString('e."created_by" IN (?, ?)', $baseColumnPlan->countSql);
+        self::assertStringContainsString('ORDER BY e."state" ASC', $baseColumnPlan->selectSql);
     }
 
     public function testRepositoryExecutesSqlPushdownPathAndShortCircuitsOnSqlDriver(): void

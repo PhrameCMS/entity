@@ -1906,6 +1906,48 @@ final class SchemaApplyOperationTest extends TestCase
         return [$kernel, $bus, $configManager, $auditLogger, $recorder];
     }
 
+    public function testSchemaApplyRejectsReservedBaseColumnNamesAtomicallyInDryRunAndLive(): void
+    {
+        [$kernel, $bus, $configManager] = $this->bootEnvironment();
+        $registry = $kernel->container()->get(ConfigEntitySchemaRegistry::class);
+        self::assertInstanceOf(ConfigEntitySchemaRegistry::class, $registry);
+        $actor = $this->actor('architect', ['schema.modify']);
+
+        foreach (FieldStorageDefinition::RESERVED_FIELD_NAMES as $reservedName) {
+            foreach ([true, false] as $dryRun) {
+                try {
+                    $bus->execute(new OperationRequest(
+                        operation: 'schema.apply',
+                        input: [
+                            'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                            'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                            'fields' => [
+                                [
+                                    'entity_type' => 'content',
+                                    'name' => $reservedName,
+                                    'type' => 'string',
+                                    'instances' => [
+                                        ['bundle' => 'article', 'label' => 'Reserved'],
+                                    ],
+                                ],
+                            ],
+                        ],
+                        context: new ExecutionContext($actor, sprintf('reserved-%s-%s', $reservedName, $dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                    ));
+                    self::fail(sprintf('Expected EntityException for reserved field name "%s" (dryRun=%s).', $reservedName, $dryRun ? 'true' : 'false'));
+                } catch (EntityException $e) {
+                    self::assertStringContainsString($reservedName, $e->getMessage());
+                    self::assertStringContainsString('reserved for base entity columns', $e->getMessage());
+                }
+
+                self::assertSame([], $registry->listEntityTypes());
+                self::assertSame([], $registry->listBundles());
+                self::assertSame([], $registry->listFieldStorages());
+                self::assertCount(0, $configManager->snapshots());
+            }
+        }
+    }
+
     /**
      * @param list<string> $scopes
      */

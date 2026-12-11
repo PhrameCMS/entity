@@ -174,6 +174,23 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             self::assertStringContainsString('cardinality', strtolower($e->getMessage()));
         }
 
+        // All 9 reserved base column names are rejected in both dry-run and live field_storage.create.
+        foreach (['id', 'entity_type', 'bundle', 'revision_id', 'state', 'created_at', 'updated_at', 'created_by', 'updated_by'] as $reservedName) {
+            foreach ([true, false] as $dryRun) {
+                try {
+                    $this->bus->execute(new OperationRequest(
+                        'field_storage.create',
+                        ['entity_type' => 'node', 'name' => $reservedName, 'type' => 'string'],
+                        new ExecutionContext($this->actor, sprintf('e-reserved-%s-%s', $reservedName, $dryRun ? 'dry' : 'live'), dryRun: $dryRun),
+                    ));
+                    self::fail(sprintf('Expected EntityException for reserved field name "%s" (dryRun=%s).', $reservedName, $dryRun ? 'true' : 'false'));
+                } catch (EntityException $e) {
+                    self::assertStringContainsString($reservedName, $e->getMessage());
+                    self::assertStringContainsString('reserved for base entity columns', $e->getMessage());
+                }
+            }
+        }
+
         // Create bundle & storage, then check field_instance.attach without storage fails in dry_run.
         $this->bus->execute(new OperationRequest(
             'bundle.create',
