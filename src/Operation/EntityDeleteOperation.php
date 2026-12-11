@@ -99,7 +99,15 @@ final readonly class EntityDeleteOperation implements OperationInterface
 
         $referenceCount = $this->referenceIndex->countReferencing($id);
         if ($referenceCount > 0 && !$force) {
-            $sampleReferences = $this->referenceIndex->findReferencing($id, self::SAMPLE_REFERENCE_LIMIT);
+            $allReferences = $this->referenceIndex->findReferencing($id, $referenceCount);
+            $visibleReferences = ReferenceVisibilityFilter::filter(
+                usages: $allReferences,
+                policyEnforcer: $this->policyEnforcer,
+                context: $context,
+                operation: $this->metadata()->name,
+                input: $input,
+            );
+            $sampleReferences = array_slice($visibleReferences, 0, self::SAMPLE_REFERENCE_LIMIT);
 
             throw EntityReferencedException::forTarget(
                 targetId: $id,

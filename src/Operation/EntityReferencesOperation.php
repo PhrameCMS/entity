@@ -48,10 +48,11 @@ final readonly class EntityReferencesOperation implements OperationInterface
             ],
             outputSchema: [
                 'type' => 'object',
-                'required' => ['target_id', 'count', 'references'],
+                'required' => ['target_id', 'count', 'redacted_count', 'references'],
                 'properties' => [
                     'target_id' => ['type' => 'string'],
                     'count' => ['type' => 'integer', 'minimum' => 0],
+                    'redacted_count' => ['type' => 'integer', 'minimum' => 0],
                     'references' => [
                         'type' => 'array',
                         'items' => [
@@ -123,20 +124,33 @@ final readonly class EntityReferencesOperation implements OperationInterface
             ],
         );
 
-        $count = $this->referenceIndex->countReferencing($id);
-        $references = $count > 0
-            ? $this->referenceIndex->findReferencing($id, $limit)
+        $totalCount = $this->referenceIndex->countReferencing($id);
+        $allReferences = $totalCount > 0
+            ? $this->referenceIndex->findReferencing($id, $totalCount)
             : [];
+
+        $visibleReferences = ReferenceVisibilityFilter::filter(
+            usages: $allReferences,
+            policyEnforcer: $this->policyEnforcer,
+            context: $context,
+            operation: $this->metadata()->name,
+            input: $input,
+        );
+
+        $visibleCount = count($visibleReferences);
+        $redactedCount = count($allReferences) - $visibleCount;
+        $limitedReferences = array_slice($visibleReferences, 0, $limit);
 
         $serialized = array_map(
             static fn(EntityReferenceUsage $usage): array => $usage->toArray(),
-            $references,
+            $limitedReferences,
         );
 
         return new OperationResult(
             data: [
                 'target_id' => $id,
-                'count' => $count,
+                'count' => $visibleCount,
+                'redacted_count' => $redactedCount,
                 'references' => $serialized,
             ],
             dryRun: false,

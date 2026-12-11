@@ -20,6 +20,7 @@ use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
+use PhrameCms\Entity\Exception\EntityReferencedException;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -150,6 +151,7 @@ final class EntityPermissionEnforcementTest extends TestCase
         $refsResult = $this->bus->execute(new OperationRequest('entity.references', ['id' => $entityId], new ExecutionContext($draftAgent, 'c-4b')));
         self::assertSame($entityId, $refsResult->data['target_id']);
         self::assertSame(0, $refsResult->data['count']);
+        self::assertSame(0, $refsResult->data['redacted_count']);
         $this->bus->execute(new OperationRequest('entity.update', ['id' => $entityId, 'fields' => ['title' => 'AI Draft v2']], new ExecutionContext($draftAgent, 'c-5')));
 
         $inReview = $this->bus->execute(new OperationRequest(
@@ -1112,6 +1114,246 @@ final class EntityPermissionEnforcementTest extends TestCase
                 self::assertSame($expectedPermissions, $e->requiredPermissions(), sprintf('Unexpected required permissions for %s.', $operation));
             }
             self::assertTrue($caught, sprintf('Operation "%s" must reject .read_published-only actors.', $operation));
+        }
+    }
+
+    public function testEntityReferencesAndDeleteEnforceSourceBundleReadAndReadPublishedPermissions(): void
+    {
+        $admin = $this->actor('schema_admin', ['schema.modify', 'schema.read']);
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($admin, 'refauth-s1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'tag', 'label' => 'Tag'], new ExecutionContext($admin, 'refauth-s2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy', 'name' => 'name', 'type' => 'string'], new ExecutionContext($admin, 'refauth-s3')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'field_name' => 'name', 'label' => 'Name', 'required' => true], new ExecutionContext($admin, 'refauth-s4')));
+        $this->bus->execute(new OperationRequest('field_storage.create', [
+            'entity_type' => 'node',
+            'name' => 'tag_ref',
+            'type' => 'entity_reference',
+            'settings' => ['target_entity_type' => 'taxonomy', 'target_bundles' => ['tag']],
+        ], new ExecutionContext($admin, 'refauth-s5')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'tag_ref', 'label' => 'Tag'], new ExecutionContext($admin, 'refauth-s6')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'page', 'field_name' => 'tag_ref', 'label' => 'Tag'], new ExecutionContext($admin, 'refauth-s7')));
+
+        $seeder = $this->actor('seeder', [
+            'entity.taxonomy.tag.create',
+            'entity.node.article.create',
+            'entity.node.article.publish',
+            'entity.node.page.create',
+            'entity.node.page.publish',
+        ]);
+
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 'tag_shared', 'fields' => ['name' => 'Shared Tag']],
+            new ExecutionContext($seeder, 'refauth-seed-tag'),
+        ));
+
+        // Seed 5 referencing entities across node.article and node.page (aaa_* sorts before zzz_*).
+        $sources = [
+            ['article', 'aaa_secret_draft', 'Secret Draft Memo', 'draft'],
+            ['article', 'aaa_secret_pub', 'Public Announcement', 'published'],
+            ['article', 'bbb_review', 'Under Review Article', 'in_review'],
+            ['page', 'zzz_page_draft', 'Internal Page Draft', 'draft'],
+            ['page', 'zzz_page_pub', 'Published Page', 'published'],
+        ];
+        foreach ($sources as $idx => [$bundle, $id, $title, $state]) {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                [
+                    'entity_type' => 'node',
+                    'bundle' => $bundle,
+                    'id' => $id,
+                    'fields' => ['title' => $title, 'tag_ref' => 'tag_shared'],
+                    'state' => $state,
+                ],
+                new ExecutionContext($seeder, 'refauth-seed-' . $idx),
+            ));
+        }
+
+        // 1. Actor with ONLY entity.taxonomy.tag.read sees 0 visible references, 5 redacted, and zero leaked metadata.
+        $tagReaderOnly = $this->actor('tag_reader', ['entity.taxonomy.tag.read']);
+        $this->policyChecks = [];
+        $noneVisible = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_shared'],
+            new ExecutionContext($tagReaderOnly, 'refauth-1'),
+        ));
+        self::assertSame('tag_shared', $noneVisible->data['target_id']);
+        self::assertSame(0, $noneVisible->data['count']);
+        self::assertSame(5, $noneVisible->data['redacted_count']);
+        self::assertSame([], $noneVisible->data['references']);
+
+        // Bundle visibility checks are memoized per source bundle (1 target check + 2 checks per source bundle = 5).
+        $scopedChecks = $this->entityScopedPolicyChecks();
+        self::assertCount(5, $scopedChecks);
+        self::assertSame(['entity.taxonomy.tag.read'], $scopedChecks[0]['permissions']);
+        self::assertSame(['entity.node.article.read'], $scopedChecks[1]['permissions']);
+        self::assertSame('node', $scopedChecks[1]['context']['entity_type'] ?? null);
+        self::assertSame('article', $scopedChecks[1]['context']['bundle'] ?? null);
+        self::assertSame('refauth-1', $scopedChecks[1]['context']['correlationId'] ?? null);
+        self::assertFalse($scopedChecks[1]['context']['dryRun'] ?? null);
+        self::assertSame(['id' => 'tag_shared'], $scopedChecks[1]['context']['input'] ?? null);
+        self::assertSame(['entity.node.article.read_published'], $scopedChecks[2]['permissions']);
+        self::assertSame(['entity.node.page.read'], $scopedChecks[3]['permissions']);
+        self::assertSame(['entity.node.page.read_published'], $scopedChecks[4]['permissions']);
+
+        // 2. Actor with entity.taxonomy.tag.read + entity.node.article.read_published sees ONLY published articles.
+        $tagAndPubArticleReader = $this->actor('tag_pub_article_reader', [
+            'entity.taxonomy.tag.read',
+            'entity.node.article.read_published',
+        ]);
+        $pubOnlyResult = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_shared'],
+            new ExecutionContext($tagAndPubArticleReader, 'refauth-2'),
+        ));
+        self::assertSame(1, $pubOnlyResult->data['count']);
+        self::assertSame(4, $pubOnlyResult->data['redacted_count']);
+        $pubRefs = $pubOnlyResult->data['references'];
+        self::assertIsArray($pubRefs);
+        self::assertCount(1, $pubRefs);
+        self::assertIsArray($pubRefs[0]);
+        self::assertSame('aaa_secret_pub', $pubRefs[0]['sourceId']);
+        self::assertSame('Public Announcement', $pubRefs[0]['sourceDisplayLabel']);
+        self::assertSame('published', $pubRefs[0]['sourceState']);
+
+        // 3. Actor with entity.taxonomy.tag.read + entity.node.page.read: filtering runs BEFORE limit!
+        // aaa_* articles sort before zzz_* pages, yet limit=1 must return zzz_page_draft (count=2, redacted_count=3).
+        $tagAndPageReader = $this->actor('tag_page_reader', [
+            'entity.taxonomy.tag.read',
+            'entity.node.page.read',
+        ]);
+        $pageLimited = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_shared', 'limit' => 1],
+            new ExecutionContext($tagAndPageReader, 'refauth-3a'),
+        ));
+        self::assertSame(2, $pageLimited->data['count']);
+        self::assertSame(3, $pageLimited->data['redacted_count']);
+        $pageLimitedRefs = $pageLimited->data['references'];
+        self::assertIsArray($pageLimitedRefs);
+        self::assertCount(1, $pageLimitedRefs);
+        self::assertIsArray($pageLimitedRefs[0]);
+        self::assertSame('zzz_page_draft', $pageLimitedRefs[0]['sourceId']);
+
+        $pageAll = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_shared', 'limit' => 10],
+            new ExecutionContext($tagAndPageReader, 'refauth-3b'),
+        ));
+        self::assertSame(2, $pageAll->data['count']);
+        self::assertSame(3, $pageAll->data['redacted_count']);
+        $pageAllRefs = $pageAll->data['references'];
+        self::assertIsArray($pageAllRefs);
+        self::assertCount(2, $pageAllRefs);
+
+        // 4. Fully authorized reader sees all 5 references with redacted_count=0.
+        $fullReader = $this->actor('full_reader', [
+            'entity.taxonomy.tag.read',
+            'entity.node.article.read',
+            'entity.node.page.read',
+        ]);
+        $fullResult = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_shared'],
+            new ExecutionContext($fullReader, 'refauth-4'),
+        ));
+        self::assertSame(5, $fullResult->data['count']);
+        self::assertSame(0, $fullResult->data['redacted_count']);
+        self::assertIsArray($fullResult->data['references']);
+        self::assertCount(5, $fullResult->data['references']);
+
+        // 5. EntityDeleteOperation with ONLY entity.taxonomy.tag.delete blocks deletion (referenceCount=5) with ZERO leaked samples.
+        $tagDeleterOnly = $this->actor('tag_deleter', ['entity.taxonomy.tag.delete']);
+        foreach ([false, true] as $dryRun) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.delete',
+                    ['id' => 'tag_shared'],
+                    new ExecutionContext($tagDeleterOnly, 'refauth-del-none-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+                self::fail('Expected EntityReferencedException.');
+            } catch (EntityReferencedException $e) {
+                self::assertSame('tag_shared', $e->targetId);
+                self::assertSame(5, $e->referenceCount);
+                self::assertSame([], $e->references);
+                self::assertSame('Cannot delete entity "tag_shared": still referenced by 5 entity(ies).', $e->getMessage());
+            }
+        }
+
+        // 6. EntityDeleteOperation with tag.delete + article.read_published shows ONLY published article sample.
+        $tagDelPubArticle = $this->actor('tag_del_pub_article', [
+            'entity.taxonomy.tag.delete',
+            'entity.node.article.read_published',
+        ]);
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.delete',
+                ['id' => 'tag_shared'],
+                new ExecutionContext($tagDelPubArticle, 'refauth-del-pub'),
+            ));
+            self::fail('Expected EntityReferencedException.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame(5, $e->referenceCount);
+            self::assertCount(1, $e->references);
+            self::assertSame('aaa_secret_pub', $e->references[0]->sourceId);
+            self::assertStringContainsString('Public Announcement', $e->getMessage());
+            self::assertStringNotContainsString('Secret Draft Memo', $e->getMessage());
+            self::assertStringNotContainsString('Under Review Article', $e->getMessage());
+            self::assertStringNotContainsString('Internal Page Draft', $e->getMessage());
+            self::assertStringNotContainsString('Published Page', $e->getMessage());
+        }
+
+        // 7. EntityDeleteOperation filters BEFORE applying SAMPLE_REFERENCE_LIMIT (10).
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 'tag_bulk', 'fields' => ['name' => 'Bulk Tag']],
+            new ExecutionContext($seeder, 'refauth-bulk-tag'),
+        ));
+        for ($i = 1; $i <= 12; $i++) {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                [
+                    'entity_type' => 'node',
+                    'bundle' => 'article',
+                    'id' => sprintf('aaa_bulk_%02d', $i),
+                    'fields' => ['title' => sprintf('Secret Bulk %02d', $i), 'tag_ref' => 'tag_bulk'],
+                ],
+                new ExecutionContext($seeder, 'refauth-bulk-art-' . $i),
+            ));
+        }
+        for ($i = 1; $i <= 11; $i++) {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                [
+                    'entity_type' => 'node',
+                    'bundle' => 'page',
+                    'id' => sprintf('zzz_bulk_%02d', $i),
+                    'fields' => ['title' => sprintf('Visible Page %02d', $i), 'tag_ref' => 'tag_bulk'],
+                ],
+                new ExecutionContext($seeder, 'refauth-bulk-page-' . $i),
+            ));
+        }
+
+        $tagDelPageReader = $this->actor('tag_del_page_reader', [
+            'entity.taxonomy.tag.delete',
+            'entity.node.page.read',
+        ]);
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.delete',
+                ['id' => 'tag_bulk'],
+                new ExecutionContext($tagDelPageReader, 'refauth-del-bulk'),
+            ));
+            self::fail('Expected EntityReferencedException for bulk referenced tag.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame(23, $e->referenceCount);
+            self::assertCount(10, $e->references);
+            foreach ($e->references as $sample) {
+                self::assertSame('page', $sample->sourceBundle);
+            }
+            self::assertStringNotContainsString('Secret Bulk', $e->getMessage());
+            self::assertStringContainsString('Visible Page 01', $e->getMessage());
+            self::assertStringNotContainsString('Visible Page 11', $e->getMessage());
         }
     }
 
