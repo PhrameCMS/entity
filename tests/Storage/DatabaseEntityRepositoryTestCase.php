@@ -1243,7 +1243,7 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         self::assertSame('cat_tech', $byFieldDelta['category:0']['value_string'] ?? null);
         self::assertNull($byFieldDelta['category:0']['value_int'] ?? null);
         self::assertSame(true, (bool) ($byFieldDelta['featured:0']['value_bool'] ?? false));
-        self::assertSame('2026-11-23T10:00:00Z', $byFieldDelta['published_at:0']['value_string'] ?? null);
+        self::assertSame('2026-11-23T10:00:00.000000Z', $byFieldDelta['published_at:0']['value_string'] ?? null);
         $rawRating = $byFieldDelta['rating:0']['value_float'] ?? null;
         self::assertTrue(is_float($rawRating) || is_int($rawRating) || is_numeric($rawRating));
         self::assertEqualsWithDelta(4.5, (float) $rawRating, 0.0001);
@@ -2926,5 +2926,190 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
             self::assertStringContainsString('255', $e->getMessage());
             self::assertStringContainsString('256', $e->getMessage());
         }
+    }
+
+    public function testDatetimeIndexedAndFallbackParityAcrossFractionalSecondsAndOffsets(): void
+    {
+        $setupRepo = function (bool $indexed, string $prefix): array {
+            $configManager = new ConfigManager(
+                storage: new InMemoryConfigStorage(),
+                snapshotStore: new InMemorySnapshotStore(),
+                schemaValidator: new JsonSchemaValidator(),
+                schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            );
+            $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+            $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+            $registry->saveEntityType(new EntityTypeDefinition('event', 'Event'));
+            $registry->saveBundle(new BundleDefinition('event', 'log', 'Log'));
+            $registry->saveFieldStorage(new FieldStorageDefinition('event', 'occurred_at', 'datetime', settings: ['indexed' => $indexed]));
+            $registry->saveFieldStorage(new FieldStorageDefinition('event', 'milestones', 'datetime', cardinality: -1, settings: ['indexed' => $indexed]));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('event', 'log', 'occurred_at', 'Occurred At'));
+            $registry->saveFieldInstance(new FieldInstanceDefinition('event', 'log', 'milestones', 'Milestones'));
+
+            $connection = $this->createConnection();
+            $entitiesTable = $prefix . 'entities';
+            $revisionsTable = $prefix . 'revisions';
+            $referencesTable = $prefix . 'references';
+            $fieldIndexTable = $prefix . 'field_index';
+            $uniqueTable = $prefix . 'unique_values';
+
+            $repository = new DatabaseEntityRepository(
+                connection: $connection,
+                schemaRegistry: $registry,
+                fieldTypeRegistry: $fieldTypes,
+                entitiesTable: $entitiesTable,
+                revisionsTable: $revisionsTable,
+                referencesTable: $referencesTable,
+                fieldIndexTable: $fieldIndexTable,
+                uniqueValuesTable: $uniqueTable,
+            );
+            $fieldIndex = new DatabaseEntityFieldIndex(
+                connection: $connection,
+                schemaRegistry: $registry,
+                fieldTypeRegistry: $fieldTypes,
+                entitiesTable: $entitiesTable,
+                revisionsTable: $revisionsTable,
+                referencesTable: $referencesTable,
+                fieldIndexTable: $fieldIndexTable,
+            );
+
+            $fixtures = [
+                ['id' => 'dt_frac_5', 'occurred_at' => '2026-01-01T12:00:00.5Z', 'milestones' => ['2026-01-01T12:00:00.500Z']],
+                ['id' => 'dt_whole', 'occurred_at' => '2026-01-01T12:00:00Z', 'milestones' => ['2026-01-01T12:00:00Z', '2026-01-02T00:00:00Z']],
+                ['id' => 'dt_frac_12', 'occurred_at' => '2026-01-01T12:00:00.12Z', 'milestones' => []],
+                ['id' => 'dt_null', 'occurred_at' => null, 'milestones' => []],
+                ['id' => 'dt_offset', 'occurred_at' => '2026-01-01T14:00:00.250+02:00', 'milestones' => ['2026-01-01T14:00:00.25+02:00']],
+                ['id' => 'dt_frac_1', 'occurred_at' => '2026-01-01T12:00:00.1Z', 'milestones' => ['2026-01-01T12:00:00.1Z']],
+            ];
+
+            foreach ($fixtures as $fixture) {
+                $fields = ['milestones' => $fixture['milestones']];
+                if ($fixture['occurred_at'] !== null) {
+                    $fields['occurred_at'] = $fixture['occurred_at'];
+                }
+
+                $repository->create(
+                    entityType: 'event',
+                    bundle: 'log',
+                    fields: $fields,
+                    actorId: 'usr_1',
+                    actorType: ActorType::Human,
+                    id: $fixture['id'],
+                );
+            }
+
+            return [$repository, $fieldIndex];
+        };
+
+        /** @var DatabaseEntityRepository $indexedRepo */
+        /** @var DatabaseEntityFieldIndex $fieldIndex */
+        [$indexedRepo, $fieldIndex] = $setupRepo(true, 'dt_idx_');
+        /** @var DatabaseEntityRepository $plainRepo */
+        [$plainRepo] = $setupRepo(false, 'dt_plain_');
+
+        // Public serialized RFC 3339 format remains unchanged (trimmed fractional zeros).
+        self::assertSame('2026-01-01T12:00:00Z', $indexedRepo->findById('dt_whole')?->fields['occurred_at']);
+        self::assertSame('2026-01-01T12:00:00.1Z', $indexedRepo->findById('dt_frac_1')?->fields['occurred_at']);
+        self::assertSame('2026-01-01T12:00:00.25Z', $indexedRepo->findById('dt_offset')?->fields['occurred_at']);
+
+        $queries = [
+            'sort asc chronological' => [
+                new EntityQuery('event', 'log', sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_whole', 'dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
+            'sort desc chronological' => [
+                new EntityQuery('event', 'log', sort: [['field' => 'occurred_at', 'direction' => 'desc']]),
+                ['dt_frac_5', 'dt_offset', 'dt_frac_12', 'dt_frac_1', 'dt_whole', 'dt_null'],
+            ],
+            'eq with +02:00 offset' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['eq' => '2026-01-01T14:00:00+02:00']]),
+                ['dt_whole'],
+            ],
+            'eq shorthand with lowercase t/z and trailing zeros' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => '2026-01-01t12:00:00.500z']),
+                ['dt_frac_5'],
+            ],
+            'neq with +02:00 offset' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['neq' => '2026-01-01T14:00:00+02:00']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
+            'lt fractional .12Z' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['lt' => '2026-01-01T12:00:00.12Z']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_whole', 'dt_frac_1'],
+            ],
+            'lte with +02:00 offset and trailing zero' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['lte' => '2026-01-01T14:00:00.120+02:00']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_whole', 'dt_frac_1', 'dt_frac_12'],
+            ],
+            'gt whole second Z' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['gt' => '2026-01-01T12:00:00Z']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
+            'gte lowercase t/z with full microseconds' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['gte' => '2026-01-01t12:00:00.250000z']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_offset', 'dt_frac_5'],
+            ],
+            'closed range across mixed formats' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['gte' => '2026-01-01T12:00:00.1Z', 'lte' => '2026-01-01T14:00:00.25+02:00']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_frac_1', 'dt_frac_12', 'dt_offset'],
+            ],
+            'in with offset, lowercase, and trailing zeros' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['in' => ['2026-01-01T14:00:00+02:00', '2026-01-01t12:00:00.50z', '2026-01-01T12:00:00.100Z']]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_whole', 'dt_frac_1', 'dt_frac_5'],
+            ],
+            'shorthand list with null and offset' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['2026-01-01T14:00:00+02:00', null]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_whole'],
+            ],
+            'invalid datetime eq returns empty' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['eq' => 'not-a-date']]),
+                [],
+            ],
+            'invalid datetime neq returns all' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['neq' => 'not-a-date']], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_whole', 'dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
+            'contains evaluates against public RFC 3339 format' => [
+                new EntityQuery('event', 'log', filters: ['occurred_at' => ['contains' => '2026-01-01T12:00:00Z']]),
+                ['dt_whole'],
+            ],
+            'multi-value datetime eq with +02:00 offset' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => '2026-01-01T14:00:00+02:00']),
+                ['dt_whole'],
+            ],
+            'multi-value datetime in with lowercase t/z' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => ['in' => ['2026-01-01t12:00:00.250z', '2026-01-01t12:00:00.5z']]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_offset', 'dt_frac_5'],
+            ],
+            'multi-value datetime exact list eq with +02:00 offset' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => ['eq' => ['2026-01-01T14:00:00+02:00', '2026-01-02T00:00:00Z']]]),
+                ['dt_whole'],
+            ],
+            'multi-value datetime exact list neq with lowercase t/z' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => ['neq' => ['2026-01-01t12:00:00z', '2026-01-02t00:00:00z']]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
+        ];
+
+        $assertParity = static function () use ($queries, $indexedRepo, $plainRepo): void {
+            foreach ($queries as $label => [$query, $expectedIds]) {
+                $indexedPage = $indexedRepo->list($query);
+                $plainPage = $plainRepo->list($query);
+
+                $indexedIds = array_map(static fn($r): string => $r->id, $indexedPage->items);
+                $plainIds = array_map(static fn($r): string => $r->id, $plainPage->items);
+
+                self::assertSame($expectedIds, $indexedIds, sprintf('Indexed mismatch for "%s".', $label));
+                self::assertSame($expectedIds, $plainIds, sprintf('PHP fallback mismatch for "%s".', $label));
+                self::assertSame($plainPage->total, $indexedPage->total, sprintf('Total mismatch for "%s".', $label));
+            }
+        };
+
+        $assertParity();
+
+        // Rebuilding the index produces fixed-width UTC microseconds and preserves exact parity.
+        self::assertSame(10, $fieldIndex->rebuild('event'));
+        $assertParity();
     }
 }

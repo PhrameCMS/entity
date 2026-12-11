@@ -10,6 +10,7 @@ use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Internal\DateTimeCanonicalizer;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\MachineNameValidator;
@@ -245,7 +246,7 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
 
                 $delta = 0;
                 foreach ($rawValue as $item) {
-                    $entry = self::buildEntry($fieldName, $delta, $valueColumn, $item);
+                    $entry = self::buildEntry($fieldName, $delta, $valueColumn, $storage->type, $item);
                     if ($entry !== null) {
                         $entries[] = $entry;
                         $delta++;
@@ -255,7 +256,7 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
                 continue;
             }
 
-            $entry = self::buildEntry($fieldName, 0, $valueColumn, $rawValue);
+            $entry = self::buildEntry($fieldName, 0, $valueColumn, $storage->type, $rawValue);
             if ($entry !== null) {
                 $entries[] = $entry;
             }
@@ -280,6 +281,7 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
         string $fieldName,
         int $delta,
         string $valueColumn,
+        string $fieldType,
         mixed $value,
     ): ?array {
         if ($value === null) {
@@ -293,6 +295,15 @@ final class DatabaseEntityFieldIndex implements EntityFieldIndexInterface
 
         switch ($valueColumn) {
             case 'value_string':
+                if ($fieldType === 'datetime') {
+                    $canonical = DateTimeCanonicalizer::toFixedWidthUtc($value);
+                    if ($canonical === null) {
+                        return null;
+                    }
+                    $valueString = $canonical;
+                    break;
+                }
+
                 if (!is_string($value)) {
                     return null;
                 }
