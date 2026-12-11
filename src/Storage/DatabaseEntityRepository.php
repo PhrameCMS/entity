@@ -50,7 +50,7 @@ use Throwable;
 
 final class DatabaseEntityRepository implements EntityRepositoryInterface, EntityReferenceIndexInterface
 {
-    private const string UTC_FORMAT = 'Y-m-d\TH:i:s.u\Z';
+    private const string UTC_FORMAT = DateTimeCanonicalizer::FIXED_UTC_FORMAT;
 
     private readonly ClockInterface $clock;
 
@@ -1484,11 +1484,11 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $matched = match ($op) {
                 '=', 'eq' => self::matchesEqualityOrListMembership(
                     $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                    $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
                 ),
                 '!=', 'neq' => !self::matchesEqualityOrListMembership(
                     $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                    $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
                 ),
                 '<', 'lt' => self::compareFilterScalar(
                     $comparableActual,

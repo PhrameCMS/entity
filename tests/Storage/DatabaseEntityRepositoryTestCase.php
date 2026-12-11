@@ -3082,6 +3082,14 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
                 new EntityQuery('event', 'log', filters: ['milestones' => ['in' => ['2026-01-01t12:00:00.250z', '2026-01-01t12:00:00.5z']]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
                 ['dt_offset', 'dt_frac_5'],
             ],
+            'multi-value datetime exact list eq with +02:00 offset' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => ['eq' => ['2026-01-01T14:00:00+02:00', '2026-01-02T00:00:00Z']]]),
+                ['dt_whole'],
+            ],
+            'multi-value datetime exact list neq with lowercase t/z' => [
+                new EntityQuery('event', 'log', filters: ['milestones' => ['neq' => ['2026-01-01t12:00:00z', '2026-01-02t00:00:00z']]], sort: [['field' => 'occurred_at', 'direction' => 'asc']]),
+                ['dt_null', 'dt_frac_1', 'dt_frac_12', 'dt_offset', 'dt_frac_5'],
+            ],
         ];
 
         $assertParity = static function () use ($queries, $indexedRepo, $plainRepo): void {
