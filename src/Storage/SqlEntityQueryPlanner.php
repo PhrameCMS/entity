@@ -8,6 +8,7 @@ use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Schema\IdentifierValidator;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Internal\DateTimeCanonicalizer;
+use PhrameCms\Entity\Internal\EntityFilterNormalizer;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
@@ -56,6 +57,8 @@ final class SqlEntityQueryPlanner
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
+        $normalizedFilters = EntityFilterNormalizer::normalizeAll($query->filters);
+
         $quote = static fn(string $identifier): string => self::quoteIdentifier($identifier, $driverName);
 
         $qEntities = $quote($entitiesTable);
@@ -75,32 +78,14 @@ final class SqlEntityQueryPlanner
 
         $filterAliasCounter = 0;
 
-        foreach ($query->filters as $rawField => $condition) {
-            $field = (string) $rawField;
-            $operations = self::normalizeFilterCondition($condition, $field);
+        foreach ($normalizedFilters as $field => $operations) {
+            if (isset(self::BASE_COLUMN_MAP[$field])) {
+                $baseColumn = self::BASE_COLUMN_MAP[$field];
+                $columnRef = 'e.' . $quote($baseColumn);
+                $isDatetimeColumn = $baseColumn === 'created_at' || $baseColumn === 'updated_at';
 
-            if (isset($attachedStorages[$field])) {
-                $storage = $attachedStorages[$field];
-                $valueColumn = DatabaseEntityFieldIndex::valueColumnForType($storage->type);
-
-                if (!$storage->isIndexed() || $valueColumn === null) {
-                    return null;
-                }
-
-                foreach ($operations as [$operator, $operand]) {
-                    $compiled = self::compileIndexedFieldPredicate(
-                        query: $query,
-                        fieldName: $field,
-                        storage: $storage,
-                        valueColumn: $valueColumn,
-                        operator: $operator,
-                        operand: $operand,
-                        qFieldIndex: $qFieldIndex,
-                        quote: $quote,
-                        driverName: $driverName,
-                        aliasCounter: $filterAliasCounter,
-                    );
-
+                foreach ($operations as $operation) {
+                    $compiled = self::compileBaseColumnPredicate($columnRef, $operation, $driverName, $isDatetimeColumn);
                     if ($compiled === null) {
                         return null;
                     }
@@ -114,16 +99,30 @@ final class SqlEntityQueryPlanner
                 continue;
             }
 
-            if (!isset(self::BASE_COLUMN_MAP[$field])) {
+            if (!isset($attachedStorages[$field])) {
                 return null;
             }
 
-            $baseColumn = self::BASE_COLUMN_MAP[$field];
-            $columnRef = 'e.' . $quote($baseColumn);
-            $isDatetimeColumn = $baseColumn === 'created_at' || $baseColumn === 'updated_at';
+            $storage = $attachedStorages[$field];
+            $valueColumn = DatabaseEntityFieldIndex::valueColumnForType($storage->type);
 
-            foreach ($operations as [$operator, $operand]) {
-                $compiled = self::compileBaseColumnPredicate($columnRef, $operator, $operand, $driverName, $isDatetimeColumn);
+            if (!$storage->isIndexed() || $valueColumn === null) {
+                return null;
+            }
+
+            foreach ($operations as $operation) {
+                $compiled = self::compileIndexedFieldPredicate(
+                    query: $query,
+                    fieldName: $field,
+                    storage: $storage,
+                    valueColumn: $valueColumn,
+                    operation: $operation,
+                    qFieldIndex: $qFieldIndex,
+                    quote: $quote,
+                    driverName: $driverName,
+                    aliasCounter: $filterAliasCounter,
+                );
+
                 if ($compiled === null) {
                     return null;
                 }
@@ -261,70 +260,21 @@ final class SqlEntityQueryPlanner
     }
 
     /**
-     * @return list<array{'='|'!='|'<'|'<='|'>'|'>='|'in'|'contains', mixed}>
-     *
-     * @throws EntityException
-     */
-    private static function normalizeFilterCondition(mixed $condition, string $field): array
-    {
-        if (!is_array($condition)) {
-            return [['=', $condition]];
-        }
-
-        if (array_is_list($condition)) {
-            return [['in', $condition]];
-        }
-
-        $operations = [];
-        foreach ($condition as $rawOperator => $operand) {
-            $op = strtolower(trim((string) $rawOperator));
-
-            $normalizedOp = match ($op) {
-                '=', 'eq' => '=',
-                '!=', 'neq' => '!=',
-                '<', 'lt' => '<',
-                '<=', 'lte' => '<=',
-                '>', 'gt' => '>',
-                '>=', 'gte' => '>=',
-                'in' => is_array($operand)
-                    ? 'in'
-                    : throw new EntityException(sprintf('Filter operator "in" on field "%s" requires an array.', $field)),
-                'contains' => is_string($operand)
-                    ? 'contains'
-                    : throw new EntityException(sprintf(
-                        'Filter operator "contains" on field "%s" requires a string operand, got %s.',
-                        $field,
-                        get_debug_type($operand),
-                    )),
-                default => throw new EntityException(sprintf(
-                    'Unsupported filter operator "%s" on field "%s".',
-                    (string) $rawOperator,
-                    $field,
-                )),
-            };
-
-            $operations[] = [$normalizedOp, $operand];
-        }
-
-        return $operations;
-    }
-
-    /**
-     * @param '='|'!='|'<'|'<='|'>'|'>='|'in'|'contains' $operator
+     * @param array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string} $operation
      *
      * @return array{string, list<mixed>}|null
      */
     private static function compileBaseColumnPredicate(
         string $columnRef,
-        string $operator,
-        mixed $operand,
+        array $operation,
         string $driverName,
         bool $isDatetimeColumn = false,
     ): ?array {
         $cmpRef = self::stringComparisonExpr($columnRef, $driverName);
         $placeholder = self::stringParamPlaceholder($driverName);
 
-        if ($operator === '=') {
+        if ($operation[0] === '=') {
+            $operand = $operation[1];
             if (!is_string($operand)) {
                 return ['1 = 0', []];
             }
@@ -334,7 +284,8 @@ final class SqlEntityQueryPlanner
             return [sprintf('%s = %s', $cmpRef, $placeholder), [$bound]];
         }
 
-        if ($operator === '!=') {
+        if ($operation[0] === '!=') {
+            $operand = $operation[1];
             if (!is_string($operand)) {
                 return ['1 = 1', []];
             }
@@ -344,23 +295,20 @@ final class SqlEntityQueryPlanner
             return [sprintf('%s != %s', $cmpRef, $placeholder), [$bound]];
         }
 
-        if ($operator === '<' || $operator === '<=' || $operator === '>' || $operator === '>=') {
+        if ($operation[0] === '<' || $operation[0] === '<=' || $operation[0] === '>' || $operation[0] === '>=') {
+            $operand = $operation[1];
             if (!is_string($operand)) {
                 return ['1 = 0', []];
             }
 
             $bound = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($operand) ?? $operand) : $operand;
 
-            return [sprintf('%s %s %s', $cmpRef, $operator, $placeholder), [$bound]];
+            return [sprintf('%s %s %s', $cmpRef, $operation[0], $placeholder), [$bound]];
         }
 
-        if ($operator === 'in') {
-            if (!is_array($operand)) {
-                return ['1 = 0', []];
-            }
-
+        if ($operation[0] === 'in') {
             $candidates = [];
-            foreach ($operand as $item) {
+            foreach ($operation[1] as $item) {
                 if (is_string($item)) {
                     $candidates[] = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($item) ?? $item) : $item;
                 }
@@ -376,27 +324,24 @@ final class SqlEntityQueryPlanner
         }
 
         // contains
-        if (!is_string($operand)) {
-            return ['1 = 0', []];
-        }
-
-        if ($operand === '') {
+        $needle = $operation[1];
+        if ($needle === '') {
             return ['1 = 1', []];
         }
 
-        if (!self::isAscii($operand)) {
+        if (!self::isAscii($needle)) {
             return null;
         }
 
         return [
             self::containsPredicate($columnRef, $driverName),
-            ['%' . self::escapeLike(strtolower($operand)) . '%'],
+            ['%' . self::escapeLike(strtolower($needle)) . '%'],
         ];
     }
 
     /**
      * @param 'value_string'|'value_int'|'value_float'|'value_bool' $valueColumn
-     * @param '='|'!='|'<'|'<='|'>'|'>='|'in'|'contains' $operator
+     * @param array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string} $operation
      * @param callable(string): string $quote
      *
      * @return array{string, list<mixed>}|null
@@ -406,8 +351,7 @@ final class SqlEntityQueryPlanner
         string $fieldName,
         FieldStorageDefinition $storage,
         string $valueColumn,
-        string $operator,
-        mixed $operand,
+        array $operation,
         string $qFieldIndex,
         callable $quote,
         string $driverName,
@@ -439,7 +383,8 @@ final class SqlEntityQueryPlanner
         /** @var list<mixed> $baseParams */
         $baseParams = [$query->entityType, $query->bundle, $fieldName];
 
-        if ($operator === '=') {
+        if ($operation[0] === '=') {
+            $operand = $operation[1];
             if ($operand === null) {
                 if ($storage->isMultiple()) {
                     return null;
@@ -463,7 +408,8 @@ final class SqlEntityQueryPlanner
             ];
         }
 
-        if ($operator === '!=') {
+        if ($operation[0] === '!=') {
+            $operand = $operation[1];
             if ($operand === null) {
                 if ($storage->isMultiple()) {
                     return null;
@@ -487,7 +433,8 @@ final class SqlEntityQueryPlanner
             ];
         }
 
-        if ($operator === '<' || $operator === '<=' || $operator === '>' || $operator === '>=') {
+        if ($operation[0] === '<' || $operation[0] === '<=' || $operation[0] === '>' || $operation[0] === '>=') {
+            $operand = $operation[1];
             if ($storage->isMultiple() || $valueColumn === 'value_bool') {
                 return ['1 = 0', []];
             }
@@ -502,7 +449,7 @@ final class SqlEntityQueryPlanner
                     : $operand;
 
                 return [
-                    sprintf('EXISTS (%s AND %s %s %s)', $existsBase, $cmpValueRef, $operator, $cmpPlaceholder),
+                    sprintf('EXISTS (%s AND %s %s %s)', $existsBase, $cmpValueRef, $operation[0], $cmpPlaceholder),
                     [...$baseParams, $bound],
                 ];
             }
@@ -513,7 +460,7 @@ final class SqlEntityQueryPlanner
                     $baseParams,
                     $alias,
                     $qValueCol,
-                    $operator,
+                    $operation[0],
                     $operand,
                 );
             }
@@ -524,13 +471,14 @@ final class SqlEntityQueryPlanner
             }
 
             return [
-                sprintf('EXISTS (%s AND %s.%s %s ?)', $existsBase, $alias, $qValueCol, $operator),
+                sprintf('EXISTS (%s AND %s.%s %s ?)', $existsBase, $alias, $qValueCol, $operation[0]),
                 [...$baseParams, (float) $operand],
             ];
         }
 
-        if ($operator === 'in') {
-            if (!is_array($operand) || $operand === []) {
+        if ($operation[0] === 'in') {
+            $operand = $operation[1];
+            if ($operand === []) {
                 return ['1 = 0', []];
             }
 
@@ -598,7 +546,8 @@ final class SqlEntityQueryPlanner
         }
 
         // contains
-        if (!is_string($operand) || $valueColumn !== 'value_string') {
+        $needle = $operation[1];
+        if ($valueColumn !== 'value_string') {
             return ['1 = 0', []];
         }
 
@@ -606,20 +555,20 @@ final class SqlEntityQueryPlanner
             return null;
         }
 
-        if ($operand === '') {
+        if ($needle === '') {
             return [
                 sprintf('EXISTS (%s AND %s.%s IS NOT NULL)', $existsBase, $alias, $qValueCol),
                 $baseParams,
             ];
         }
 
-        if (!self::isAscii($operand)) {
+        if (!self::isAscii($needle)) {
             return null;
         }
 
         return [
             sprintf('EXISTS (%s AND %s)', $existsBase, self::containsPredicate($rawValueRef, $driverName)),
-            [...$baseParams, '%' . self::escapeLike(strtolower($operand)) . '%'],
+            [...$baseParams, '%' . self::escapeLike(strtolower($needle)) . '%'],
         ];
     }
 

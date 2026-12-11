@@ -132,7 +132,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
                                 'name' => [
                                     'type' => 'string',
                                     'pattern' => EntityOperationSchemas::MACHINE_NAME_PATTERN,
-                                    'description' => 'Field machine name shared across bundles of this entity type.',
+                                    'description' => 'Field machine name shared across bundles of this entity type. Reserved base column names (id, entity_type, bundle, revision_id, state, created_at, updated_at, created_by, updated_by) are not allowed.',
                                 ],
                                 'type' => [
                                     'type' => 'string',

@@ -33,6 +33,7 @@ use PhrameCms\Entity\Exception\InvalidWorkflowTransitionException;
 use PhrameCms\Entity\Internal\DateTimeCanonicalizer;
 use PhrameCms\Entity\Internal\EntityFieldCodec;
 use PhrameCms\Entity\Internal\EntityFieldValidator;
+use PhrameCms\Entity\Internal\EntityFilterNormalizer;
 use PhrameCms\Entity\Internal\UniqueValueHasher;
 use PhrameCms\Entity\Model\EntityPage;
 use PhrameCms\Entity\Model\EntityQuery;
@@ -242,6 +243,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     public function list(EntityQuery $query): EntityPage
     {
         $this->schemaInstaller->ensureSchema();
+        $normalizedFilters = EntityFilterNormalizer::normalizeAll($query->filters);
 
         if ($this->connection->driverName() !== 'memory') {
             $plan = $this->tryPlanIndexedSqlQuery($query);
@@ -287,7 +289,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $matched = [];
         foreach ($rows as $row) {
             $record = $this->hydrateEntityRow($row, $labelTemplate);
-            if ($this->matchesFilters($record, $query->filters, $datetimeFields)) {
+            if ($this->matchesFilters($record, $normalizedFilters, $datetimeFields)) {
                 $matched[] = $record;
             }
         }
@@ -296,8 +298,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         usort($matched, static function (EntityRecord $left, EntityRecord $right) use ($sortClauses, $datetimeFields): int {
             foreach ($sortClauses as $clause) {
                 $field = $clause['field'];
-                $leftValue = self::resolveSortValue($left, $field);
-                $rightValue = self::resolveSortValue($right, $field);
+                $leftValue = self::resolveQueryFieldValue($left, $field);
+                $rightValue = self::resolveQueryFieldValue($right, $field);
                 if (isset($datetimeFields[$field])) {
                     $leftValue = self::canonicalizeDatetimeComparisonValue($leftValue);
                     $rightValue = self::canonicalizeDatetimeComparisonValue($rightValue);
@@ -1435,20 +1437,17 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     }
 
     /**
-     * @param array<string, mixed> $filters
+     * @param array<string, list<array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string}>> $normalizedFilters
      * @param array<string, true> $datetimeFields
-     *
-     * @throws EntityException
      */
-    private function matchesFilters(EntityRecord $record, array $filters, array $datetimeFields = []): bool
+    private function matchesFilters(EntityRecord $record, array $normalizedFilters, array $datetimeFields = []): bool
     {
-        foreach ($filters as $field => $condition) {
-            $fieldName = (string) $field;
-            $actual = self::resolveFilterValue($record, $fieldName);
-            $isDatetimeField = isset($datetimeFields[$fieldName])
-                || (!array_key_exists($fieldName, $record->fields) && in_array($fieldName, ['createdAt', 'created_at', 'updatedAt', 'updated_at'], true));
+        foreach ($normalizedFilters as $fieldName => $operations) {
+            $actual = self::resolveQueryFieldValue($record, $fieldName);
+            $isDatetimeField = in_array($fieldName, ['createdAt', 'created_at', 'updatedAt', 'updated_at'], true)
+                || isset($datetimeFields[$fieldName]);
 
-            if (!$this->evaluateFilterCondition($actual, $condition, $fieldName, $isDatetimeField)) {
+            if (!$this->evaluateFilterOperations($actual, $operations, $isDatetimeField)) {
                 return false;
             }
         }
@@ -1457,76 +1456,58 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     }
 
     /**
-     * @throws EntityException
+     * @param list<array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string}> $operations
      */
-    private function evaluateFilterCondition(
+    private function evaluateFilterOperations(
         mixed $actual,
-        mixed $condition,
-        string $field,
+        array $operations,
         bool $isDatetimeField = false,
     ): bool {
         $comparableActual = $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($actual) : $actual;
 
-        if (!is_array($condition)) {
-            $expected = $isDatetimeField ? self::canonicalizeDatetimeOperand($condition) : $condition;
-
-            return self::matchesEqualityOrListMembership($comparableActual, $expected);
-        }
-
-        if (array_is_list($condition)) {
-            $candidates = $isDatetimeField ? self::canonicalizeDatetimeOperands($condition) : $condition;
-
-            return self::matchesIn($comparableActual, $candidates);
-        }
-
-        foreach ($condition as $operator => $operand) {
-            $op = strtolower(trim((string) $operator));
-            $matched = match ($op) {
-                '=', 'eq' => self::matchesEqualityOrListMembership(
-                    $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
-                ),
-                '!=', 'neq' => !self::matchesEqualityOrListMembership(
-                    $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
-                ),
-                '<', 'lt' => self::compareFilterScalar(
-                    $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
-                ) === -1,
-                '<=', 'lte' => in_array(
-                    self::compareFilterScalar(
+        foreach ($operations as $operation) {
+            if ($operation[0] === 'in') {
+                $candidates = $isDatetimeField ? self::canonicalizeDatetimeOperands($operation[1]) : $operation[1];
+                $matched = self::matchesIn($comparableActual, $candidates);
+            } elseif ($operation[0] === 'contains') {
+                $matched = self::matchesContains($actual, $operation[1]);
+            } else {
+                $operand = $operation[1];
+                $matched = match ($operation[0]) {
+                    '=' => self::matchesEqualityOrListMembership(
+                        $comparableActual,
+                        $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
+                    ),
+                    '!=' => !self::matchesEqualityOrListMembership(
+                        $comparableActual,
+                        $isDatetimeField ? self::canonicalizeDatetimeComparisonValue($operand) : $operand,
+                    ),
+                    '<' => self::compareFilterScalar(
                         $comparableActual,
                         $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                    ) === -1,
+                    '<=' => in_array(
+                        self::compareFilterScalar(
+                            $comparableActual,
+                            $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                        ),
+                        [-1, 0],
+                        true,
                     ),
-                    [-1, 0],
-                    true,
-                ),
-                '>', 'gt' => self::compareFilterScalar(
-                    $comparableActual,
-                    $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
-                ) === 1,
-                '>=', 'gte' => in_array(
-                    self::compareFilterScalar(
+                    '>' => self::compareFilterScalar(
                         $comparableActual,
                         $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                    ) === 1,
+                    '>=' => in_array(
+                        self::compareFilterScalar(
+                            $comparableActual,
+                            $isDatetimeField ? self::canonicalizeDatetimeOperand($operand) : $operand,
+                        ),
+                        [0, 1],
+                        true,
                     ),
-                    [0, 1],
-                    true,
-                ),
-                'in' => is_array($operand)
-                    ? self::matchesIn(
-                        $comparableActual,
-                        $isDatetimeField ? self::canonicalizeDatetimeOperands($operand) : $operand,
-                    )
-                    : throw new EntityException(sprintf('Filter operator "in" on field "%s" requires an array.', $field)),
-                'contains' => self::matchesContains($actual, $operand, $field),
-                default => throw new EntityException(sprintf(
-                    'Unsupported filter operator "%s" on field "%s".',
-                    (string) $operator,
-                    $field,
-                )),
-            };
+                };
+            }
 
             if (!$matched) {
                 return false;
@@ -1640,19 +1621,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         return false;
     }
 
-    /**
-     * @throws EntityException
-     */
-    private static function matchesContains(mixed $actual, mixed $needle, string $field): bool
+    private static function matchesContains(mixed $actual, string $needle): bool
     {
-        if (!is_string($needle)) {
-            throw new EntityException(sprintf(
-                'Filter operator "contains" on field "%s" requires a string operand, got %s.',
-                $field,
-                get_debug_type($needle),
-            ));
-        }
-
         if (is_string($actual)) {
             return $needle === '' || mb_stripos($actual, $needle, 0, 'UTF-8') !== false;
         }
@@ -1703,27 +1673,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         return null;
     }
 
-    private static function resolveFilterValue(EntityRecord $record, string $field): mixed
-    {
-        if (array_key_exists($field, $record->fields)) {
-            return $record->fields[$field];
-        }
-
-        return match ($field) {
-            'id' => $record->id,
-            'entityType', 'entity_type' => $record->entityType,
-            'bundle' => $record->bundle,
-            'revisionId', 'revision_id' => $record->revisionId,
-            'state' => $record->state->value,
-            'createdAt', 'created_at' => $record->createdAt->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT),
-            'updatedAt', 'updated_at' => $record->updatedAt->setTimezone(new DateTimeZone('UTC'))->format(self::UTC_FORMAT),
-            'createdBy', 'created_by' => $record->createdBy,
-            'updatedBy', 'updated_by' => $record->updatedBy,
-            default => null,
-        };
-    }
-
-    private static function resolveSortValue(EntityRecord $record, string $field): mixed
+    private static function resolveQueryFieldValue(EntityRecord $record, string $field): mixed
     {
         return match ($field) {
             'id' => $record->id,

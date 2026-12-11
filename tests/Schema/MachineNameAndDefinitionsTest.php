@@ -468,4 +468,53 @@ final class MachineNameAndDefinitionsTest extends TestCase
             label: 'Title',
         );
     }
+
+    public function testReservedFieldNameHelperIdentifiesAllBaseColumnNames(): void
+    {
+        self::assertSame([
+            'id',
+            'entity_type',
+            'bundle',
+            'revision_id',
+            'state',
+            'created_at',
+            'updated_at',
+            'created_by',
+            'updated_by',
+        ], FieldStorageDefinition::RESERVED_FIELD_NAMES);
+
+        foreach (FieldStorageDefinition::RESERVED_FIELD_NAMES as $reserved) {
+            self::assertTrue(FieldStorageDefinition::isReservedFieldName($reserved));
+        }
+
+        foreach (['title', 'state_code', 'entity_id', 'bundle_name', 'created_on'] as $allowed) {
+            self::assertFalse(FieldStorageDefinition::isReservedFieldName($allowed));
+        }
+    }
+
+    #[DataProvider('reservedFieldNamesProvider')]
+    public function testFieldStorageDefinitionRejectsReservedBaseColumnNames(string $reservedName): void
+    {
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage(sprintf(
+            'Field name "%s" on entity type "content" is reserved for base entity columns',
+            $reservedName,
+        ));
+
+        new FieldStorageDefinition(
+            entityType: 'content',
+            name: $reservedName,
+            type: 'string',
+        );
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function reservedFieldNamesProvider(): iterable
+    {
+        foreach (FieldStorageDefinition::RESERVED_FIELD_NAMES as $reserved) {
+            yield $reserved => [$reserved];
+        }
+    }
 }
