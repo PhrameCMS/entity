@@ -50,8 +50,8 @@ final class SqlEntityQueryPlannerTest extends TestCase
     public function testPlansIndexedQueriesOnUrlEmailAndColorFields(): void
     {
         $storages = [
-            'website' => new FieldStorageDefinition('content', 'website', 'url', settings: ['indexed' => true]),
-            'contact_email' => new FieldStorageDefinition('content', 'contact_email', 'email', settings: ['indexed' => true]),
+            'website' => new FieldStorageDefinition('content', 'website', 'url', settings: ['indexed' => true, 'maxLength' => 255]),
+            'contact_email' => new FieldStorageDefinition('content', 'contact_email', 'email', settings: ['indexed' => true, 'maxLength' => 255]),
             'accent_color' => new FieldStorageDefinition('content', 'accent_color', 'color', settings: ['indexed' => true]),
         ];
 

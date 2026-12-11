@@ -164,7 +164,8 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
             ConfigEntitySchemaRegistry::assertUniqueConstraintSupported($storage, $definition);
         }
 
-        $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
+        $compiledSchema = $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
+        ConfigEntitySchemaRegistry::assertIndexedStringLengthSupported($storage, $compiledSchema, $definition);
 
         $before = $existing?->toArray();
         $after = $definition->toArray();

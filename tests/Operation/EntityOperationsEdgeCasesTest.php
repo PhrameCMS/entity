@@ -1694,6 +1694,90 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         return $value;
     }
 
+    public function testFieldStorageCreateAndAttachOperationsEnforceIndexedMaxLength255OnDryRunAndLive(): void
+    {
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'idx-op-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'idx-op-2')));
+
+        // 1. field_storage.create rejects unbounded indexed slug/url/email and >255 string on both dry-run and live.
+        foreach ([false, true] as $dryRun) {
+            foreach ([
+                ['name' => 'bad_slug', 'type' => 'slug', 'settings' => ['indexed' => true]],
+                ['name' => 'bad_url', 'type' => 'url', 'settings' => ['indexed' => true]],
+                ['name' => 'bad_email', 'type' => 'email', 'settings' => ['indexed' => true]],
+                ['name' => 'bad_string', 'type' => 'string', 'settings' => ['indexed' => true, 'maxLength' => 256]],
+            ] as $idx => $spec) {
+                $rejected = false;
+                try {
+                    $this->bus->execute(new OperationRequest(
+                        'field_storage.create',
+                        ['entity_type' => 'node', ...$spec],
+                        new ExecutionContext($this->actor, 'idx-op-bad-' . $idx . '-' . (int) $dryRun, dryRun: $dryRun),
+                    ));
+                } catch (EntityException $e) {
+                    $rejected = true;
+                    self::assertStringContainsString('255', $e->getMessage());
+                }
+                self::assertTrue($rejected, sprintf('Expected EntityException for %s (dryRun=%s).', $spec['name'], $dryRun ? 'true' : 'false'));
+            }
+        }
+
+        // 2. Valid indexed storage succeeds, and field_instance.attach rejects maxLength > 255 on dry-run and live.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'homepage', 'type' => 'url', 'settings' => ['indexed' => true, 'maxLength' => 255]],
+            new ExecutionContext($this->actor, 'idx-op-good-url'),
+        ));
+
+        foreach ([false, true] as $dryRun) {
+            $rejected = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_instance.attach',
+                    [
+                        'entity_type' => 'node',
+                        'bundle' => 'article',
+                        'field_name' => 'homepage',
+                        'label' => 'Homepage',
+                        'constraints' => ['maxLength' => 300],
+                    ],
+                    new ExecutionContext($this->actor, 'idx-op-attach-bad-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $rejected = true;
+                self::assertStringContainsString('300', $e->getMessage());
+            }
+            self::assertTrue($rejected);
+        }
+
+        // 3. Toggling an existing unindexed storage to indexed=true via field_storage.create fails on dry-run and live if attached instance has maxLength > 255.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'summary', 'type' => 'string'],
+            new ExecutionContext($this->actor, 'idx-op-sum-1'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'summary', 'label' => 'Summary', 'constraints' => ['maxLength' => 400]],
+            new ExecutionContext($this->actor, 'idx-op-sum-2'),
+        ));
+
+        foreach ([false, true] as $dryRun) {
+            $rejected = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_storage.create',
+                    ['entity_type' => 'node', 'name' => 'summary', 'type' => 'string', 'settings' => ['indexed' => true]],
+                    new ExecutionContext($this->actor, 'idx-op-sum-toggle-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $rejected = true;
+                self::assertStringContainsString('400', $e->getMessage());
+            }
+            self::assertTrue($rejected);
+        }
+    }
+
     private function actor(string $id): ActorInterface
     {
         return new class ($id) implements ActorInterface {
