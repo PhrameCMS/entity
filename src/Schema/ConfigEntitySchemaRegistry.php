@@ -946,6 +946,32 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
     }
 
     /**
+     * Rolls back configuration to a previously created schema snapshot.
+     *
+     * @throws EntityException
+     */
+    public function rollbackSchemaSnapshot(
+        string $snapshotId,
+        ?string $actorId = null,
+        ?string $reason = null,
+    ): void {
+        try {
+            $this->configManager->rollback(
+                snapshotId: $snapshotId,
+                actorId: $actorId ?? $this->actorId,
+                dryRun: false,
+                reason: $reason,
+            );
+        } catch (ConfigException $e) {
+            throw new EntityException(
+                sprintf('Failed to roll back schema snapshot "%s": %s', $snapshotId, $e->getMessage()),
+                (int) $e->getCode(),
+                $e,
+            );
+        }
+    }
+
+    /**
      * @param array<string, FieldInstanceDefinition> $instances
      *
      * @return list<string>
