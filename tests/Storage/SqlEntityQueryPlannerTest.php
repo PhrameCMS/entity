@@ -85,6 +85,77 @@ final class SqlEntityQueryPlannerTest extends TestCase
         );
     }
 
+    public function testNormalizesDatetimeFilterOperandsToFixedWidthUtcMicroseconds(): void
+    {
+        $storages = [
+            'published_at' => new FieldStorageDefinition('content', 'published_at', 'datetime', settings: ['indexed' => true]),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'content',
+            bundle: 'article',
+            filters: [
+                'published_at' => [
+                    'eq' => '2026-01-01T14:00:00+02:00',
+                    'neq' => '2026-01-01t12:00:00.5z',
+                    'lt' => '2026-01-01T12:00:00.12Z',
+                    'lte' => '2026-01-01T12:00:00.500Z',
+                    'gt' => '2026-01-01T12:00:00Z',
+                    'gte' => '2026-01-01T12:00:00.1Z',
+                    'in' => ['2026-01-01T14:00:00+02:00', '2026-01-01t12:00:00.120z'],
+                ],
+            ],
+            sort: [['field' => 'published_at', 'direction' => 'asc']],
+        );
+
+        $plan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'sqlite', $storages);
+        self::assertNotNull($plan);
+        self::assertSame(
+            [
+                'content', 'article',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.000000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.500000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.120000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.500000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.000000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.100000Z',
+                'content', 'article', 'published_at', '2026-01-01T12:00:00.000000Z', '2026-01-01T12:00:00.120000Z',
+            ],
+            $plan->countParams,
+        );
+
+        // Non-datetime string on eq/neq yields constant false/true predicates.
+        $invalidEqPlan = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['published_at' => ['eq' => 'not-a-date']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($invalidEqPlan);
+        self::assertStringContainsString('1 = 0', $invalidEqPlan->countSql);
+
+        $invalidNeqPlan = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['published_at' => ['neq' => 'not-a-date']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNotNull($invalidNeqPlan);
+        self::assertStringContainsString('1 = 1', $invalidNeqPlan->countSql);
+
+        // contains on datetime falls back to PHP to evaluate against the public RFC 3339 representation.
+        $containsPlan = SqlEntityQueryPlanner::plan(
+            new EntityQuery('content', 'article', filters: ['published_at' => ['contains' => '2026-01-01']]),
+            'phrame_entities',
+            'phrame_entity_field_index',
+            'sqlite',
+            $storages,
+        );
+        self::assertNull($containsPlan);
+    }
+
     public function testPlansPortableSqlAcrossSqlitePgsqlAndMysqlDrivers(): void
     {
         $storages = [
@@ -192,7 +263,7 @@ final class SqlEntityQueryPlannerTest extends TestCase
                 'content', 'article',
                 'ent_1',
                 'usr_1', 'usr_2',
-                '2026-01-01T00:00:00Z', '2026-12-31T00:00:00Z',
+                '2026-01-01T00:00:00.000000Z', '2026-12-31T00:00:00.000000Z',
                 'content', 'article', 'title', 'Alpha',
                 'content', 'article', 'title', 'Zeta',
             ],

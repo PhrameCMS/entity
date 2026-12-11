@@ -7,6 +7,7 @@ namespace PhrameCms\Entity\Storage;
 use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Schema\IdentifierValidator;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Internal\DateTimeCanonicalizer;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
@@ -117,10 +118,12 @@ final class SqlEntityQueryPlanner
                 return null;
             }
 
-            $columnRef = 'e.' . $quote(self::BASE_COLUMN_MAP[$field]);
+            $baseColumn = self::BASE_COLUMN_MAP[$field];
+            $columnRef = 'e.' . $quote($baseColumn);
+            $isDatetimeColumn = $baseColumn === 'created_at' || $baseColumn === 'updated_at';
 
             foreach ($operations as [$operator, $operand]) {
-                $compiled = self::compileBaseColumnPredicate($columnRef, $operator, $operand, $driverName);
+                $compiled = self::compileBaseColumnPredicate($columnRef, $operator, $operand, $driverName, $isDatetimeColumn);
                 if ($compiled === null) {
                     return null;
                 }
@@ -316,20 +319,39 @@ final class SqlEntityQueryPlanner
         string $operator,
         mixed $operand,
         string $driverName,
+        bool $isDatetimeColumn = false,
     ): ?array {
         $cmpRef = self::stringComparisonExpr($columnRef, $driverName);
         $placeholder = self::stringParamPlaceholder($driverName);
 
         if ($operator === '=') {
-            return is_string($operand) ? [sprintf('%s = %s', $cmpRef, $placeholder), [$operand]] : ['1 = 0', []];
+            if (!is_string($operand)) {
+                return ['1 = 0', []];
+            }
+
+            $bound = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($operand) ?? $operand) : $operand;
+
+            return [sprintf('%s = %s', $cmpRef, $placeholder), [$bound]];
         }
 
         if ($operator === '!=') {
-            return is_string($operand) ? [sprintf('%s != %s', $cmpRef, $placeholder), [$operand]] : ['1 = 1', []];
+            if (!is_string($operand)) {
+                return ['1 = 1', []];
+            }
+
+            $bound = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($operand) ?? $operand) : $operand;
+
+            return [sprintf('%s != %s', $cmpRef, $placeholder), [$bound]];
         }
 
         if ($operator === '<' || $operator === '<=' || $operator === '>' || $operator === '>=') {
-            return is_string($operand) ? [sprintf('%s %s %s', $cmpRef, $operator, $placeholder), [$operand]] : ['1 = 0', []];
+            if (!is_string($operand)) {
+                return ['1 = 0', []];
+            }
+
+            $bound = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($operand) ?? $operand) : $operand;
+
+            return [sprintf('%s %s %s', $cmpRef, $operator, $placeholder), [$bound]];
         }
 
         if ($operator === 'in') {
@@ -340,7 +362,7 @@ final class SqlEntityQueryPlanner
             $candidates = [];
             foreach ($operand as $item) {
                 if (is_string($item)) {
-                    $candidates[] = $item;
+                    $candidates[] = $isDatetimeColumn ? (DateTimeCanonicalizer::toFixedWidthUtc($item) ?? $item) : $item;
                 }
             }
 
@@ -430,7 +452,7 @@ final class SqlEntityQueryPlanner
                 return null;
             }
 
-            $bound = self::coerceExactOperand($operand, $valueColumn);
+            $bound = self::coerceExactOperand($operand, $valueColumn, $storage->type);
             if ($bound === null) {
                 return ['1 = 0', []];
             }
@@ -454,7 +476,7 @@ final class SqlEntityQueryPlanner
                 return null;
             }
 
-            $bound = self::coerceExactOperand($operand, $valueColumn);
+            $bound = self::coerceExactOperand($operand, $valueColumn, $storage->type);
             if ($bound === null) {
                 return ['1 = 1', []];
             }
@@ -475,9 +497,13 @@ final class SqlEntityQueryPlanner
                     return ['1 = 0', []];
                 }
 
+                $bound = $storage->type === 'datetime'
+                    ? (DateTimeCanonicalizer::toFixedWidthUtc($operand) ?? $operand)
+                    : $operand;
+
                 return [
                     sprintf('EXISTS (%s AND %s %s %s)', $existsBase, $cmpValueRef, $operator, $cmpPlaceholder),
-                    [...$baseParams, $operand],
+                    [...$baseParams, $bound],
                 ];
             }
 
@@ -518,7 +544,7 @@ final class SqlEntityQueryPlanner
                     continue;
                 }
 
-                $bound = self::coerceExactOperand($item, $valueColumn);
+                $bound = self::coerceExactOperand($item, $valueColumn, $storage->type);
                 if ($bound !== null) {
                     $typedValues[] = $bound;
                 }
@@ -574,6 +600,10 @@ final class SqlEntityQueryPlanner
         // contains
         if (!is_string($operand) || $valueColumn !== 'value_string') {
             return ['1 = 0', []];
+        }
+
+        if ($storage->type === 'datetime') {
+            return null;
         }
 
         if ($operand === '') {
@@ -656,10 +686,17 @@ final class SqlEntityQueryPlanner
      *
      * @param 'value_string'|'value_int'|'value_float'|'value_bool' $valueColumn
      */
-    private static function coerceExactOperand(mixed $operand, string $valueColumn): string|int|float|bool|null
-    {
+    private static function coerceExactOperand(
+        mixed $operand,
+        string $valueColumn,
+        string $fieldType = '',
+    ): string|int|float|bool|null {
         return match ($valueColumn) {
-            'value_string' => is_string($operand) ? $operand : null,
+            'value_string' => match (true) {
+                !is_string($operand) => null,
+                $fieldType === 'datetime' => DateTimeCanonicalizer::toFixedWidthUtc($operand),
+                default => $operand,
+            },
             'value_bool' => is_bool($operand) ? $operand : null,
             'value_float' => (is_int($operand) || is_float($operand)) && is_finite((float) $operand)
                 ? (float) $operand
