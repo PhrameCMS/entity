@@ -8,16 +8,12 @@ use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Config\Exception\ConfigException;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
-use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
-use PhrameCms\Entity\Field\Type\EmailFieldType;
-use PhrameCms\Entity\Field\Type\SlugFieldType;
-use PhrameCms\Entity\Field\Type\StringFieldType;
-use PhrameCms\Entity\Field\Type\UrlFieldType;
+use PhrameCms\Entity\Internal\FieldStorageSettingsValidator;
 use PhrameCms\Entity\Schema\Config\BundleConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\EntityTypeConfigSchemaProvider;
 use PhrameCms\Entity\Schema\Config\FieldInstanceConfigSchemaProvider;
@@ -416,9 +412,9 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
         }
 
         $fieldType = $this->fieldTypeRegistry->get($definition->type);
-        self::validateStorageSettings($fieldType, $definition);
+        FieldStorageSettingsValidator::validate($fieldType, $definition);
 
-        if ($existing !== null && $definition->isIndexed()) {
+        if ($existing !== null) {
             foreach ($this->findAttachedInstances($definition->entityType, $definition->name) as $attachedInstance) {
                 $instanceSchema = $fieldType->jsonSchema($definition, $attachedInstance);
                 self::assertIndexedStringLengthSupported($definition, $instanceSchema, $attachedInstance);
@@ -826,7 +822,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             }
 
             $fieldType = $this->fieldTypeRegistry->get($storage->type);
-            self::validateStorageSettings($fieldType, $storage);
+            FieldStorageSettingsValidator::validate($fieldType, $storage);
 
             foreach ($existingInstances as $instanceKey => $existingInstance) {
                 if (
@@ -947,25 +943,6 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
             updated: $updated,
             unchanged: $unchanged,
         );
-    }
-
-    /**
-     * @throws EntityException
-     */
-    private static function validateStorageSettings(FieldTypeInterface $fieldType, FieldStorageDefinition $storage): void
-    {
-        if (
-            $fieldType instanceof StringFieldType
-            || $fieldType instanceof SlugFieldType
-            || $fieldType instanceof UrlFieldType
-            || $fieldType instanceof EmailFieldType
-        ) {
-            $compiledSchema = $fieldType->jsonSchema(
-                $storage,
-                new FieldInstanceDefinition($storage->entityType, 'validation', $storage->name, $storage->name),
-            );
-            self::assertIndexedStringLengthSupported($storage, $compiledSchema);
-        }
     }
 
     /**

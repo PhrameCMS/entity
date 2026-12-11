@@ -62,8 +62,13 @@ final readonly class EntityReferenceFieldType extends AbstractFieldType
 
     public function normalize(mixed $value, FieldStorageDefinition $storage): ?string
     {
-        $this->resolveTargetEntityType($storage, null);
-        $this->resolveTargetBundles($storage, null);
+        if (array_key_exists('target_entity_type', $storage->settings)) {
+            $this->resolveTargetEntityType($storage, null);
+        }
+
+        if (array_key_exists('target_bundles', $storage->settings)) {
+            $this->resolveTargetBundles($storage, null);
+        }
 
         if ($value === null) {
             return null;
