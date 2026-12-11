@@ -11,7 +11,7 @@
 - No user credential storage (`phramecms/user`) — only reference actor IDs
 
 ## Dependencies
-- `phramecms/core`, `phramecms/database`, `phramecms/config` (`^0.1` via Packagist)
+- `phramecms/core`, `phramecms/database`, `phramecms/config` (`^0.2` via Packagist)
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
