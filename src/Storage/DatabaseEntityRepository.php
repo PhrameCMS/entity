@@ -53,6 +53,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 {
     private const string UTC_FORMAT = DateTimeCanonicalizer::FIXED_UTC_FORMAT;
 
+    private const int REFERENCE_SOURCE_ID_CHUNK_SIZE = 500;
+
     private readonly ClockInterface $clock;
 
     private readonly EntitySchemaInstaller $schemaInstaller;
@@ -780,10 +782,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $this->dispatchAfterCommit(new EntityPostDeleteEvent($existing));
     }
 
-    public function findReferencing(string $targetId, int $limit = 50): array
+    public function findReferencing(string $targetId, int $limit = 50, int $offset = 0): array
     {
         if ($limit < 1) {
             throw new EntityException('Reference lookup limit must be at least 1.');
+        }
+
+        if ($offset < 0) {
+            throw new EntityException('Reference lookup offset must be at least 0.');
         }
 
         if (trim($targetId) === '') {
@@ -793,15 +799,20 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $this->schemaInstaller->ensureSchema();
 
         try {
-            $rows = $this->connection->query()
+            $referenceQuery = $this->connection->query()
                 ->table($this->referencesTable)
                 ->select('source_id', 'field_name')
                 ->where('target_id', '=', $targetId)
                 ->orderBy('source_id', 'ASC')
                 ->orderBy('field_name', 'ASC')
                 ->orderBy('delta', 'ASC')
-                ->limit($limit)
-                ->get();
+                ->limit($limit);
+
+            if ($offset > 0) {
+                $referenceQuery->offset($offset);
+            }
+
+            $rows = $referenceQuery->get();
         } catch (DatabaseException $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
@@ -816,60 +827,80 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $sourceIds[$sourceId] = $sourceId;
         }
 
-        try {
-            $entityRows = $this->connection->query()
-                ->table($this->entitiesTable)
-                ->select(
-                    'id',
-                    'entity_type',
-                    'bundle',
-                    'revision_id',
-                    'state',
-                    'fields',
-                    'created_at',
-                    'updated_at',
-                    'created_by',
-                    'updated_by',
-                )
-                ->where('id', 'IN', array_values($sourceIds))
-                ->get();
-        } catch (DatabaseException $e) {
-            throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
-        }
-
         /** @var array<string, ?string> $labelTemplates */
         $labelTemplates = [];
-        /** @var array<string, EntityRecord> $entitiesById */
-        $entitiesById = [];
-        foreach ($entityRows as $entityRow) {
-            $entityType = self::requireRowString($entityRow, 'entity_type');
-            $bundle = self::requireRowString($entityRow, 'bundle');
-            $bundleKey = $entityType . '.' . $bundle;
+        /** @var array<string, array{id: string, entityType: string, bundle: string, displayLabel: string, state: WorkflowState}> $sourcesById */
+        $sourcesById = [];
 
-            if (!array_key_exists($bundleKey, $labelTemplates)) {
-                $labelTemplates[$bundleKey] = $this->resolveLabelTemplate($entityType, $bundle);
+        foreach (array_chunk(array_values($sourceIds), self::REFERENCE_SOURCE_ID_CHUNK_SIZE) as $sourceIdChunk) {
+            try {
+                $entityRows = $this->connection->query()
+                    ->table($this->entitiesTable)
+                    ->select(
+                        'id',
+                        'entity_type',
+                        'bundle',
+                        'state',
+                        'fields',
+                    )
+                    ->where('id', 'IN', $sourceIdChunk)
+                    ->get();
+            } catch (DatabaseException $e) {
+                throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
             }
 
-            $record = $this->hydrateEntityRow($entityRow, $labelTemplates[$bundleKey]);
-            $entitiesById[$record->id] = $record;
+            foreach ($entityRows as $entityRow) {
+                $sourceId = self::requireRowString($entityRow, 'id');
+                $entityType = self::requireRowString($entityRow, 'entity_type');
+                $bundle = self::requireRowString($entityRow, 'bundle');
+                $stateRaw = self::requireRowString($entityRow, 'state');
+                $fieldsRaw = self::requireRowString($entityRow, 'fields');
+
+                $state = WorkflowState::tryFrom($stateRaw);
+                if ($state === null) {
+                    throw new EntityException(sprintf('Stored entity "%s" has invalid state "%s".', $sourceId, $stateRaw));
+                }
+
+                $bundleKey = $entityType . '.' . $bundle;
+                if (!array_key_exists($bundleKey, $labelTemplates)) {
+                    $labelTemplates[$bundleKey] = $this->resolveLabelTemplate($entityType, $bundle);
+                }
+
+                $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
+
+                $sourcesById[$sourceId] = [
+                    'id' => $sourceId,
+                    'entityType' => $entityType,
+                    'bundle' => $bundle,
+                    'displayLabel' => EntityLabelResolver::resolve(
+                        labelTemplate: $labelTemplates[$bundleKey],
+                        fields: $fields,
+                        id: $sourceId,
+                        entityType: $entityType,
+                        bundle: $bundle,
+                        state: $state->value,
+                    ),
+                    'state' => $state,
+                ];
+            }
         }
 
         $usages = [];
         foreach ($rows as $row) {
             $sourceId = self::requireRowString($row, 'source_id');
             $fieldName = self::requireRowString($row, 'field_name');
-            $source = $entitiesById[$sourceId] ?? null;
+            $source = $sourcesById[$sourceId] ?? null;
 
             if ($source === null) {
                 continue;
             }
 
             $usages[] = new EntityReferenceUsage(
-                sourceId: $source->id,
-                sourceEntityType: $source->entityType,
-                sourceBundle: $source->bundle,
-                sourceDisplayLabel: $source->displayLabel(),
-                sourceState: $source->state,
+                sourceId: $source['id'],
+                sourceEntityType: $source['entityType'],
+                sourceBundle: $source['bundle'],
+                sourceDisplayLabel: $source['displayLabel'],
+                sourceState: $source['state'],
                 fieldName: $fieldName,
             );
         }

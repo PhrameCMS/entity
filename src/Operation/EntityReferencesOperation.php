@@ -14,10 +14,12 @@ use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Model\EntityReferenceUsage;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 use PhrameCms\Entity\Workflow\WorkflowState;
 
 final readonly class EntityReferencesOperation implements OperationInterface
 {
+    private const int REFERENCE_SCAN_BATCH_SIZE = 500;
     public function __construct(
         private EntityRepositoryInterface $repository,
         private EntityReferenceIndexInterface $referenceIndex,
@@ -125,21 +127,42 @@ final readonly class EntityReferencesOperation implements OperationInterface
         );
 
         $totalCount = $this->referenceIndex->countReferencing($id);
-        $allReferences = $totalCount > 0
-            ? $this->referenceIndex->findReferencing($id, $totalCount)
-            : [];
-
-        $visibleReferences = ReferenceVisibilityFilter::filter(
-            usages: $allReferences,
+        $visibilityFilter = new ReferenceVisibilityFilter(
             policyEnforcer: $this->policyEnforcer,
             context: $context,
             operation: $this->metadata()->name,
             input: $input,
         );
 
-        $visibleCount = count($visibleReferences);
-        $redactedCount = count($allReferences) - $visibleCount;
-        $limitedReferences = array_slice($visibleReferences, 0, $limit);
+        $visibleCount = 0;
+        $redactedCount = 0;
+        /** @var list<EntityReferenceUsage> $limitedReferences */
+        $limitedReferences = [];
+
+        if ($totalCount > 0) {
+            if ($this->referenceIndex instanceof DatabaseEntityRepository) {
+                for ($offset = 0; $offset < $totalCount; $offset += self::REFERENCE_SCAN_BATCH_SIZE) {
+                    $batchLimit = min(self::REFERENCE_SCAN_BATCH_SIZE, $totalCount - $offset);
+                    $batch = $this->referenceIndex->findReferencing($id, $batchLimit, $offset);
+                    $batchVisible = $visibilityFilter->filterBatch($batch);
+
+                    $batchVisibleCount = count($batchVisible);
+                    $visibleCount += $batchVisibleCount;
+                    $redactedCount += count($batch) - $batchVisibleCount;
+
+                    $remaining = $limit - count($limitedReferences);
+                    if ($remaining > 0 && $batchVisible !== []) {
+                        array_push($limitedReferences, ...array_slice($batchVisible, 0, $remaining));
+                    }
+                }
+            } else {
+                $allReferences = $this->referenceIndex->findReferencing($id, $totalCount);
+                $visibleReferences = $visibilityFilter->filterBatch($allReferences);
+                $visibleCount = count($visibleReferences);
+                $redactedCount = count($allReferences) - $visibleCount;
+                $limitedReferences = array_slice($visibleReferences, 0, $limit);
+            }
+        }
 
         $serialized = array_map(
             static fn(EntityReferenceUsage $usage): array => $usage->toArray(),

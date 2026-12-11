@@ -1188,9 +1188,108 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         );
 
         // Invalid limit (< 1) throws EntityException
+        try {
+            $repository->findReferencing($phpTopic->id, limit: 0);
+            self::fail('Expected EntityException for invalid reference lookup limit.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Reference lookup limit', $e->getMessage());
+        }
+
+        // Invalid offset (< 0) throws EntityException
         $this->expectException(EntityException::class);
-        $this->expectExceptionMessage('Reference lookup limit');
-        $repository->findReferencing($phpTopic->id, limit: 0);
+        $this->expectExceptionMessage('Reference lookup offset');
+        $repository->findReferencing($phpTopic->id, limit: 10, offset: -1);
+    }
+
+    public function testFindReferencingChunksHighFanInSourceIdsAndSupportsOffsetPagination(): void
+    {
+        [$repository, $registry, $connection] = $this->createArticleRepository();
+
+        $registry->saveEntityType(new EntityTypeDefinition('taxonomy_term', 'Taxonomy Term'));
+        $registry->saveBundle(new BundleDefinition('taxonomy_term', 'topic', 'Topic'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('taxonomy_term', 'name', 'string'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('taxonomy_term', 'topic', 'name', 'Name', required: true));
+
+        $registry->saveFieldStorage(new FieldStorageDefinition(
+            entityType: 'content',
+            name: 'primary_topic',
+            type: 'entity_reference',
+            cardinality: 1,
+            settings: ['target_entity_type' => 'taxonomy_term', 'target_bundles' => ['topic']],
+        ));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'primary_topic', 'Primary Topic'));
+
+        $topic = $repository->create('taxonomy_term', 'topic', ['name' => 'High Fan-In Topic'], 'usr_1', ActorType::Human, id: 'term_hot');
+        $now = '2026-11-23T12:00:00.000000+00:00';
+        $totalSources = 1050;
+
+        $connection->transactional(static function () use ($connection, $topic, $now, $totalSources): void {
+            for ($i = 1; $i <= $totalSources; $i++) {
+                $sourceId = sprintf('src_%04d', $i);
+                $state = ($i % 2 === 0) ? WorkflowState::Published->value : WorkflowState::Draft->value;
+                $fieldsJson = json_encode([
+                    'title' => sprintf('Article %04d', $i),
+                    'slug' => sprintf('article-%04d', $i),
+                    'primary_topic' => $topic->id,
+                ], JSON_THROW_ON_ERROR);
+
+                $connection->query()->table(EntitySchemaInstaller::ENTITIES_TABLE)->insert([
+                    'id' => $sourceId,
+                    'entity_type' => 'content',
+                    'bundle' => 'article',
+                    'revision_id' => sprintf('rev_%04d', $i),
+                    'state' => $state,
+                    'fields' => $fieldsJson,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                    'created_by' => 'usr_1',
+                    'updated_by' => 'usr_1',
+                ]);
+
+                $connection->query()->table(EntitySchemaInstaller::REFERENCES_TABLE)->insert([
+                    'source_id' => $sourceId,
+                    'source_entity_type' => 'content',
+                    'source_bundle' => 'article',
+                    'field_name' => 'primary_topic',
+                    'delta' => 0,
+                    'target_id' => $topic->id,
+                ]);
+            }
+        });
+
+        self::assertSame($totalSources, $repository->countReferencing($topic->id));
+
+        // High fan-in lookup (>1,000 distinct source IDs) succeeds across chunked SQL IN clauses
+        $allUsages = $repository->findReferencing($topic->id, limit: $totalSources + 50);
+        self::assertCount($totalSources, $allUsages);
+        self::assertSame('src_0001', $allUsages[0]->sourceId);
+        self::assertSame('Article 0001', $allUsages[0]->sourceDisplayLabel);
+        self::assertSame(WorkflowState::Draft, $allUsages[0]->sourceState);
+        self::assertSame('src_0500', $allUsages[499]->sourceId);
+        self::assertSame('src_0501', $allUsages[500]->sourceId);
+        self::assertSame('src_1000', $allUsages[999]->sourceId);
+        self::assertSame(WorkflowState::Published, $allUsages[999]->sourceState);
+        self::assertSame('src_1050', $allUsages[1049]->sourceId);
+        self::assertSame('Article 1050', $allUsages[1049]->sourceDisplayLabel);
+
+        // Offset pagination returns exact slice across chunk boundaries
+        $page = $repository->findReferencing($topic->id, limit: 25, offset: 1000);
+        self::assertCount(25, $page);
+        self::assertSame('src_1001', $page[0]->sourceId);
+        self::assertSame('src_1025', $page[24]->sourceId);
+
+        // Offset beyond total count returns empty array cleanly
+        self::assertSame([], $repository->findReferencing($topic->id, limit: 10, offset: 2000));
+
+        // Corrupt state on stored source entity throws EntityException
+        $connection->query()
+            ->table(EntitySchemaInstaller::ENTITIES_TABLE)
+            ->where('id', '=', 'src_0001')
+            ->update(['state' => 'invalid_state']);
+
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('invalid state');
+        $repository->findReferencing($topic->id, limit: 1);
     }
 
     public function testFieldIndexMaintenanceOnCreateUpdateDeleteAndNonIndexableTypes(): void

@@ -13,10 +13,13 @@ use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\EntityReferencedException;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
+use PhrameCms\Entity\Storage\DatabaseEntityRepository;
 
 final readonly class EntityDeleteOperation implements OperationInterface
 {
     private const int SAMPLE_REFERENCE_LIMIT = 10;
+    private const int REFERENCE_SCAN_BATCH_SIZE = 500;
 
     public function __construct(
         private EntityRepositoryInterface $repository,
@@ -99,15 +102,35 @@ final readonly class EntityDeleteOperation implements OperationInterface
 
         $referenceCount = $this->referenceIndex->countReferencing($id);
         if ($referenceCount > 0 && !$force) {
-            $allReferences = $this->referenceIndex->findReferencing($id, $referenceCount);
-            $visibleReferences = ReferenceVisibilityFilter::filter(
-                usages: $allReferences,
+            $visibilityFilter = new ReferenceVisibilityFilter(
                 policyEnforcer: $this->policyEnforcer,
                 context: $context,
                 operation: $this->metadata()->name,
                 input: $input,
             );
-            $sampleReferences = array_slice($visibleReferences, 0, self::SAMPLE_REFERENCE_LIMIT);
+            /** @var list<EntityReferenceUsage> $sampleReferences */
+            $sampleReferences = [];
+
+            if ($this->referenceIndex instanceof DatabaseEntityRepository) {
+                for (
+                    $offset = 0;
+                    $offset < $referenceCount && count($sampleReferences) < self::SAMPLE_REFERENCE_LIMIT;
+                    $offset += self::REFERENCE_SCAN_BATCH_SIZE
+                ) {
+                    $batchLimit = min(self::REFERENCE_SCAN_BATCH_SIZE, $referenceCount - $offset);
+                    $batch = $this->referenceIndex->findReferencing($id, $batchLimit, $offset);
+                    $batchVisible = $visibilityFilter->filterBatch($batch);
+
+                    $remaining = self::SAMPLE_REFERENCE_LIMIT - count($sampleReferences);
+                    if ($batchVisible !== []) {
+                        array_push($sampleReferences, ...array_slice($batchVisible, 0, $remaining));
+                    }
+                }
+            } else {
+                $allReferences = $this->referenceIndex->findReferencing($id, $referenceCount);
+                $visibleReferences = $visibilityFilter->filterBatch($allReferences);
+                $sampleReferences = array_slice($visibleReferences, 0, self::SAMPLE_REFERENCE_LIMIT);
+            }
 
             throw EntityReferencedException::forTarget(
                 targetId: $id,

@@ -17,16 +17,26 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRequest;
 use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
+use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Exception\EntityReferencedException;
+use PhrameCms\Entity\Model\EntityReferenceUsage;
+use PhrameCms\Entity\Operation\EntityDeleteOperation;
+use PhrameCms\Entity\Operation\EntityReferencesOperation;
+use PhrameCms\Entity\Storage\EntitySchemaInstaller;
+use PhrameCms\Entity\Workflow\WorkflowState;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
 final class EntityPermissionEnforcementTest extends TestCase
 {
     private OperationBus $bus;
+
+    private ContainerInterface $container;
 
     private InMemoryAuditLogger $auditLogger;
 
@@ -103,7 +113,8 @@ final class EntityPermissionEnforcementTest extends TestCase
         ]);
         $kernel->boot();
 
-        $bus = $kernel->container()->get(OperationBus::class);
+        $this->container = $kernel->container();
+        $bus = $this->container->get(OperationBus::class);
         self::assertInstanceOf(OperationBus::class, $bus);
         $this->bus = $bus;
 
@@ -1354,6 +1365,180 @@ final class EntityPermissionEnforcementTest extends TestCase
             self::assertStringNotContainsString('Secret Bulk', $e->getMessage());
             self::assertStringContainsString('Visible Page 01', $e->getMessage());
             self::assertStringNotContainsString('Visible Page 11', $e->getMessage());
+        }
+    }
+
+    public function testEntityReferencesAndDeleteOperationsScanHighFanInReferencesInBatches(): void
+    {
+        $schemaAdmin = $this->actor('schema_admin', ['schema.modify']);
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($schemaAdmin, 'highfan-s1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'tag', 'label' => 'Tag'], new ExecutionContext($schemaAdmin, 'highfan-s2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy', 'name' => 'name', 'type' => 'string'], new ExecutionContext($schemaAdmin, 'highfan-s3')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'field_name' => 'name', 'label' => 'Name', 'required' => true], new ExecutionContext($schemaAdmin, 'highfan-s4')));
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            [
+                'entity_type' => 'node',
+                'name' => 'tag_ref',
+                'type' => 'entity_reference',
+                'settings' => ['target_entity_type' => 'taxonomy', 'target_bundles' => ['tag']],
+            ],
+            new ExecutionContext($schemaAdmin, 'highfan-s5'),
+        ));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'tag_ref', 'label' => 'Tag'], new ExecutionContext($schemaAdmin, 'highfan-s6')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'page', 'field_name' => 'tag_ref', 'label' => 'Tag'], new ExecutionContext($schemaAdmin, 'highfan-s7')));
+
+        $seeder = $this->actor('seeder', ['entity.taxonomy.tag.create']);
+        $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 'tag_high_fan_in', 'fields' => ['name' => 'Hot Tag']],
+            new ExecutionContext($seeder, 'highfan-tag'),
+        ));
+
+        $connection = $this->container->get(ConnectionInterface::class);
+        self::assertInstanceOf(ConnectionInterface::class, $connection);
+
+        $now = '2026-11-23T12:00:00.000000+00:00';
+        $redactedTotal = 520;
+        $visibleTotal = 530;
+        $totalRefs = $redactedTotal + $visibleTotal;
+
+        $connection->transactional(static function () use ($connection, $now, $redactedTotal, $visibleTotal): void {
+            for ($i = 1; $i <= $redactedTotal; $i++) {
+                $sourceId = sprintf('aaa_secret_%04d', $i);
+                $connection->query()->table(EntitySchemaInstaller::ENTITIES_TABLE)->insert([
+                    'id' => $sourceId,
+                    'entity_type' => 'node',
+                    'bundle' => 'article',
+                    'revision_id' => sprintf('rev_s_%04d', $i),
+                    'state' => WorkflowState::Draft->value,
+                    'fields' => json_encode(['title' => sprintf('Secret %04d', $i), 'tag_ref' => 'tag_high_fan_in'], JSON_THROW_ON_ERROR),
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                    'created_by' => 'seeder',
+                    'updated_by' => 'seeder',
+                ]);
+                $connection->query()->table(EntitySchemaInstaller::REFERENCES_TABLE)->insert([
+                    'source_id' => $sourceId,
+                    'source_entity_type' => 'node',
+                    'source_bundle' => 'article',
+                    'field_name' => 'tag_ref',
+                    'delta' => 0,
+                    'target_id' => 'tag_high_fan_in',
+                ]);
+            }
+
+            for ($i = 1; $i <= $visibleTotal; $i++) {
+                $sourceId = sprintf('zzz_page_%04d', $i);
+                $connection->query()->table(EntitySchemaInstaller::ENTITIES_TABLE)->insert([
+                    'id' => $sourceId,
+                    'entity_type' => 'node',
+                    'bundle' => 'page',
+                    'revision_id' => sprintf('rev_p_%04d', $i),
+                    'state' => WorkflowState::Published->value,
+                    'fields' => json_encode(['title' => sprintf('Public Page %04d', $i), 'tag_ref' => 'tag_high_fan_in'], JSON_THROW_ON_ERROR),
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                    'created_by' => 'seeder',
+                    'updated_by' => 'seeder',
+                ]);
+                $connection->query()->table(EntitySchemaInstaller::REFERENCES_TABLE)->insert([
+                    'source_id' => $sourceId,
+                    'source_entity_type' => 'node',
+                    'source_bundle' => 'page',
+                    'field_name' => 'tag_ref',
+                    'delta' => 0,
+                    'target_id' => 'tag_high_fan_in',
+                ]);
+            }
+        });
+
+        // 1. EntityReferencesOperation scans all 3 batches (>1,000 refs) and computes exact visible/redacted counts + limited slice.
+        $tagAndPageReader = $this->actor('highfan_reader', [
+            'entity.taxonomy.tag.read',
+            'entity.node.page.read',
+        ]);
+        $refsResult = $this->bus->execute(new OperationRequest(
+            'entity.references',
+            ['id' => 'tag_high_fan_in', 'limit' => 15],
+            new ExecutionContext($tagAndPageReader, 'highfan-refs'),
+        ));
+        self::assertSame($visibleTotal, $refsResult->data['count']);
+        self::assertSame($redactedTotal, $refsResult->data['redacted_count']);
+        $refs = $refsResult->data['references'];
+        self::assertIsArray($refs);
+        self::assertCount(15, $refs);
+        self::assertIsArray($refs[0]);
+        self::assertIsArray($refs[14]);
+        self::assertSame('zzz_page_0001', $refs[0]['sourceId']);
+        self::assertSame('zzz_page_0015', $refs[14]['sourceId']);
+
+        // 2. EntityDeleteOperation scans past completely redacted batch 1 (500 rows) into batch 2 and stops once 10 samples are found.
+        $tagDelPageReader = $this->actor('highfan_deleter', [
+            'entity.taxonomy.tag.delete',
+            'entity.node.page.read',
+        ]);
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.delete',
+                ['id' => 'tag_high_fan_in'],
+                new ExecutionContext($tagDelPageReader, 'highfan-del'),
+            ));
+            self::fail('Expected EntityReferencedException for high fan-in tag.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame($totalRefs, $e->referenceCount);
+            self::assertCount(10, $e->references);
+            self::assertSame('zzz_page_0001', $e->references[0]->sourceId);
+            self::assertSame('zzz_page_0010', $e->references[9]->sourceId);
+        }
+
+        // 3. Fallback path for custom EntityReferenceIndexInterface implementations (non-DatabaseEntityRepository).
+        $customIndex = new class implements EntityReferenceIndexInterface {
+            public function findReferencing(string $targetId, int $limit = 50): array
+            {
+                return [
+                    new EntityReferenceUsage('custom_secret', 'node', 'article', 'Custom Secret', WorkflowState::Draft, 'tag_ref'),
+                    new EntityReferenceUsage('custom_page', 'node', 'page', 'Custom Page', WorkflowState::Published, 'tag_ref'),
+                ];
+            }
+
+            public function countReferencing(string $targetId): int
+            {
+                return 2;
+            }
+
+            public function rebuild(): int
+            {
+                return 0;
+            }
+        };
+
+        $repository = $this->container->get(EntityRepositoryInterface::class);
+        self::assertInstanceOf(EntityRepositoryInterface::class, $repository);
+        $policyEnforcer = $this->container->get(PolicyEnforcerInterface::class);
+        self::assertInstanceOf(PolicyEnforcerInterface::class, $policyEnforcer);
+
+        $customRefsOp = new EntityReferencesOperation($repository, $customIndex, $policyEnforcer);
+        $customRefsResult = $customRefsOp->execute(
+            ['id' => 'tag_high_fan_in', 'limit' => 5],
+            new ExecutionContext($tagAndPageReader, 'highfan-custom-refs'),
+        );
+        self::assertSame(1, $customRefsResult->data['count']);
+        self::assertSame(1, $customRefsResult->data['redacted_count']);
+        self::assertIsArray($customRefsResult->data['references']);
+        self::assertCount(1, $customRefsResult->data['references']);
+
+        $customDeleteOp = new EntityDeleteOperation($repository, $policyEnforcer, $customIndex);
+        try {
+            $customDeleteOp->execute(
+                ['id' => 'tag_high_fan_in'],
+                new ExecutionContext($tagDelPageReader, 'highfan-custom-del'),
+            );
+            self::fail('Expected EntityReferencedException for custom reference index.');
+        } catch (EntityReferencedException $e) {
+            self::assertSame(2, $e->referenceCount);
+            self::assertCount(1, $e->references);
+            self::assertSame('custom_page', $e->references[0]->sourceId);
         }
     }
 
