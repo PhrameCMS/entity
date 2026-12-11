@@ -619,7 +619,7 @@ final class SecondaryIndexSynchronizationTest extends TestCase
             ],
         ], new ExecutionContext($actor, 'revert-setup')));
 
-        $failingSync = new class implements EntitySecondaryIndexSynchronizerInterface {
+        $failingSync = new class ($registry) implements EntitySecondaryIndexSynchronizerInterface {
             /** @var list<string> */
             public array $asserted = [];
 
@@ -630,7 +630,12 @@ final class SecondaryIndexSynchronizationTest extends TestCase
             public array $purged = [];
 
             /** @var array<string, bool> */
+            public array $purgedWhileStillUnique = [];
+
+            /** @var array<string, bool> */
             public array $failOnField = [];
+
+            public function __construct(private readonly ConfigEntitySchemaRegistry $registry) {}
 
             public function purgeFieldInstance(string $entityType, string $bundle, string $fieldName): void {}
 
@@ -653,7 +658,9 @@ final class SecondaryIndexSynchronizationTest extends TestCase
 
             public function purgeUniqueFieldInstance(string $entityType, string $bundle, string $fieldName): void
             {
-                $this->purged[] = $entityType . '.' . $bundle . '.' . $fieldName;
+                $key = $entityType . '.' . $bundle . '.' . $fieldName;
+                $this->purged[] = $key;
+                $this->purgedWhileStillUnique[$key] = $this->registry->getFieldInstance($entityType, $bundle, $fieldName)?->isUnique() ?? false;
             }
         };
 
@@ -740,6 +747,7 @@ final class SecondaryIndexSynchronizationTest extends TestCase
         self::assertSame(['node.article.code', 'node.article.sku'], $failingSync->asserted);
         self::assertSame(['node.article.code'], $failingSync->backfilled);
         self::assertSame(['node.article.code'], $failingSync->purged);
+        self::assertSame(['node.article.code' => false], $failingSync->purgedWhileStillUnique);
 
         // Verify entire schema batch was rolled back cleanly:
         self::assertNull($registry->getBundle('node', 'landing'));

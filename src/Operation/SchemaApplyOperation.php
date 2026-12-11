@@ -466,15 +466,9 @@ final readonly class SchemaApplyOperation implements OperationInterface
                     $backfilled[] = [$et, $b, $fn];
                 }
             } catch (Throwable $e) {
-                foreach (array_reverse($backfilled) as [$bEt, $bB, $bFn]) {
-                    try {
-                        $this->indexSynchronizer->purgeUniqueFieldInstance($bEt, $bB, $bFn);
-                    } catch (Throwable) {
-                        // Best-effort cleanup of partially backfilled unique indexes.
-                    }
-                }
-
                 $snapshotId = $applyResult->mutation->snapshotId;
+                $rolledBack = $snapshotId === null;
+
                 if ($snapshotId !== null) {
                     try {
                         $this->schemaRegistry->rollbackSchemaSnapshot(
@@ -482,8 +476,19 @@ final readonly class SchemaApplyOperation implements OperationInterface
                             actorId: $context->actor->id(),
                             reason: 'Rollback schema.apply after unique-index backfill failure',
                         );
+                        $rolledBack = true;
                     } catch (Throwable) {
                         // Preserve the original backfill failure if compensating rollback fails.
+                    }
+                }
+
+                if ($rolledBack) {
+                    foreach (array_reverse($backfilled) as [$bEt, $bB, $bFn]) {
+                        try {
+                            $this->indexSynchronizer->purgeUniqueFieldInstance($bEt, $bB, $bFn);
+                        } catch (Throwable) {
+                            // Best-effort cleanup of partially backfilled unique indexes.
+                        }
                     }
                 }
 
