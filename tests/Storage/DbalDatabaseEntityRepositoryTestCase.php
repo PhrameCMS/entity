@@ -20,6 +20,8 @@ use PhrameCms\Database\Contract\SchemaBuilderInterface;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Exception\EntityReferencedException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Model\EntityQuery;
 use PhrameCms\Entity\Schema\BundleDefinition;
@@ -526,5 +528,134 @@ abstract class DbalDatabaseEntityRepositoryTestCase extends DatabaseEntityReposi
                 sprintf('Indexed vs PHP fallback IDs mismatch for "%s"', $case['label']),
             );
         }
+    }
+
+    public function testSecondaryIndexSynchronizerWorksAcrossDbalDrivers(): void
+    {
+        $connection = $this->createConnection();
+        $kernel = new Kernel([
+            new DatabaseModule(connection: $connection),
+            new ConfigModule(),
+            new EntityModule(),
+            new AllowAllPolicyTestModule(),
+        ]);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+        $actor = new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'usr_1';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Human;
+            }
+
+            public function scopes(): array
+            {
+                return [];
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+        };
+
+        $bus->execute(new OperationRequest('schema.apply', [
+            'entity_types' => [
+                ['id' => 'taxonomy', 'label' => 'Taxonomy'],
+                ['id' => 'content', 'label' => 'Content'],
+            ],
+            'bundles' => [
+                ['entity_type' => 'taxonomy', 'id' => 'tag', 'label' => 'Tag'],
+                ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+            ],
+            'fields' => [
+                [
+                    'entity_type' => 'taxonomy',
+                    'name' => 'name',
+                    'type' => 'string',
+                    'instances' => [['bundle' => 'tag', 'label' => 'Name', 'required' => true]],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'code',
+                    'type' => 'string',
+                    'settings' => ['indexed' => true],
+                    'instances' => [['bundle' => 'article', 'label' => 'Code']],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'tag_ref',
+                    'type' => 'entity_reference',
+                    'settings' => ['target_entity_type' => 'taxonomy', 'target_bundles' => ['tag'], 'indexed' => true],
+                    'instances' => [['bundle' => 'article', 'label' => 'Tag']],
+                ],
+            ],
+        ], new ExecutionContext($actor, 'dbal-sync-1')));
+
+        $bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 't1', 'fields' => ['name' => 'News']], new ExecutionContext($actor, 'dbal-sync-2')));
+        $bus->execute(new OperationRequest('entity.create', ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'a1', 'fields' => ['code' => 'C-1', 'tag_ref' => 't1']], new ExecutionContext($actor, 'dbal-sync-3')));
+        $bus->execute(new OperationRequest('entity.create', ['entity_type' => 'content', 'bundle' => 'article', 'id' => 'a2', 'fields' => ['code' => 'C-1']], new ExecutionContext($actor, 'dbal-sync-4')));
+
+        // Duplicate prevents enabling unique: true.
+        $rejected = false;
+        try {
+            $bus->execute(new OperationRequest('field_instance.attach', [
+                'entity_type' => 'content',
+                'bundle' => 'article',
+                'field_name' => 'code',
+                'label' => 'Code',
+                'constraints' => ['unique' => true],
+            ], new ExecutionContext($actor, 'dbal-sync-5')));
+        } catch (SchemaConflictException) {
+            $rejected = true;
+        }
+        self::assertTrue($rejected);
+
+        // Fix duplicate, enable unique, verify upsert matches pre-existing row.
+        $bus->execute(new OperationRequest('entity.update', ['id' => 'a2', 'fields' => ['code' => 'C-2']], new ExecutionContext($actor, 'dbal-sync-6')));
+        $bus->execute(new OperationRequest('field_instance.attach', [
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'field_name' => 'code',
+            'label' => 'Code',
+            'constraints' => ['unique' => true],
+        ], new ExecutionContext($actor, 'dbal-sync-7')));
+
+        $upserted = $bus->execute(new OperationRequest('entity.upsert', [
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'match_by' => 'code',
+            'fields' => ['code' => 'C-1'],
+        ], new ExecutionContext($actor, 'dbal-sync-8')));
+        self::assertSame('a1', $upserted->target);
+
+        // Detach tag_ref -> unblocks deleting t1 immediately!
+        $blocked = false;
+        try {
+            $bus->execute(new OperationRequest('entity.delete', ['id' => 't1'], new ExecutionContext($actor, 'dbal-sync-9')));
+        } catch (EntityReferencedException) {
+            $blocked = true;
+        }
+        self::assertTrue($blocked);
+
+        $bus->execute(new OperationRequest('field_instance.detach', [
+            'entity_type' => 'content',
+            'bundle' => 'article',
+            'field_name' => 'tag_ref',
+        ], new ExecutionContext($actor, 'dbal-sync-10')));
+
+        $deleted = $bus->execute(new OperationRequest('entity.delete', ['id' => 't1'], new ExecutionContext($actor, 'dbal-sync-11')));
+        self::assertTrue($deleted->data['deleted']);
     }
 }

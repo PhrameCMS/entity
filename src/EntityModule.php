@@ -21,6 +21,7 @@ use PhrameCms\Entity\Contract\EntityFieldIndexInterface;
 use PhrameCms\Entity\Contract\EntityReferenceIndexInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
 use PhrameCms\Entity\Contract\EntityUrlProviderInterface;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
@@ -69,6 +70,7 @@ use PhrameCms\Entity\Schema\Config\FieldStorageConfigSchemaProvider;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Storage\DatabaseEntityFieldIndex;
 use PhrameCms\Entity\Storage\DatabaseEntityRepository;
+use PhrameCms\Entity\Storage\DatabaseEntitySecondaryIndexSynchronizer;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 use PhrameCms\Entity\Url\EntityUrlResolver;
 use Psr\Clock\ClockInterface;
@@ -267,6 +269,18 @@ final class EntityModule implements ModuleInterface
         $builder->alias(EntityFieldIndexInterface::class, DatabaseEntityFieldIndex::class);
 
         $builder->singleton(
+            DatabaseEntitySecondaryIndexSynchronizer::class,
+            static fn(ContainerInterface $container): DatabaseEntitySecondaryIndexSynchronizer => new DatabaseEntitySecondaryIndexSynchronizer(
+                connection: self::resolveTyped($container, ConnectionInterface::class),
+                schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
+                fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                schemaInstaller: self::resolveTyped($container, EntitySchemaInstaller::class),
+                fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
+            ),
+        );
+        $builder->alias(EntitySecondaryIndexSynchronizerInterface::class, DatabaseEntitySecondaryIndexSynchronizer::class);
+
+        $builder->singleton(
             DatabaseEntityRepository::class,
             static function (ContainerInterface $container) use (
                 $entitiesTable,
@@ -380,6 +394,7 @@ final class EntityModule implements ModuleInterface
             static fn(ContainerInterface $container): FieldInstanceAttachOperation => new FieldInstanceAttachOperation(
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
                 fieldTypeRegistry: self::resolveTyped($container, FieldTypeRegistryInterface::class),
+                indexSynchronizer: self::resolveTyped($container, EntitySecondaryIndexSynchronizerInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
@@ -390,6 +405,7 @@ final class EntityModule implements ModuleInterface
                 schemaRegistry: self::resolveTyped($container, EntitySchemaRegistryInterface::class),
                 repository: self::resolveTyped($container, EntityRepositoryInterface::class),
                 schemaCompiler: self::resolveTyped($container, BundleSchemaCompilerInterface::class),
+                indexSynchronizer: self::resolveTyped($container, EntitySecondaryIndexSynchronizerInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );
@@ -398,6 +414,7 @@ final class EntityModule implements ModuleInterface
             SchemaApplyOperation::class,
             static fn(ContainerInterface $container): SchemaApplyOperation => new SchemaApplyOperation(
                 schemaRegistry: self::resolveTyped($container, ConfigEntitySchemaRegistry::class),
+                indexSynchronizer: self::resolveTyped($container, EntitySecondaryIndexSynchronizerInterface::class),
             ),
             [OperationRegistry::OPERATION_TAG],
         );

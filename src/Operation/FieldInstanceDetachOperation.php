@@ -11,6 +11,7 @@ use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\BundleSchemaCompilerInterface;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
 use PhrameCms\Entity\Exception\EntityNotFoundException;
 use PhrameCms\Entity\Model\EntityQuery;
 
@@ -20,6 +21,7 @@ final readonly class FieldInstanceDetachOperation implements OperationInterface
         private EntitySchemaRegistryInterface $schemaRegistry,
         private EntityRepositoryInterface $repository,
         private BundleSchemaCompilerInterface $schemaCompiler,
+        private ?EntitySecondaryIndexSynchronizerInterface $indexSynchronizer = null,
     ) {}
 
     public function metadata(): OperationMetadata
@@ -104,6 +106,7 @@ final readonly class FieldInstanceDetachOperation implements OperationInterface
 
         if (!$context->dryRun) {
             $this->schemaRegistry->deleteFieldInstance($entityType, $bundle, $fieldName);
+            $this->indexSynchronizer?->purgeFieldInstance($entityType, $bundle, $fieldName);
             $this->schemaCompiler->compile($entityType, $bundle);
         }
 

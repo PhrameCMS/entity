@@ -9,6 +9,7 @@ use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
@@ -21,6 +22,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
 {
     public function __construct(
         private ConfigEntitySchemaRegistry $schemaRegistry,
+        private ?EntitySecondaryIndexSynchronizerInterface $indexSynchronizer = null,
     ) {}
 
     public function metadata(): OperationMetadata
@@ -337,6 +339,10 @@ final readonly class SchemaApplyOperation implements OperationInterface
 
         $fieldStorages = [];
         $fieldInstances = [];
+        /** @var list<array{string, string, string}> $uniqueEnabled */
+        $uniqueEnabled = [];
+        /** @var list<array{string, string, string}> $uniqueDisabled */
+        $uniqueDisabled = [];
         foreach ($rawFields as $item) {
             $entityType = EntityOperationSchemas::requireString($item, 'entity_type');
             $name = EntityOperationSchemas::requireString($item, 'name');
@@ -388,7 +394,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
                 $requestedWeight = EntityOperationSchemas::optionalPresentInt($instanceItem, 'weight');
                 $weight = $requestedWeight ?? ($existingInstance !== null ? $existingInstance->weight : 0);
 
-                $fieldInstances[] = new FieldInstanceDefinition(
+                $newInstance = new FieldInstanceDefinition(
                     entityType: $entityType,
                     bundle: $bundle,
                     fieldName: $name,
@@ -400,17 +406,64 @@ final readonly class SchemaApplyOperation implements OperationInterface
                     apiVisible: $apiVisible,
                     weight: $weight,
                 );
+                $fieldInstances[] = $newInstance;
+
+                $wasUnique = $existingInstance !== null && $existingInstance->isUnique();
+                $isUnique = $newInstance->isUnique();
+                if (!$wasUnique && $isUnique) {
+                    $uniqueEnabled[] = [$entityType, $bundle, $name];
+                } elseif ($wasUnique && !$isUnique) {
+                    $uniqueDisabled[] = [$entityType, $bundle, $name];
+                }
             }
         }
 
-        $applyResult = $this->schemaRegistry->applySchemaBatch(
-            entityTypes: $entityTypes,
-            bundles: $bundles,
-            fieldStorages: $fieldStorages,
-            fieldInstances: $fieldInstances,
-            actorId: $context->actor->id(),
-            dryRun: $context->dryRun,
-        );
+        if ($this->indexSynchronizer !== null && $uniqueEnabled !== []) {
+            $dryValidation = $this->schemaRegistry->applySchemaBatch(
+                entityTypes: $entityTypes,
+                bundles: $bundles,
+                fieldStorages: $fieldStorages,
+                fieldInstances: $fieldInstances,
+                actorId: $context->actor->id(),
+                dryRun: true,
+            );
+
+            foreach ($uniqueEnabled as [$et, $b, $fn]) {
+                $this->indexSynchronizer->assertNoUniqueDuplicates($et, $b, $fn);
+            }
+
+            if ($context->dryRun) {
+                $applyResult = $dryValidation;
+            } else {
+                $applyResult = $this->schemaRegistry->applySchemaBatch(
+                    entityTypes: $entityTypes,
+                    bundles: $bundles,
+                    fieldStorages: $fieldStorages,
+                    fieldInstances: $fieldInstances,
+                    actorId: $context->actor->id(),
+                    dryRun: false,
+                );
+            }
+        } else {
+            $applyResult = $this->schemaRegistry->applySchemaBatch(
+                entityTypes: $entityTypes,
+                bundles: $bundles,
+                fieldStorages: $fieldStorages,
+                fieldInstances: $fieldInstances,
+                actorId: $context->actor->id(),
+                dryRun: $context->dryRun,
+            );
+        }
+
+        if (!$context->dryRun && $this->indexSynchronizer !== null) {
+            foreach ($uniqueEnabled as [$et, $b, $fn]) {
+                $this->indexSynchronizer->backfillUniqueFieldInstance($et, $b, $fn);
+            }
+
+            foreach ($uniqueDisabled as [$et, $b, $fn]) {
+                $this->indexSynchronizer->purgeUniqueFieldInstance($et, $b, $fn);
+            }
+        }
 
         $serialize = static fn(ConfigChange $change): array => $change->toArray();
         $diff = [

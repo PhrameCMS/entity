@@ -9,6 +9,7 @@ use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
+use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
 use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
@@ -22,6 +23,7 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
     public function __construct(
         private EntitySchemaRegistryInterface $schemaRegistry,
         ?FieldTypeRegistryInterface $fieldTypeRegistry = null,
+        private ?EntitySecondaryIndexSynchronizerInterface $indexSynchronizer = null,
     ) {
         $this->fieldTypeRegistry = $fieldTypeRegistry ?? FieldTypeRegistry::withBuiltInTypes();
     }
@@ -167,6 +169,13 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
         $compiledSchema = $this->fieldTypeRegistry->get($storage->type)->jsonSchema($storage, $definition);
         ConfigEntitySchemaRegistry::assertIndexedStringLengthSupported($storage, $compiledSchema, $definition);
 
+        $wasUnique = $existing !== null && $existing->isUnique();
+        $isUnique = $definition->isUnique();
+
+        if (!$wasUnique && $isUnique) {
+            $this->indexSynchronizer?->assertNoUniqueDuplicates($entityType, $bundle, $fieldName);
+        }
+
         $before = $existing?->toArray();
         $after = $definition->toArray();
         $changed = $before !== $after;
@@ -174,6 +183,12 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
 
         if (!$context->dryRun) {
             $this->schemaRegistry->saveFieldInstance($definition);
+
+            if (!$wasUnique && $isUnique) {
+                $this->indexSynchronizer?->backfillUniqueFieldInstance($entityType, $bundle, $fieldName);
+            } elseif ($wasUnique && !$isUnique) {
+                $this->indexSynchronizer?->purgeUniqueFieldInstance($entityType, $bundle, $fieldName);
+            }
         }
 
         return new OperationResult(
