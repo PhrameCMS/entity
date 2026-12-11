@@ -13,12 +13,8 @@ use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Exception\UnknownFieldTypeException;
-use PhrameCms\Entity\Field\Type\EmailFieldType;
-use PhrameCms\Entity\Field\Type\SlugFieldType;
-use PhrameCms\Entity\Field\Type\StringFieldType;
-use PhrameCms\Entity\Field\Type\UrlFieldType;
+use PhrameCms\Entity\Internal\FieldStorageSettingsValidator;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
-use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
 final readonly class FieldStorageCreateOperation implements OperationInterface
@@ -174,20 +170,9 @@ final readonly class FieldStorageCreateOperation implements OperationInterface
         }
 
         $fieldType = $this->fieldTypeRegistry->get($type);
-        if (
-            $fieldType instanceof StringFieldType
-            || $fieldType instanceof SlugFieldType
-            || $fieldType instanceof UrlFieldType
-            || $fieldType instanceof EmailFieldType
-        ) {
-            $compiledSchema = $fieldType->jsonSchema(
-                $definition,
-                new FieldInstanceDefinition($entityType, 'validation', $name, $name),
-            );
-            ConfigEntitySchemaRegistry::assertIndexedStringLengthSupported($definition, $compiledSchema);
-        }
+        FieldStorageSettingsValidator::validate($fieldType, $definition);
 
-        if ($existing !== null && $definition->isIndexed()) {
+        if ($existing !== null) {
             foreach ($this->schemaRegistry->listBundles($entityType) as $bundleDef) {
                 $attachedInstance = $this->schemaRegistry->getFieldInstance($entityType, $bundleDef->id, $name);
                 if ($attachedInstance === null) {

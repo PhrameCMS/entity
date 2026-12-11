@@ -693,6 +693,40 @@ final class BuiltInFieldTypesTest extends TestCase
             $this->addToAssertionCount(1);
         }
 
+        // Instance-level target_entity_type works cleanly in jsonSchema(), normalize(), and denormalize() when storage settings are empty.
+        $instanceWithTarget = new FieldInstanceDefinition(
+            entityType: 'content',
+            bundle: 'article',
+            fieldName: 'author',
+            label: 'Author',
+            constraints: ['target_entity_type' => 'user', 'target_bundles' => ['editor']],
+        );
+        self::assertSame([
+            'type' => 'string',
+            'minLength' => 1,
+            'x-target-entity-type' => 'user',
+            'x-target-bundles' => ['editor'],
+        ], $type->jsonSchema($missingTargetStorage, $instanceWithTarget));
+        self::assertSame('usr_42', $type->normalize('usr_42', $missingTargetStorage));
+        self::assertSame('usr_42', $type->denormalize('usr_42', $missingTargetStorage));
+        self::assertNull($type->normalize(null, $missingTargetStorage));
+
+        // Invalid storage-level target_entity_type or target_bundles are still rejected in normalize().
+        foreach ([
+            ['target_entity_type' => 'Bad-Type'],
+            ['target_entity_type' => null],
+            ['target_bundles' => []],
+            ['target_bundles' => ['Bad-Bundle']],
+        ] as $badSettings) {
+            $badStorage = new FieldStorageDefinition('content', 'author', 'entity_reference', settings: $badSettings);
+            try {
+                $type->normalize('usr_42', $badStorage);
+                self::fail('Expected EntityException for invalid storage-level entity_reference settings.');
+            } catch (EntityException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
         $validStorage = new FieldStorageDefinition(
             entityType: 'content',
             name: 'author',

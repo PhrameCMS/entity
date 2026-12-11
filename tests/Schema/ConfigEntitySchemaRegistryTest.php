@@ -1247,6 +1247,86 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         }
     }
 
+    public function testSaveFieldStorageValidatesAllBuiltInCustomTypesAndAttachedInstancesOnUpdate(): void
+    {
+        $customFieldType = new class implements FieldTypeInterface {
+            public function type(): string
+            {
+                return 'custom_code';
+            }
+
+            public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
+            {
+                $prefix = $instance->constraints['prefix'] ?? $storage->settings['prefix'] ?? null;
+                if ($prefix !== null && (!is_string($prefix) || $prefix === '')) {
+                    throw new EntityException('Setting "prefix" must be a non-empty string.');
+                }
+
+                return ['type' => 'string'];
+            }
+
+            public function validate(mixed $value, FieldStorageDefinition $storage, FieldInstanceDefinition $instance): ValidationResult
+            {
+                return ValidationResult::valid();
+            }
+
+            public function normalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+
+            public function denormalize(mixed $value, FieldStorageDefinition $storage): mixed
+            {
+                return $value;
+            }
+        };
+
+        $storage = new InMemoryConfigStorage();
+        $configManager = $this->createConfigManager($storage);
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $fieldTypes->register($customFieldType);
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+
+        $registry->saveEntityType(new EntityTypeDefinition('content', 'Content'));
+        $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
+
+        // 1. Custom FieldTypeInterface storage settings validated on saveFieldStorage().
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'custom_code', settings: ['prefix' => '']));
+            self::fail('Expected EntityException for invalid custom field storage settings.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('prefix', $e->getMessage());
+        }
+        self::assertFalse($storage->exists('field.storage.content.code'));
+
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'code', 'custom_code', settings: ['prefix' => 'SKU-']));
+        self::assertTrue($storage->exists('field.storage.content.code'));
+
+        // 2. Re-validating attached instances on unindexed storage updates prevents breaking existing bundles.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'score', 'integer'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'score', 'Score', constraints: ['minimum' => 10]));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'score', 'integer', settings: ['maximum' => 5]));
+            self::fail('Expected EntityException when updating integer storage conflicts with attached instance minimum=10.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minimum', $e->getMessage());
+        }
+        self::assertSame([], $registry->getFieldStorage('content', 'score')?->settings);
+
+        // 3. Updating entity_reference storage to remove target_entity_type fails if an attached instance relies on it.
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'author_ref', 'entity_reference', settings: ['target_entity_type' => 'content']));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'author_ref', 'Author'));
+
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition('content', 'author_ref', 'entity_reference', settings: []));
+            self::fail('Expected EntityException when clearing storage target_entity_type breaks attached instance.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('target_entity_type', $e->getMessage());
+        }
+        self::assertSame('content', $registry->getFieldStorage('content', 'author_ref')?->settings['target_entity_type'] ?? null);
+    }
+
     private function createConfigManager(ConfigStorageInterface $storage): ConfigManager
     {
         $clock = new SystemClock(new DateTimeZone('UTC'));

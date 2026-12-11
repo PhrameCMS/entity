@@ -1778,6 +1778,138 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         }
     }
 
+    public function testInstanceLevelEntityReferenceAndCentralizedStorageSettingsValidation(): void
+    {
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'taxonomy', 'label' => 'Taxonomy'], new ExecutionContext($this->actor, 'iss22-1')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'taxonomy', 'id' => 'tag', 'label' => 'Tag'], new ExecutionContext($this->actor, 'iss22-2')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'taxonomy', 'name' => 'name', 'type' => 'string'], new ExecutionContext($this->actor, 'iss22-3')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'field_name' => 'name', 'label' => 'Name', 'required' => true], new ExecutionContext($this->actor, 'iss22-4')));
+
+        $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'iss22-5')));
+        $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'iss22-6')));
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'title', 'type' => 'string'], new ExecutionContext($this->actor, 'iss22-7')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'title', 'label' => 'Title', 'required' => true], new ExecutionContext($this->actor, 'iss22-8')));
+
+        // 1. entity_reference storage with settings: [] paired with instance-level constraints.target_entity_type works end-to-end.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'related_tag', 'type' => 'entity_reference', 'settings' => []],
+            new ExecutionContext($this->actor, 'iss22-9'),
+        ));
+
+        // Attaching without target_entity_type on either storage or instance is rejected.
+        $missingTargetRejected = false;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'field_instance.attach',
+                ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'related_tag', 'label' => 'Related Tag'],
+                new ExecutionContext($this->actor, 'iss22-10'),
+            ));
+        } catch (EntityException $e) {
+            $missingTargetRejected = true;
+            self::assertStringContainsString('target_entity_type', $e->getMessage());
+        }
+        self::assertTrue($missingTargetRejected);
+
+        // Attaching with instance-level target_entity_type + target_bundles succeeds and works across create/get/update!
+        $this->bus->execute(new OperationRequest(
+            'field_instance.attach',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'related_tag',
+                'label' => 'Related Tag',
+                'constraints' => ['target_entity_type' => 'taxonomy', 'target_bundles' => ['tag']],
+            ],
+            new ExecutionContext($this->actor, 'iss22-11'),
+        ));
+
+        $this->bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 'tag_1', 'fields' => ['name' => 'PHP']], new ExecutionContext($this->actor, 'iss22-12')));
+        $this->bus->execute(new OperationRequest('entity.create', ['entity_type' => 'taxonomy', 'bundle' => 'tag', 'id' => 'tag_2', 'fields' => ['name' => 'CMS']], new ExecutionContext($this->actor, 'iss22-13')));
+
+        $created = $this->bus->execute(new OperationRequest(
+            'entity.create',
+            ['entity_type' => 'node', 'bundle' => 'article', 'id' => 'art_ref_1', 'fields' => ['title' => 'Hello', 'related_tag' => 'tag_1']],
+            new ExecutionContext($this->actor, 'iss22-14'),
+        ));
+        self::assertSame('tag_1', self::requireMap(self::requireMap($created->data['entity'])['fields'])['related_tag']);
+
+        $fetched = $this->bus->execute(new OperationRequest('entity.get', ['id' => 'art_ref_1'], new ExecutionContext($this->actor, 'iss22-15')));
+        self::assertSame('tag_1', self::requireMap(self::requireMap($fetched->data['entity'])['fields'])['related_tag']);
+
+        $updated = $this->bus->execute(new OperationRequest(
+            'entity.update',
+            ['id' => 'art_ref_1', 'fields' => ['related_tag' => 'tag_2']],
+            new ExecutionContext($this->actor, 'iss22-16'),
+        ));
+        self::assertSame('tag_2', self::requireMap(self::requireMap($updated->data['entity'])['fields'])['related_tag']);
+
+        // Cross-entity-type target is still rejected!
+        $wrongTargetRejected = false;
+        try {
+            $this->bus->execute(new OperationRequest(
+                'entity.update',
+                ['id' => 'art_ref_1', 'fields' => ['related_tag' => 'art_ref_1']],
+                new ExecutionContext($this->actor, 'iss22-17'),
+            ));
+        } catch (EntityException $e) {
+            $wrongTargetRejected = true;
+            self::assertStringContainsString('expected "taxonomy"', $e->getMessage());
+        }
+        self::assertTrue($wrongTargetRejected);
+
+        // 2. Invalid storage settings on text, integer, float, slug, json, and entity_reference are rejected at field_storage.create time (dry-run + live).
+        $invalidStorages = [
+            ['name' => 'bad_text_fmt', 'type' => 'text', 'settings' => ['format' => 'pdf']],
+            ['name' => 'bad_text_len', 'type' => 'text', 'settings' => ['minLength' => 20, 'maxLength' => 10]],
+            ['name' => 'bad_int_type', 'type' => 'integer', 'settings' => ['minimum' => 'low']],
+            ['name' => 'bad_int_range', 'type' => 'integer', 'settings' => ['minimum' => 10, 'maximum' => 5]],
+            ['name' => 'bad_float_type', 'type' => 'float', 'settings' => ['maximum' => 'high']],
+            ['name' => 'bad_float_range', 'type' => 'float', 'settings' => ['minimum' => 2.5, 'maximum' => 1.5]],
+            ['name' => 'bad_slug_range', 'type' => 'slug', 'settings' => ['minLength' => 12, 'maxLength' => 4]],
+            ['name' => 'bad_json_empty', 'type' => 'json', 'settings' => ['schema' => []]],
+            ['name' => 'bad_json_type', 'type' => 'json', 'settings' => ['schema' => 'invalid']],
+            ['name' => 'bad_ref_type', 'type' => 'entity_reference', 'settings' => ['target_entity_type' => 'Bad-Type']],
+            ['name' => 'bad_ref_null', 'type' => 'entity_reference', 'settings' => ['target_entity_type' => null]],
+            ['name' => 'bad_ref_bundles', 'type' => 'entity_reference', 'settings' => ['target_bundles' => ['Bad-Bundle']]],
+        ];
+
+        foreach ([false, true] as $dryRun) {
+            foreach ($invalidStorages as $idx => $spec) {
+                $rejected = false;
+                try {
+                    $this->bus->execute(new OperationRequest(
+                        'field_storage.create',
+                        ['entity_type' => 'node', ...$spec],
+                        new ExecutionContext($this->actor, 'iss22-bad-' . $idx . '-' . (int) $dryRun, dryRun: $dryRun),
+                    ));
+                } catch (EntityException) {
+                    $rejected = true;
+                }
+                self::assertTrue($rejected, sprintf('Expected EntityException for invalid storage %s (dryRun=%s).', $spec['name'], $dryRun ? 'true' : 'false'));
+            }
+        }
+
+        // 3. Incompatible storage update on an unindexed field is rejected when attached instance conflicts (dry-run + live).
+        $this->bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'node', 'name' => 'priority', 'type' => 'integer'], new ExecutionContext($this->actor, 'iss22-prio-1')));
+        $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'article', 'field_name' => 'priority', 'label' => 'Priority', 'constraints' => ['minimum' => 10]], new ExecutionContext($this->actor, 'iss22-prio-2')));
+
+        foreach ([false, true] as $dryRun) {
+            $rejected = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'field_storage.create',
+                    ['entity_type' => 'node', 'name' => 'priority', 'type' => 'integer', 'settings' => ['maximum' => 5]],
+                    new ExecutionContext($this->actor, 'iss22-prio-bad-' . (int) $dryRun, dryRun: $dryRun),
+                ));
+            } catch (EntityException $e) {
+                $rejected = true;
+                self::assertStringContainsString('minimum', $e->getMessage());
+            }
+            self::assertTrue($rejected);
+        }
+    }
+
     private function actor(string $id): ActorInterface
     {
         return new class ($id) implements ActorInterface {
