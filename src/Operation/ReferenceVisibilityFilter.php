@@ -21,6 +21,19 @@ final class ReferenceVisibilityFilter
     private const string ACCESS_PUBLISHED_ONLY = 'published_only';
     private const string ACCESS_NONE = 'none';
 
+    /** @var array<string, self::ACCESS_*> */
+    private array $accessByBundle = [];
+
+    /**
+     * @param array<string, mixed> $input
+     */
+    public function __construct(
+        private readonly PolicyEnforcerInterface $policyEnforcer,
+        private readonly ExecutionContext $context,
+        private readonly string $operation,
+        private readonly array $input,
+    ) {}
+
     /**
      * @param list<EntityReferenceUsage> $usages
      * @param array<string, mixed> $input
@@ -34,28 +47,36 @@ final class ReferenceVisibilityFilter
         string $operation,
         array $input,
     ): array {
+        return (new self($policyEnforcer, $context, $operation, $input))->filterBatch($usages);
+    }
+
+    /**
+     * @param list<EntityReferenceUsage> $usages
+     *
+     * @return list<EntityReferenceUsage>
+     */
+    public function filterBatch(array $usages): array
+    {
         if ($usages === []) {
             return [];
         }
 
-        /** @var array<string, self::ACCESS_*> $accessByBundle */
-        $accessByBundle = [];
         $visible = [];
 
         foreach ($usages as $usage) {
             $bundleKey = $usage->sourceEntityType . '.' . $usage->sourceBundle;
-            if (!array_key_exists($bundleKey, $accessByBundle)) {
-                $accessByBundle[$bundleKey] = self::resolveBundleAccess(
-                    policyEnforcer: $policyEnforcer,
-                    context: $context,
-                    operation: $operation,
-                    input: $input,
+            if (!array_key_exists($bundleKey, $this->accessByBundle)) {
+                $this->accessByBundle[$bundleKey] = self::resolveBundleAccess(
+                    policyEnforcer: $this->policyEnforcer,
+                    context: $this->context,
+                    operation: $this->operation,
+                    input: $this->input,
                     entityType: $usage->sourceEntityType,
                     bundle: $usage->sourceBundle,
                 );
             }
 
-            $access = $accessByBundle[$bundleKey];
+            $access = $this->accessByBundle[$bundleKey];
             if (
                 $access === self::ACCESS_ALL
                 || ($access === self::ACCESS_PUBLISHED_ONLY && $usage->sourceState === WorkflowState::Published)
