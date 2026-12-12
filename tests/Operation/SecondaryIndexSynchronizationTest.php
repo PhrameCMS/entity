@@ -18,10 +18,14 @@ use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Entity\Contract\EntityRepositoryInterface;
 use PhrameCms\Entity\Contract\EntitySchemaRegistryInterface;
 use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
+use PhrameCms\Entity\Contract\FieldTypeRegistryInterface;
 use PhrameCms\Entity\EntityModule;
 use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Exception\EntityReferencedException;
 use PhrameCms\Entity\Exception\SchemaConflictException;
+use PhrameCms\Entity\Operation\FieldInstanceAttachOperation;
+use PhrameCms\Entity\Operation\SchemaApplyOperation;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Storage\EntitySchemaInstaller;
 use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 
@@ -583,6 +587,180 @@ final class SecondaryIndexSynchronizationTest extends TestCase
             }
             self::assertTrue($threw, sprintf('Expected EntityException for invalid machine name case #%d.', $idx));
         }
+    }
+
+    public function testFieldInstanceAttachAndSchemaApplyRevertConfigOnConcurrentUniqueBackfillFailure(): void
+    {
+        $kernel = $this->bootKernel();
+        $bus = $this->bus($kernel);
+        $registry = $kernel->container()->get(ConfigEntitySchemaRegistry::class);
+        self::assertInstanceOf(ConfigEntitySchemaRegistry::class, $registry);
+        $fieldTypes = $kernel->container()->get(FieldTypeRegistryInterface::class);
+        self::assertInstanceOf(FieldTypeRegistryInterface::class, $fieldTypes);
+        $actor = $this->actor('admin');
+
+        $bus->execute(new OperationRequest('schema.apply', [
+            'entity_types' => [['id' => 'node', 'label' => 'Node']],
+            'bundles' => [['entity_type' => 'node', 'id' => 'article', 'label' => 'Article']],
+            'fields' => [
+                [
+                    'entity_type' => 'node',
+                    'name' => 'code',
+                    'type' => 'string',
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Original Code', 'weight' => 5],
+                    ],
+                ],
+                [
+                    'entity_type' => 'node',
+                    'name' => 'sku',
+                    'type' => 'string',
+                ],
+            ],
+        ], new ExecutionContext($actor, 'revert-setup')));
+
+        $failingSync = new class ($registry) implements EntitySecondaryIndexSynchronizerInterface {
+            /** @var list<string> */
+            public array $asserted = [];
+
+            /** @var list<string> */
+            public array $backfilled = [];
+
+            /** @var list<string> */
+            public array $purged = [];
+
+            /** @var array<string, bool> */
+            public array $purgedWhileStillUnique = [];
+
+            /** @var array<string, bool> */
+            public array $failOnField = [];
+
+            public function __construct(private readonly ConfigEntitySchemaRegistry $registry) {}
+
+            public function purgeFieldInstance(string $entityType, string $bundle, string $fieldName): void {}
+
+            public function assertNoUniqueDuplicates(string $entityType, string $bundle, string $fieldName): void
+            {
+                $this->asserted[] = $entityType . '.' . $bundle . '.' . $fieldName;
+            }
+
+            public function backfillUniqueFieldInstance(string $entityType, string $bundle, string $fieldName): int
+            {
+                $key = $entityType . '.' . $bundle . '.' . $fieldName;
+                if ($this->failOnField[$key] ?? false) {
+                    throw new SchemaConflictException(sprintf('Concurrent duplicate detected while backfilling "%s".', $key));
+                }
+
+                $this->backfilled[] = $key;
+
+                return 1;
+            }
+
+            public function purgeUniqueFieldInstance(string $entityType, string $bundle, string $fieldName): void
+            {
+                $key = $entityType . '.' . $bundle . '.' . $fieldName;
+                $this->purged[] = $key;
+                $this->purgedWhileStillUnique[$key] = $this->registry->getFieldInstance($entityType, $bundle, $fieldName)?->isUnique() ?? false;
+            }
+        };
+
+        $attachOp = new FieldInstanceAttachOperation($registry, $fieldTypes, $failingSync);
+
+        // 1. Updating existing field instance (node.article.code) to unique: true fails backfill -> restores prior instance config.
+        $failingSync->failOnField = ['node.article.code' => true];
+        try {
+            $attachOp->execute([
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'code',
+                'label' => 'Updated Unique Code',
+                'constraints' => ['unique' => true],
+                'weight' => 99,
+            ], new ExecutionContext($actor, 'revert-attach-update'));
+            self::fail('Expected SchemaConflictException on concurrent backfill failure.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('Concurrent duplicate detected', $e->getMessage());
+        }
+
+        self::assertSame(['node.article.code'], $failingSync->asserted);
+        $restoredCode = $registry->getFieldInstance('node', 'article', 'code');
+        self::assertNotNull($restoredCode);
+        self::assertFalse($restoredCode->isUnique());
+        self::assertSame('Original Code', $restoredCode->label);
+        self::assertSame(5, $restoredCode->weight);
+
+        // 2. Creating brand-new unique field instance (node.article.sku) fails backfill -> deletes newly created instance.
+        $failingSync->asserted = [];
+        $failingSync->failOnField = ['node.article.sku' => true];
+        try {
+            $attachOp->execute([
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'field_name' => 'sku',
+                'label' => 'Unique SKU',
+                'constraints' => ['unique' => true],
+            ], new ExecutionContext($actor, 'revert-attach-create'));
+            self::fail('Expected SchemaConflictException on concurrent backfill failure for new instance.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('Concurrent duplicate detected', $e->getMessage());
+        }
+
+        self::assertSame(['node.article.sku'], $failingSync->asserted);
+        self::assertNull($registry->getFieldInstance('node', 'article', 'sku'));
+
+        // 3. SchemaApplyOperation: code backfills OK, sku fails -> purges code unique index AND rolls back entire config snapshot.
+        $failingSync->asserted = [];
+        $failingSync->backfilled = [];
+        $failingSync->purged = [];
+        $failingSync->failOnField = ['node.article.sku' => true];
+
+        $schemaApplyOp = new SchemaApplyOperation($registry, $failingSync);
+        try {
+            $schemaApplyOp->execute([
+                'bundles' => [
+                    ['entity_type' => 'node', 'id' => 'landing', 'label' => 'Landing Page'],
+                ],
+                'fields' => [
+                    [
+                        'entity_type' => 'node',
+                        'name' => 'code',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Batch Unique Code', 'constraints' => ['unique' => true]],
+                        ],
+                    ],
+                    [
+                        'entity_type' => 'node',
+                        'name' => 'sku',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Batch Unique SKU', 'constraints' => ['unique' => true]],
+                        ],
+                    ],
+                ],
+            ], new ExecutionContext($actor, 'revert-schema-apply'));
+            self::fail('Expected SchemaConflictException on concurrent backfill failure in schema.apply.');
+        } catch (SchemaConflictException $e) {
+            self::assertStringContainsString('Concurrent duplicate detected', $e->getMessage());
+        }
+
+        self::assertSame(['node.article.code', 'node.article.sku'], $failingSync->asserted);
+        self::assertSame(['node.article.code'], $failingSync->backfilled);
+        self::assertSame(['node.article.code'], $failingSync->purged);
+        self::assertSame(['node.article.code' => false], $failingSync->purgedWhileStillUnique);
+
+        // Verify entire schema batch was rolled back cleanly:
+        self::assertNull($registry->getBundle('node', 'landing'));
+        self::assertNull($registry->getFieldInstance('node', 'article', 'sku'));
+        $rolledBackCode = $registry->getFieldInstance('node', 'article', 'code');
+        self::assertNotNull($rolledBackCode);
+        self::assertFalse($rolledBackCode->isUnique());
+        self::assertSame('Original Code', $rolledBackCode->label);
+
+        // 4. rollbackSchemaSnapshot wraps unknown snapshot ConfigException into EntityException.
+        $this->expectException(EntityException::class);
+        $this->expectExceptionMessage('Failed to roll back schema snapshot');
+        $registry->rollbackSchemaSnapshot('snap_nonexistent', 'admin');
     }
 
     private function bootKernel(): Kernel

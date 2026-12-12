@@ -15,6 +15,7 @@ use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
+use Throwable;
 
 final readonly class FieldInstanceAttachOperation implements OperationInterface
 {
@@ -185,7 +186,21 @@ final readonly class FieldInstanceAttachOperation implements OperationInterface
             $this->schemaRegistry->saveFieldInstance($definition);
 
             if (!$wasUnique && $isUnique) {
-                $this->indexSynchronizer?->backfillUniqueFieldInstance($entityType, $bundle, $fieldName);
+                try {
+                    $this->indexSynchronizer?->backfillUniqueFieldInstance($entityType, $bundle, $fieldName);
+                } catch (Throwable $e) {
+                    try {
+                        if ($existing !== null) {
+                            $this->schemaRegistry->saveFieldInstance($existing);
+                        } else {
+                            $this->schemaRegistry->deleteFieldInstance($entityType, $bundle, $fieldName);
+                        }
+                    } catch (Throwable) {
+                        // Preserve the original backfill failure if compensating config revert fails.
+                    }
+
+                    throw $e;
+                }
             } elseif ($wasUnique && !$isUnique) {
                 $this->indexSynchronizer?->purgeUniqueFieldInstance($entityType, $bundle, $fieldName);
             }

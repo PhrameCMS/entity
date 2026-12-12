@@ -17,6 +17,7 @@ use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Workflow\WorkflowState;
+use Throwable;
 
 final readonly class SchemaApplyOperation implements OperationInterface
 {
@@ -456,8 +457,42 @@ final readonly class SchemaApplyOperation implements OperationInterface
         }
 
         if (!$context->dryRun && $this->indexSynchronizer !== null) {
-            foreach ($uniqueEnabled as [$et, $b, $fn]) {
-                $this->indexSynchronizer->backfillUniqueFieldInstance($et, $b, $fn);
+            /** @var list<array{0: string, 1: string, 2: string}> $backfilled */
+            $backfilled = [];
+
+            try {
+                foreach ($uniqueEnabled as [$et, $b, $fn]) {
+                    $this->indexSynchronizer->backfillUniqueFieldInstance($et, $b, $fn);
+                    $backfilled[] = [$et, $b, $fn];
+                }
+            } catch (Throwable $e) {
+                $snapshotId = $applyResult->mutation->snapshotId;
+                $rolledBack = $snapshotId === null;
+
+                if ($snapshotId !== null) {
+                    try {
+                        $this->schemaRegistry->rollbackSchemaSnapshot(
+                            snapshotId: $snapshotId,
+                            actorId: $context->actor->id(),
+                            reason: 'Rollback schema.apply after unique-index backfill failure',
+                        );
+                        $rolledBack = true;
+                    } catch (Throwable) {
+                        // Preserve the original backfill failure if compensating rollback fails.
+                    }
+                }
+
+                if ($rolledBack) {
+                    foreach (array_reverse($backfilled) as [$bEt, $bB, $bFn]) {
+                        try {
+                            $this->indexSynchronizer->purgeUniqueFieldInstance($bEt, $bB, $bFn);
+                        } catch (Throwable) {
+                            // Best-effort cleanup of partially backfilled unique indexes.
+                        }
+                    }
+                }
+
+                throw $e;
             }
 
             foreach ($uniqueDisabled as [$et, $b, $fn]) {
