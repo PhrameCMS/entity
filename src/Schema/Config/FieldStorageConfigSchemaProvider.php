@@ -32,6 +32,10 @@ final readonly class FieldStorageConfigSchemaProvider implements ConfigSchemaPro
                 'name' => [
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
+                    'if' => [
+                        'enum' => FieldStorageDefinition::RESERVED_FIELD_NAMES,
+                    ],
+                    'then' => false,
                 ],
                 'type' => [
                     'type' => 'string',
@@ -40,6 +44,10 @@ final readonly class FieldStorageConfigSchemaProvider implements ConfigSchemaPro
                 'cardinality' => [
                     'type' => 'integer',
                     'minimum' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
+                    'if' => [
+                        'const' => 0,
+                    ],
+                    'then' => false,
                 ],
                 'settings' => [
                     'type' => 'object',
