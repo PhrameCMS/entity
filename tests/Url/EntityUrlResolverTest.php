@@ -312,20 +312,29 @@ final class EntityUrlResolverTest extends TestCase
                 $this->factoryRef = &$factoryRef;
             }
 
-            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            public function singleton(string $id, callable|string $factory, array $tags = [], int $priority = 0): void
             {
                 if ($id === EntityUrlResolver::class && is_callable($factory)) {
                     $this->factoryRef = Closure::fromCallable($factory);
                 }
             }
 
-            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+            public function factory(string $id, callable|string $factory, array $tags = [], int $priority = 0): void {}
 
-            public function alias(string $alias, string $target): void {}
+            public function alias(string $alias, string $target, int $priority = 0): void {}
 
             public function tag(string $id, string $tag, int $priority = 0): void {}
 
-            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+            public function untag(string $id, string $tag): void {}
+
+            public function autowire(string $class, array $tags = [], bool $shared = true, int $priority = 0): void {}
+
+            public function decorate(string $id, callable $decorator, int $priority = 0): void {}
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
         };
 
         (new EntityModule())->register($builder);
