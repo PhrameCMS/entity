@@ -5,25 +5,32 @@ declare(strict_types=1);
 namespace PhrameCms\Entity\Operation;
 
 use PhrameCms\Config\ConfigChange;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationMetadata;
 use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Entity\Contract\EntitySecondaryIndexSynchronizerInterface;
 use PhrameCms\Entity\Exception\EntityException;
+use PhrameCms\Entity\Exception\SchemaConflictException;
 use PhrameCms\Entity\Schema\BundleDefinition;
 use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\EntityTypeDefinition;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
+use PhrameCms\Entity\Schema\SchemaApplyResult;
 use PhrameCms\Entity\Workflow\WorkflowState;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 final readonly class SchemaApplyOperation implements OperationInterface
 {
+    public const string LOG_CHANNEL = 'entity';
+
     public function __construct(
         private ConfigEntitySchemaRegistry $schemaRegistry,
         private ?EntitySecondaryIndexSynchronizerInterface $indexSynchronizer = null,
+        private ?LoggerChannelFactoryInterface $loggerFactory = null,
     ) {}
 
     public function metadata(): OperationMetadata
@@ -419,53 +426,81 @@ final readonly class SchemaApplyOperation implements OperationInterface
             }
         }
 
+        $batchEntityTypes = self::collectBatchEntityTypes($entityTypes, $bundles, $fieldStorages);
+
         if ($this->indexSynchronizer !== null && $uniqueEnabled !== []) {
-            $dryValidation = $this->schemaRegistry->applySchemaBatch(
+            $dryValidation = $this->applyBatchOrLogConflict(
                 entityTypes: $entityTypes,
                 bundles: $bundles,
                 fieldStorages: $fieldStorages,
                 fieldInstances: $fieldInstances,
                 actorId: $context->actor->id(),
-                dryRun: true,
+                batchDryRun: true,
+                requestDryRun: $context->dryRun,
+                batchEntityTypes: $batchEntityTypes,
             );
 
             foreach ($uniqueEnabled as [$et, $b, $fn]) {
-                $this->indexSynchronizer->assertNoUniqueDuplicates($et, $b, $fn);
+                try {
+                    $this->indexSynchronizer->assertNoUniqueDuplicates($et, $b, $fn);
+                } catch (SchemaConflictException $e) {
+                    $this->logSchemaConflict($e, $context->dryRun, $batchEntityTypes, $et);
+
+                    throw $e;
+                }
             }
 
             if ($context->dryRun) {
                 $applyResult = $dryValidation;
             } else {
-                $applyResult = $this->schemaRegistry->applySchemaBatch(
+                $applyResult = $this->applyBatchOrLogConflict(
                     entityTypes: $entityTypes,
                     bundles: $bundles,
                     fieldStorages: $fieldStorages,
                     fieldInstances: $fieldInstances,
                     actorId: $context->actor->id(),
-                    dryRun: false,
+                    batchDryRun: false,
+                    requestDryRun: $context->dryRun,
+                    batchEntityTypes: $batchEntityTypes,
                 );
             }
         } else {
-            $applyResult = $this->schemaRegistry->applySchemaBatch(
+            $applyResult = $this->applyBatchOrLogConflict(
                 entityTypes: $entityTypes,
                 bundles: $bundles,
                 fieldStorages: $fieldStorages,
                 fieldInstances: $fieldInstances,
                 actorId: $context->actor->id(),
-                dryRun: $context->dryRun,
+                batchDryRun: $context->dryRun,
+                requestDryRun: $context->dryRun,
+                batchEntityTypes: $batchEntityTypes,
             );
         }
 
         if (!$context->dryRun && $this->indexSynchronizer !== null) {
             /** @var list<array{0: string, 1: string, 2: string}> $backfilled */
             $backfilled = [];
+            $currentEntityType = '';
+            $currentBundle = '';
 
             try {
                 foreach ($uniqueEnabled as [$et, $b, $fn]) {
+                    $currentEntityType = $et;
+                    $currentBundle = $b;
                     $this->indexSynchronizer->backfillUniqueFieldInstance($et, $b, $fn);
                     $backfilled[] = [$et, $b, $fn];
                 }
             } catch (Throwable $e) {
+                if ($e instanceof SchemaConflictException) {
+                    $this->logSchemaConflict($e, false, $batchEntityTypes, $currentEntityType);
+                } else {
+                    $this->logger()?->error('Schema apply failed during unique-index backfill.', [
+                        'exception' => $e,
+                        'entity_type' => $currentEntityType,
+                        'bundle' => $currentBundle,
+                    ]);
+                }
+
                 $snapshotId = $applyResult->mutation->snapshotId;
                 $rolledBack = $snapshotId === null;
 
@@ -557,5 +592,96 @@ final readonly class SchemaApplyOperation implements OperationInterface
         }
 
         return $items;
+    }
+
+    /**
+     * @param list<EntityTypeDefinition>    $entityTypes
+     * @param list<BundleDefinition>        $bundles
+     * @param list<FieldStorageDefinition>  $fieldStorages
+     * @param list<FieldInstanceDefinition> $fieldInstances
+     * @param list<string>                  $batchEntityTypes
+     *
+     * @throws EntityException|SchemaConflictException
+     */
+    private function applyBatchOrLogConflict(
+        array $entityTypes,
+        array $bundles,
+        array $fieldStorages,
+        array $fieldInstances,
+        string $actorId,
+        bool $batchDryRun,
+        bool $requestDryRun,
+        array $batchEntityTypes,
+    ): SchemaApplyResult {
+        try {
+            return $this->schemaRegistry->applySchemaBatch(
+                entityTypes: $entityTypes,
+                bundles: $bundles,
+                fieldStorages: $fieldStorages,
+                fieldInstances: $fieldInstances,
+                actorId: $actorId,
+                dryRun: $batchDryRun,
+            );
+        } catch (SchemaConflictException $e) {
+            $this->logSchemaConflict($e, $requestDryRun, $batchEntityTypes);
+
+            throw $e;
+        }
+    }
+
+    private function logger(): ?LoggerInterface
+    {
+        return $this->loggerFactory?->channel(self::LOG_CHANNEL);
+    }
+
+    /**
+     * @param list<string> $batchEntityTypes
+     */
+    private function logSchemaConflict(
+        SchemaConflictException $exception,
+        bool $dryRun,
+        array $batchEntityTypes,
+        ?string $entityType = null,
+    ): void {
+        $logger = $this->logger();
+        if ($logger === null) {
+            return;
+        }
+
+        $logger->notice('Schema apply rejected due to schema conflict.', [
+            'entity_type' => $entityType ?? implode(', ', $batchEntityTypes),
+            'conflict' => $exception->getMessage(),
+            'dry_run' => $dryRun,
+        ]);
+    }
+
+    /**
+     * @param list<EntityTypeDefinition>   $entityTypes
+     * @param list<BundleDefinition>       $bundles
+     * @param list<FieldStorageDefinition> $fieldStorages
+     *
+     * @return list<string>
+     */
+    private static function collectBatchEntityTypes(
+        array $entityTypes,
+        array $bundles,
+        array $fieldStorages,
+    ): array {
+        /** @var array<string, true> $names */
+        $names = [];
+
+        foreach ($entityTypes as $entityType) {
+            $names[$entityType->id] = true;
+        }
+
+        foreach ($bundles as $bundle) {
+            $names[$bundle->entityType] = true;
+        }
+
+        foreach ($fieldStorages as $storage) {
+            $names[$storage->entityType] = true;
+        }
+
+        return array_keys($names);
     }
 }

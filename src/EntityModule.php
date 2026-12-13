@@ -8,6 +8,7 @@ use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\ConfigModule;
 use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
@@ -292,6 +293,9 @@ final class EntityModule implements ModuleInterface
                 $eventDispatcher = $container->has(EventDispatcherInterface::class)
                     ? self::resolveTyped($container, EventDispatcherInterface::class)
                     : null;
+                $loggerFactory = $container->has(LoggerChannelFactoryInterface::class)
+                    ? self::resolveTyped($container, LoggerChannelFactoryInterface::class)
+                    : null;
 
                 return new DatabaseEntityRepository(
                     connection: self::resolveTyped($container, ConnectionInterface::class),
@@ -310,6 +314,7 @@ final class EntityModule implements ModuleInterface
                     fieldValidator: self::resolveTyped($container, EntityFieldValidator::class),
                     fieldCodec: self::resolveTyped($container, EntityFieldCodec::class),
                     uniqueValuesTable: $uniqueValuesTable,
+                    loggerFactory: $loggerFactory,
                 );
             },
         );
@@ -412,10 +417,17 @@ final class EntityModule implements ModuleInterface
 
         $builder->singleton(
             SchemaApplyOperation::class,
-            static fn(ContainerInterface $container): SchemaApplyOperation => new SchemaApplyOperation(
-                schemaRegistry: self::resolveTyped($container, ConfigEntitySchemaRegistry::class),
-                indexSynchronizer: self::resolveTyped($container, EntitySecondaryIndexSynchronizerInterface::class),
-            ),
+            static function (ContainerInterface $container): SchemaApplyOperation {
+                $loggerFactory = $container->has(LoggerChannelFactoryInterface::class)
+                    ? self::resolveTyped($container, LoggerChannelFactoryInterface::class)
+                    : null;
+
+                return new SchemaApplyOperation(
+                    schemaRegistry: self::resolveTyped($container, ConfigEntitySchemaRegistry::class),
+                    indexSynchronizer: self::resolveTyped($container, EntitySecondaryIndexSynchronizerInterface::class),
+                    loggerFactory: $loggerFactory,
+                );
+            },
             [OperationRegistry::OPERATION_TAG],
         );
 
