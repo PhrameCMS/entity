@@ -7,6 +7,7 @@ namespace PhrameCms\Entity\Storage;
 use DateTimeImmutable;
 use DateTimeZone;
 use PhrameCms\Core\Clock\SystemClock;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
@@ -47,10 +48,13 @@ use PhrameCms\Entity\Schema\MachineNameValidator;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Clock\ClockInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 final class DatabaseEntityRepository implements EntityRepositoryInterface, EntityReferenceIndexInterface
 {
+    public const string LOG_CHANNEL = 'entity';
+
     private const string UTC_FORMAT = DateTimeCanonicalizer::FIXED_UTC_FORMAT;
 
     private const int REFERENCE_SOURCE_ID_CHUNK_SIZE = 500;
@@ -95,6 +99,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         ?EntityFieldValidator $fieldValidator = null,
         ?EntityFieldCodec $fieldCodec = null,
         string $uniqueValuesTable = EntitySchemaInstaller::UNIQUE_VALUES_TABLE,
+        private readonly ?LoggerChannelFactoryInterface $loggerFactory = null,
     ) {
         $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
         $resolvedSchemaCompiler = $schemaCompiler ?? new BundleSchemaCompiler($schemaRegistry, $fieldTypeRegistry);
@@ -278,6 +283,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $rows = $qb->get();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('list', $e, entityType: $query->entityType, bundle: $query->bundle);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
@@ -338,7 +345,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     {
         $this->schemaInstaller->ensureSchema();
 
-        if ($this->findById($entityId) === null) {
+        $existing = $this->findById($entityId);
+        if ($existing === null) {
             throw EntityNotFoundException::forId($entityId);
         }
 
@@ -362,6 +370,14 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->orderBy('seq', 'DESC')
                 ->get();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError(
+                'revisions',
+                $e,
+                entityType: $existing->entityType,
+                bundle: $existing->bundle,
+                entityId: $entityId,
+            );
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
@@ -487,7 +503,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $this->insertEntityReferences($entityId, $entityType, $bundle, $normalizedFields);
             $this->fieldIndex->indexEntity($entityId, $entityType, $bundle, $normalizedFields);
             $this->insertUniqueValues($entityId, $entityType, $bundle, $normalizedFields);
-        });
+        }, 'create', $entityType, $bundle, $entityId);
 
         $persistedNow = new DateTimeImmutable($nowFormatted);
         $denormalizedFields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsJson);
@@ -613,7 +629,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             $this->syncEntityReferences($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
             $this->fieldIndex->syncEntity($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
             $this->syncUniqueValues($entityId, $existing->entityType, $existing->bundle, $normalizedFields);
-        });
+        }, 'update', $existing->entityType, $existing->bundle, $entityId);
 
         $denormalizedFields = $this->fieldCodec->decodeAndDenormalize($existing->entityType, $fieldsJson);
         $labelTemplate = $this->resolveLabelTemplate($existing->entityType, $existing->bundle);
@@ -714,7 +730,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                     'actor_type' => $actorType->value,
                     'created_at' => $nowFormatted,
                 ]);
-        });
+        }, 'transition', $existing->entityType, $existing->bundle, $entityId);
 
         $transitioned = new EntityRecord(
             id: $existing->id,
@@ -777,7 +793,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->table($this->entitiesTable)
                 ->where('id', '=', $entityId)
                 ->delete();
-        });
+        }, 'delete', $existing->entityType, $existing->bundle, $entityId);
 
         $this->dispatchAfterCommit(new EntityPostDeleteEvent($existing));
     }
@@ -814,6 +830,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $rows = $referenceQuery->get();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('reference index lookup', $e, entityId: $targetId);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
@@ -846,6 +864,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                     ->where('id', 'IN', $sourceIdChunk)
                     ->get();
             } catch (DatabaseException $e) {
+                $this->logPersistenceError('reference index lookup', $e, entityId: $targetId);
+
                 throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
             }
 
@@ -922,6 +942,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->where('target_id', '=', $targetId)
                 ->count();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('reference index count', $e, entityId: $targetId);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
     }
@@ -931,28 +953,54 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $this->schemaInstaller->ensureSchema();
 
         $indexedCount = 0;
+        /** @var ?string $currentEntityType */
+        $currentEntityType = null;
+        /** @var ?string $currentBundle */
+        $currentBundle = null;
+        /** @var ?string $currentEntityId */
+        $currentEntityId = null;
 
-        $this->runInTransaction(function () use (&$indexedCount): void {
-            $this->connection->query()
-                ->table($this->referencesTable)
-                ->delete();
+        try {
+            $this->executeInTransaction(function () use (
+                &$indexedCount,
+                &$currentEntityType,
+                &$currentBundle,
+                &$currentEntityId,
+            ): void {
+                $this->connection->query()
+                    ->table($this->referencesTable)
+                    ->delete();
 
-            $rows = $this->connection->query()
-                ->table($this->entitiesTable)
-                ->select('id', 'entity_type', 'bundle', 'fields')
-                ->orderBy('id', 'ASC')
-                ->get();
+                $rows = $this->connection->query()
+                    ->table($this->entitiesTable)
+                    ->select('id', 'entity_type', 'bundle', 'fields')
+                    ->orderBy('id', 'ASC')
+                    ->get();
 
-            foreach ($rows as $row) {
-                $sourceId = self::requireRowString($row, 'id');
-                $entityType = self::requireRowString($row, 'entity_type');
-                $bundle = self::requireRowString($row, 'bundle');
-                $fieldsRaw = self::requireRowString($row, 'fields');
-                $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
+                foreach ($rows as $row) {
+                    $sourceId = self::requireRowString($row, 'id');
+                    $entityType = self::requireRowString($row, 'entity_type');
+                    $bundle = self::requireRowString($row, 'bundle');
+                    $currentEntityId = $sourceId;
+                    $currentEntityType = $entityType;
+                    $currentBundle = $bundle;
+                    $fieldsRaw = self::requireRowString($row, 'fields');
+                    $fields = $this->fieldCodec->decodeAndDenormalize($entityType, $fieldsRaw);
 
-                $indexedCount += $this->insertEntityReferences($sourceId, $entityType, $bundle, $fields);
-            }
-        });
+                    $indexedCount += $this->insertEntityReferences($sourceId, $entityType, $bundle, $fields);
+                }
+            });
+        } catch (EntityException $e) {
+            $this->logPersistenceError(
+                'reference index rebuild',
+                $e->getPrevious() ?? $e,
+                $currentEntityType,
+                $currentBundle,
+                $currentEntityId,
+            );
+
+            throw $e;
+        }
 
         return $indexedCount;
     }
@@ -1010,6 +1058,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
 
             $rows = $this->connection->select($plan->selectSql, $plan->selectParams);
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('list', $e, entityType: $query->entityType, bundle: $query->bundle);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
@@ -1154,7 +1204,30 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
      *
      * @throws EntityException|ValidationException
      */
-    private function runInTransaction(callable $callback): void
+    private function runInTransaction(
+        callable $callback,
+        string $operation,
+        ?string $entityType = null,
+        ?string $bundle = null,
+        ?string $entityId = null,
+    ): void {
+        try {
+            $this->executeInTransaction($callback);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (EntityException $e) {
+            $this->logPersistenceError($operation, $e->getPrevious() ?? $e, $entityType, $bundle, $entityId);
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param callable(): void $callback
+     *
+     * @throws EntityException|ValidationException
+     */
+    private function executeInTransaction(callable $callback): void
     {
         try {
             if ($this->connection->inTransaction()) {
@@ -1169,6 +1242,43 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         } catch (Throwable $e) {
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
+    }
+
+    private function logger(): ?LoggerInterface
+    {
+        return $this->loggerFactory?->channel(self::LOG_CHANNEL);
+    }
+
+    private function logPersistenceError(
+        string $operation,
+        Throwable $exception,
+        ?string $entityType = null,
+        ?string $bundle = null,
+        ?string $entityId = null,
+    ): void {
+        $logger = $this->logger();
+        if ($logger === null) {
+            return;
+        }
+
+        /** @var array<string, mixed> $context */
+        $context = [
+            'exception' => $exception,
+        ];
+
+        if ($entityType !== null) {
+            $context['entity_type'] = $entityType;
+        }
+
+        if ($bundle !== null) {
+            $context['bundle'] = $bundle;
+        }
+
+        if ($entityId !== null) {
+            $context['entity_id'] = $entityId;
+        }
+
+        $logger->error(sprintf('Entity persistence error during %s.', $operation), $context);
     }
 
     /**
@@ -1251,6 +1361,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->andWhere('value_hash', '=', $valueHash)
                 ->first();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('unique constraint lookup', $e, entityType: $entityType, bundle: $bundle);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
 
@@ -1339,6 +1451,8 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
                 ->where('id', '=', $id)
                 ->first();
         } catch (DatabaseException $e) {
+            $this->logPersistenceError('load', $e, entityId: $id);
+
             throw new EntityException($e->getMessage(), (int) $e->getCode(), $e);
         }
     }
