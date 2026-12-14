@@ -644,8 +644,8 @@ final class SchemaDeletionOperationsTest extends TestCase
                     'bundle' => 'article',
                     'field_name' => 'subtitle',
                     'detached' => true,
-                    'field_instance' => ['fieldName' => 'subtitle'],
-                    'diff' => ['before' => ['fieldName' => 'subtitle'], 'after' => null],
+                    'field_instance' => ['field_name' => 'subtitle'],
+                    'diff' => ['before' => ['field_name' => 'subtitle'], 'after' => null],
                     'impact' => ['entity_count' => 0, 'preserves_revisions' => true],
                 ],
                 'invalid' => [

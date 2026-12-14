@@ -22,9 +22,9 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
             '$schema' => BundleSchemaCompiler::JSON_SCHEMA_DRAFT,
             'title' => 'Field Instance Definition',
             'type' => 'object',
-            'required' => ['entityType', 'bundle', 'fieldName', 'label'],
+            'required' => ['entity_type', 'bundle', 'field_name', 'label'],
             'properties' => [
-                'entityType' => [
+                'entity_type' => [
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
                 ],
@@ -32,7 +32,7 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
                 ],
-                'fieldName' => [
+                'field_name' => [
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
                 ],
@@ -45,7 +45,7 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
                 'required' => [
                     'type' => 'boolean',
                 ],
-                'defaultValue' => [
+                'default_value' => [
                     'type' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null'],
                 ],
                 'constraints' => [
@@ -56,7 +56,7 @@ final readonly class FieldInstanceConfigSchemaProvider implements ConfigSchemaPr
                         ],
                     ],
                 ],
-                'apiVisible' => [
+                'api_visible' => [
                     'type' => 'boolean',
                 ],
                 'weight' => [

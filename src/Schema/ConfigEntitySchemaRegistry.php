@@ -1112,17 +1112,17 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
      */
     private static function hydrateBundle(string $configName, array $data): BundleDefinition
     {
-        $entityType = self::requireString($data, 'entityType', $configName);
+        $entityType = self::requireString($data, 'entity_type', $configName);
         $id = self::requireString($data, 'id', $configName);
         $label = self::requireString($data, 'label', $configName);
         $description = self::optionalString($data, 'description', '', $configName);
-        $defaultStateRaw = self::optionalString($data, 'defaultState', WorkflowState::Draft->value, $configName);
-        $labelTemplate = self::optionalNullableString($data, 'labelTemplate', $configName);
+        $defaultStateRaw = self::optionalString($data, 'default_state', WorkflowState::Draft->value, $configName);
+        $labelTemplate = self::optionalNullableString($data, 'label_template', $configName);
 
         $defaultState = WorkflowState::tryFrom($defaultStateRaw);
         if ($defaultState === null) {
             throw new EntityException(sprintf(
-                'Configuration "%s" has invalid defaultState "%s".',
+                'Configuration "%s" has invalid default_state "%s".',
                 $configName,
                 $defaultStateRaw,
             ));
@@ -1145,7 +1145,7 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
      */
     private static function hydrateFieldStorage(string $configName, array $data): FieldStorageDefinition
     {
-        $entityType = self::requireString($data, 'entityType', $configName);
+        $entityType = self::requireString($data, 'entity_type', $configName);
         $name = self::requireString($data, 'name', $configName);
         $type = self::requireString($data, 'type', $configName);
         $cardinality = self::optionalInt($data, 'cardinality', 1, $configName);
@@ -1167,15 +1167,15 @@ final readonly class ConfigEntitySchemaRegistry implements EntitySchemaRegistryI
      */
     private static function hydrateFieldInstance(string $configName, array $data): FieldInstanceDefinition
     {
-        $entityType = self::requireString($data, 'entityType', $configName);
+        $entityType = self::requireString($data, 'entity_type', $configName);
         $bundle = self::requireString($data, 'bundle', $configName);
-        $fieldName = self::requireString($data, 'fieldName', $configName);
+        $fieldName = self::requireString($data, 'field_name', $configName);
         $label = self::requireString($data, 'label', $configName);
         $description = self::optionalString($data, 'description', '', $configName);
         $required = self::optionalBool($data, 'required', false, $configName);
-        $defaultValue = $data['defaultValue'] ?? null;
+        $defaultValue = $data['default_value'] ?? null;
         $constraints = self::optionalStringKeyedMap($data, 'constraints', $configName);
-        $apiVisible = self::optionalBool($data, 'apiVisible', true, $configName);
+        $apiVisible = self::optionalBool($data, 'api_visible', true, $configName);
         $weight = self::optionalInt($data, 'weight', 0, $configName);
 
         return new FieldInstanceDefinition(

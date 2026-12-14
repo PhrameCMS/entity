@@ -658,7 +658,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         $b1 = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'zeta', 'label' => 'Zeta'], new ExecutionContext($this->actor, 'm-2')));
         self::assertSame('entity.bundle.node.zeta', $b1->target);
         self::assertTrue($b1->data['changed']);
-        self::assertSame('draft', self::requireMap($b1->data['bundle'])['defaultState']);
+        self::assertSame('draft', self::requireMap($b1->data['bundle'])['default_state']);
         $b1Same = $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'zeta', 'label' => 'Zeta'], new ExecutionContext($this->actor, 'm-3')));
         self::assertFalse($b1Same->data['changed']);
         self::assertNotNull($b1Same->beforeHash);
@@ -676,7 +676,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         $i1 = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'zeta', 'field_name' => 'title', 'label' => 'Title'], new ExecutionContext($this->actor, 'm-7')));
         self::assertSame('field.instance.node.zeta.title', $i1->target);
         self::assertTrue($i1->data['changed']);
-        self::assertTrue(self::requireMap($i1->data['field_instance'])['apiVisible']);
+        self::assertTrue(self::requireMap($i1->data['field_instance'])['api_visible']);
         $i1Same = $this->bus->execute(new OperationRequest('field_instance.attach', ['entity_type' => 'node', 'bundle' => 'zeta', 'field_name' => 'title', 'label' => 'Title'], new ExecutionContext($this->actor, 'm-8')));
         self::assertFalse($i1Same->data['changed']);
         self::assertNotNull($i1Same->beforeHash);

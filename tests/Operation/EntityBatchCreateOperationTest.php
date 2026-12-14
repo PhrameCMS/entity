@@ -118,7 +118,7 @@ final class EntityBatchCreateOperationTest extends TestCase
         self::assertSame('draft', self::requireMap($items[0])['state']);
         self::assertSame('in_review', self::requireMap($items[1])['state']);
         self::assertSame('published', self::requireMap($items[2])['state']);
-        self::assertSame('One [draft]', self::requireMap($items[0])['displayLabel']);
+        self::assertSame('One [draft]', self::requireMap($items[0])['display_label']);
         self::assertSame(['news'], self::requireMap(self::requireMap($items[0])['fields'])['tags']);
 
         $diff = self::requireMap($result->data['diff']);
@@ -411,13 +411,13 @@ final class EntityBatchCreateOperationTest extends TestCase
         self::assertNotNull($dryOk->afterHash);
         self::assertSame([$id64, 'ent_dry_run_preview_1'], $dryOk->data['ids']);
         $previewItems = self::requireMap($dryOk->data['items']);
-        self::assertSame('First [draft]', self::requireMap($previewItems[0])['displayLabel']);
-        self::assertSame('Second [in_review]', self::requireMap($previewItems[1])['displayLabel']);
-        self::assertSame('rev_dry_run_preview_0', self::requireMap($previewItems[0])['revisionId']);
-        self::assertSame('2026-12-03T12:30:00+00:00', self::requireMap($previewItems[0])['createdAt']);
-        self::assertSame('2026-12-03T12:30:00+00:00', self::requireMap($previewItems[0])['updatedAt']);
-        self::assertSame('dry_actor', self::requireMap($previewItems[0])['createdBy']);
-        self::assertSame('dry_actor', self::requireMap($previewItems[0])['updatedBy']);
+        self::assertSame('First [draft]', self::requireMap($previewItems[0])['display_label']);
+        self::assertSame('Second [in_review]', self::requireMap($previewItems[1])['display_label']);
+        self::assertSame('rev_dry_run_preview_0', self::requireMap($previewItems[0])['revision_id']);
+        self::assertSame('2026-12-03T12:30:00+00:00', self::requireMap($previewItems[0])['created_at']);
+        self::assertSame('2026-12-03T12:30:00+00:00', self::requireMap($previewItems[0])['updated_at']);
+        self::assertSame('dry_actor', self::requireMap($previewItems[0])['created_by']);
+        self::assertSame('dry_actor', self::requireMap($previewItems[0])['updated_by']);
         $dryDiff = self::requireMap($dryOk->data['diff']);
         self::assertNull($dryDiff['before']);
         self::assertSame(2, self::requireMap($dryDiff['after'])['count']);

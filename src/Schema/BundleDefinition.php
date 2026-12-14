@@ -38,26 +38,26 @@ final readonly class BundleDefinition implements DisplayableInterface, JsonSeria
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     id: string,
      *     label: string,
      *     description: string,
-     *     defaultState: string,
-     *     labelTemplate?: string,
+     *     default_state: string,
+     *     label_template?: string,
      * }
      */
     public function toArray(): array
     {
         $data = [
-            'entityType' => $this->entityType,
+            'entity_type' => $this->entityType,
             'id' => $this->id,
             'label' => $this->label,
             'description' => $this->description,
-            'defaultState' => $this->defaultState->value,
+            'default_state' => $this->defaultState->value,
         ];
 
         if ($this->labelTemplate !== null) {
-            $data['labelTemplate'] = $this->labelTemplate;
+            $data['label_template'] = $this->labelTemplate;
         }
 
         return $data;
@@ -65,12 +65,12 @@ final readonly class BundleDefinition implements DisplayableInterface, JsonSeria
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     id: string,
      *     label: string,
      *     description: string,
-     *     defaultState: string,
-     *     labelTemplate?: string,
+     *     default_state: string,
+     *     label_template?: string,
      * }
      */
     public function jsonSerialize(): array

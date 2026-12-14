@@ -23,9 +23,9 @@ final readonly class FieldStorageConfigSchemaProvider implements ConfigSchemaPro
             '$schema' => BundleSchemaCompiler::JSON_SCHEMA_DRAFT,
             'title' => 'Field Storage Definition',
             'type' => 'object',
-            'required' => ['entityType', 'name', 'type'],
+            'required' => ['entity_type', 'name', 'type'],
             'properties' => [
-                'entityType' => [
+                'entity_type' => [
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
                 ],

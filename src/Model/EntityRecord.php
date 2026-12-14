@@ -56,48 +56,48 @@ final readonly class EntityRecord implements DisplayableInterface, JsonSerializa
     /**
      * @return array{
      *     id: string,
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
-     *     revisionId: string,
+     *     revision_id: string,
      *     state: string,
-     *     displayLabel: string,
+     *     display_label: string,
      *     fields: array<string, mixed>,
-     *     createdAt: string,
-     *     updatedAt: string,
-     *     createdBy: string,
-     *     updatedBy: string,
+     *     created_at: string,
+     *     updated_at: string,
+     *     created_by: string,
+     *     updated_by: string,
      * }
      */
     public function toArray(): array
     {
         return [
             'id' => $this->id,
-            'entityType' => $this->entityType,
+            'entity_type' => $this->entityType,
             'bundle' => $this->bundle,
-            'revisionId' => $this->revisionId,
+            'revision_id' => $this->revisionId,
             'state' => $this->state->value,
-            'displayLabel' => $this->displayLabel(),
+            'display_label' => $this->displayLabel(),
             'fields' => $this->fields,
-            'createdAt' => $this->createdAt->format(DateTimeInterface::ATOM),
-            'updatedAt' => $this->updatedAt->format(DateTimeInterface::ATOM),
-            'createdBy' => $this->createdBy,
-            'updatedBy' => $this->updatedBy,
+            'created_at' => $this->createdAt->format(DateTimeInterface::ATOM),
+            'updated_at' => $this->updatedAt->format(DateTimeInterface::ATOM),
+            'created_by' => $this->createdBy,
+            'updated_by' => $this->updatedBy,
         ];
     }
 
     /**
      * @return array{
      *     id: string,
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
-     *     revisionId: string,
+     *     revision_id: string,
      *     state: string,
-     *     displayLabel: string,
+     *     display_label: string,
      *     fields: array<string, mixed>,
-     *     createdAt: string,
-     *     updatedAt: string,
-     *     createdBy: string,
-     *     updatedBy: string,
+     *     created_at: string,
+     *     updated_at: string,
+     *     created_by: string,
+     *     updated_by: string,
      * }
      */
     public function jsonSerialize(): array

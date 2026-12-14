@@ -163,7 +163,7 @@ final class SchemaApplyOperationTest extends TestCase
             new ExecutionContext($editor, 'create-art'),
         ));
         $articleRecord = self::requireMap($article->data['entity']);
-        self::assertSame('Atomic Schemas', $articleRecord['displayLabel']);
+        self::assertSame('Atomic Schemas', $articleRecord['display_label']);
     }
 
     public function testIdempotentReplayAndEmptyPayloadAreNoOpsWithoutSnapshots(): void
@@ -1631,18 +1631,18 @@ final class SchemaApplyOperationTest extends TestCase
             clock: $clock,
         );
         $rawStorage->write('entity.type.content', ['id' => 'content', 'label' => 'Content']);
-        $rawStorage->write('entity.bundle.content.article', ['entityType' => 'content', 'id' => 'article', 'label' => 'Article']);
+        $rawStorage->write('entity.bundle.content.article', ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']);
         $rawStorage->write('field.storage.content.legacy_text', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'name' => 'legacy_text',
             'type' => 'text',
             'cardinality' => 1,
             'settings' => [],
         ]);
         $rawStorage->write('field.instance.content.article.legacy_text', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'fieldName' => 'legacy_text',
+            'field_name' => 'legacy_text',
             'label' => 'Legacy Text',
             'constraints' => ['unique' => true],
         ]);

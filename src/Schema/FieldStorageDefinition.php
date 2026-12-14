@@ -97,7 +97,7 @@ final readonly class FieldStorageDefinition implements JsonSerializable
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     name: string,
      *     type: string,
      *     cardinality: int,
@@ -107,7 +107,7 @@ final readonly class FieldStorageDefinition implements JsonSerializable
     public function toArray(): array
     {
         return [
-            'entityType' => $this->entityType,
+            'entity_type' => $this->entityType,
             'name' => $this->name,
             'type' => $this->type,
             'cardinality' => $this->cardinality,
@@ -117,7 +117,7 @@ final readonly class FieldStorageDefinition implements JsonSerializable
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     name: string,
      *     type: string,
      *     cardinality: int,

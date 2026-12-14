@@ -916,7 +916,7 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
             id: 'person_1',
         );
         self::assertSame('Ada Lovelace [draft]', $ada->displayLabel());
-        self::assertSame('Ada Lovelace [draft]', $ada->toArray()['displayLabel']);
+        self::assertSame('Ada Lovelace [draft]', $ada->toArray()['display_label']);
 
         $grace = $repository->create(
             entityType: 'directory',

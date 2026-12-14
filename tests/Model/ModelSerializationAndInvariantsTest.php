@@ -42,19 +42,19 @@ final class ModelSerializationAndInvariantsTest extends TestCase
 
         $expectedRecord = [
             'id' => 'ent_01',
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'revisionId' => 'rev_02',
+            'revision_id' => 'rev_02',
             'state' => 'published',
-            'displayLabel' => 'Hello PhrameCMS',
+            'display_label' => 'Hello PhrameCMS',
             'fields' => [
                 'title' => 'Hello PhrameCMS',
                 'tags' => ['cms', 'ai'],
             ],
-            'createdAt' => $createdAt->format(DateTimeInterface::ATOM),
-            'updatedAt' => $updatedAt->format(DateTimeInterface::ATOM),
-            'createdBy' => 'usr_1',
-            'updatedBy' => 'agt_1',
+            'created_at' => $createdAt->format(DateTimeInterface::ATOM),
+            'updated_at' => $updatedAt->format(DateTimeInterface::ATOM),
+            'created_by' => 'usr_1',
+            'updated_by' => 'agt_1',
         ];
 
         self::assertInstanceOf(DisplayableInterface::class, $record);
@@ -106,7 +106,7 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             displayLabel: 'Ada Lovelace',
         );
         self::assertSame('Ada Lovelace', $explicit->displayLabel());
-        self::assertSame('Ada Lovelace', $explicit->toArray()['displayLabel']);
+        self::assertSame('Ada Lovelace', $explicit->toArray()['display_label']);
 
         $emptyExplicit = new EntityRecord(
             id: 'ent_2',
@@ -173,16 +173,16 @@ final class ModelSerializationAndInvariantsTest extends TestCase
         );
 
         $expected = [
-            'revisionId' => 'rev_01',
-            'entityId' => 'ent_01',
-            'entityType' => 'content',
+            'revision_id' => 'rev_01',
+            'entity_id' => 'ent_01',
+            'entity_type' => 'content',
             'bundle' => 'article',
             'state' => 'in_review',
             'fields' => ['title' => 'Draft v1'],
-            'logMessage' => 'Submitted for review',
-            'actorId' => 'agt_1',
-            'actorType' => 'agent',
-            'createdAt' => $createdAt->format(DateTimeInterface::ATOM),
+            'log_message' => 'Submitted for review',
+            'actor_id' => 'agt_1',
+            'actor_type' => 'agent',
+            'created_at' => $createdAt->format(DateTimeInterface::ATOM),
         ];
 
         self::assertSame($expected, $revision->toArray());
@@ -226,7 +226,7 @@ final class ModelSerializationAndInvariantsTest extends TestCase
     {
         $defaults = new EntityQuery(entityType: 'content', bundle: 'article');
         self::assertSame([
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
             'filters' => [],
             'sort' => [],
@@ -239,17 +239,17 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             entityType: 'content',
             bundle: 'article',
             filters: ['title' => 'Hello'],
-            sort: [['field' => 'createdAt', 'direction' => 'desc']],
+            sort: [['field' => 'created_at', 'direction' => 'desc']],
             limit: 1,
             offset: 40,
             state: WorkflowState::Published,
         );
 
         $expected = [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
             'filters' => ['title' => 'Hello'],
-            'sort' => [['field' => 'createdAt', 'direction' => 'desc']],
+            'sort' => [['field' => 'created_at', 'direction' => 'desc']],
             'limit' => 1,
             'offset' => 40,
             'state' => 'published',
@@ -334,12 +334,12 @@ final class ModelSerializationAndInvariantsTest extends TestCase
         );
 
         $expected = [
-            'sourceId' => 'ent_article_1',
-            'sourceEntityType' => 'content',
-            'sourceBundle' => 'article',
-            'sourceDisplayLabel' => 'Welcome Post',
-            'sourceState' => 'published',
-            'fieldName' => 'author_ref',
+            'source_id' => 'ent_article_1',
+            'source_entity_type' => 'content',
+            'source_bundle' => 'article',
+            'source_display_label' => 'Welcome Post',
+            'source_state' => 'published',
+            'field_name' => 'author_ref',
         ];
 
         self::assertSame($expected, $usage->toArray());

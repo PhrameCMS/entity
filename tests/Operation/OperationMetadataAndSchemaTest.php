@@ -25,6 +25,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Operation\EntityOperationSchemas;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
@@ -948,6 +949,164 @@ final class OperationMetadataAndSchemaTest extends TestCase
             self::fail('Expected EntityException for inverted email bounds in field_storage.create.');
         } catch (EntityException $e) {
             self::assertStringContainsString('minLength', $e->getMessage());
+        }
+    }
+
+    public function testAllOperationAndConfigSchemasUseSnakeCasePropertyKeys(): void
+    {
+        foreach ($this->registry->all() as $operation) {
+            $meta = $operation->metadata();
+            self::assertSchemaPropertiesAreSnakeCase($meta->inputSchema, $meta->name . '.inputSchema');
+            self::assertSchemaPropertiesAreSnakeCase($meta->outputSchema, $meta->name . '.outputSchema');
+        }
+
+        foreach (ConfigEntitySchemaRegistry::schemaProviders() as $provider) {
+            self::assertSchemaPropertiesAreSnakeCase($provider->schema(), 'config:' . $provider->prefix());
+        }
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => [
+                'id',
+                'entity_type',
+                'bundle',
+                'revision_id',
+                'state',
+                'display_label',
+                'fields',
+                'created_at',
+                'updated_at',
+                'created_by',
+                'updated_by',
+            ],
+            'properties' => [
+                'id' => ['type' => 'string'],
+                'entity_type' => ['type' => 'string'],
+                'bundle' => ['type' => 'string'],
+                'revision_id' => ['type' => 'string'],
+                'state' => ['type' => 'string'],
+                'display_label' => ['type' => 'string'],
+                'fields' => ['type' => 'object'],
+                'created_at' => ['type' => 'string'],
+                'updated_at' => ['type' => 'string'],
+                'created_by' => ['type' => 'string'],
+                'updated_by' => ['type' => 'string'],
+            ],
+            'additionalProperties' => false,
+        ], EntityOperationSchemas::entityRecordSchema());
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => ['entity_id', 'revisions', 'count'],
+            'properties' => [
+                'entity_id' => ['type' => 'string'],
+                'revisions' => [
+                    'type' => 'array',
+                    'items' => [
+                        'type' => 'object',
+                        'required' => [
+                            'revision_id',
+                            'entity_id',
+                            'entity_type',
+                            'bundle',
+                            'state',
+                            'fields',
+                            'log_message',
+                            'actor_id',
+                            'actor_type',
+                            'created_at',
+                        ],
+                        'properties' => [
+                            'revision_id' => ['type' => 'string'],
+                            'entity_id' => ['type' => 'string'],
+                            'entity_type' => ['type' => 'string'],
+                            'bundle' => ['type' => 'string'],
+                            'state' => ['type' => 'string'],
+                            'fields' => ['type' => 'object'],
+                            'log_message' => ['type' => 'string'],
+                            'actor_id' => ['type' => 'string'],
+                            'actor_type' => ['type' => 'string'],
+                            'created_at' => ['type' => 'string'],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                ],
+                'count' => ['type' => 'integer', 'minimum' => 0],
+            ],
+            'additionalProperties' => false,
+        ], $this->registry->get('entity.revisions')->metadata()->outputSchema);
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => ['target_id', 'count', 'redacted_count', 'references'],
+            'properties' => [
+                'target_id' => ['type' => 'string'],
+                'count' => ['type' => 'integer', 'minimum' => 0],
+                'redacted_count' => ['type' => 'integer', 'minimum' => 0],
+                'references' => [
+                    'type' => 'array',
+                    'items' => [
+                        'type' => 'object',
+                        'required' => [
+                            'source_id',
+                            'source_entity_type',
+                            'source_bundle',
+                            'source_display_label',
+                            'source_state',
+                            'field_name',
+                        ],
+                        'properties' => [
+                            'source_id' => ['type' => 'string'],
+                            'source_entity_type' => ['type' => 'string'],
+                            'source_bundle' => ['type' => 'string'],
+                            'source_display_label' => ['type' => 'string'],
+                            'source_state' => [
+                                'type' => 'string',
+                                'enum' => ['draft', 'in_review', 'published', 'archived'],
+                            ],
+                            'field_name' => ['type' => 'string'],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                ],
+            ],
+            'additionalProperties' => false,
+        ], $this->registry->get('entity.references')->metadata()->outputSchema);
+    }
+
+    /**
+     * @param array<array-key, mixed> $schema
+     */
+    private static function assertSchemaPropertiesAreSnakeCase(array $schema, string $path): void
+    {
+        if (isset($schema['required']) && is_array($schema['required'])) {
+            foreach ($schema['required'] as $requiredKey) {
+                self::assertIsString($requiredKey, $path . '.required entries must be strings.');
+                self::assertMatchesRegularExpression(
+                    '/\A[a-z][a-z0-9_]*\z/',
+                    $requiredKey,
+                    sprintf('%s required key "%s" must be snake_case.', $path, $requiredKey),
+                );
+            }
+        }
+
+        if (isset($schema['properties']) && is_array($schema['properties'])) {
+            foreach ($schema['properties'] as $propName => $propSchema) {
+                self::assertIsString($propName, $path . '.properties keys must be strings.');
+                self::assertMatchesRegularExpression(
+                    '/\A[a-z][a-z0-9_]*\z/',
+                    $propName,
+                    sprintf('%s property "%s" must be snake_case.', $path, $propName),
+                );
+
+                if (is_array($propSchema)) {
+                    self::assertSchemaPropertiesAreSnakeCase($propSchema, $path . '.' . $propName);
+                }
+            }
+        }
+
+        if (isset($schema['items']) && is_array($schema['items'])) {
+            self::assertSchemaPropertiesAreSnakeCase($schema['items'], $path . '[]');
         }
     }
 
