@@ -23,9 +23,9 @@ final readonly class BundleConfigSchemaProvider implements ConfigSchemaProviderI
             '$schema' => BundleSchemaCompiler::JSON_SCHEMA_DRAFT,
             'title' => 'Entity Bundle Definition',
             'type' => 'object',
-            'required' => ['entityType', 'id', 'label'],
+            'required' => ['entity_type', 'id', 'label'],
             'properties' => [
-                'entityType' => [
+                'entity_type' => [
                     'type' => 'string',
                     'pattern' => '^[a-z][a-z0-9_]*$',
                 ],
@@ -39,11 +39,11 @@ final readonly class BundleConfigSchemaProvider implements ConfigSchemaProviderI
                 'description' => [
                     'type' => 'string',
                 ],
-                'defaultState' => [
+                'default_state' => [
                     'type' => 'string',
                     'enum' => WorkflowState::values(),
                 ],
-                'labelTemplate' => [
+                'label_template' => [
                     'type' => ['string', 'null'],
                     'maxLength' => 255,
                 ],

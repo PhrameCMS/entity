@@ -48,45 +48,45 @@ final readonly class FieldInstanceDefinition implements JsonSerializable
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
-     *     fieldName: string,
+     *     field_name: string,
      *     label: string,
      *     description: string,
      *     required: bool,
-     *     defaultValue: mixed,
+     *     default_value: mixed,
      *     constraints: array<string, mixed>,
-     *     apiVisible: bool,
+     *     api_visible: bool,
      *     weight: int,
      * }
      */
     public function toArray(): array
     {
         return [
-            'entityType' => $this->entityType,
+            'entity_type' => $this->entityType,
             'bundle' => $this->bundle,
-            'fieldName' => $this->fieldName,
+            'field_name' => $this->fieldName,
             'label' => $this->label,
             'description' => $this->description,
             'required' => $this->required,
-            'defaultValue' => $this->defaultValue,
+            'default_value' => $this->defaultValue,
             'constraints' => $this->constraints,
-            'apiVisible' => $this->apiVisible,
+            'api_visible' => $this->apiVisible,
             'weight' => $this->weight,
         ];
     }
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
-     *     fieldName: string,
+     *     field_name: string,
      *     label: string,
      *     description: string,
      *     required: bool,
-     *     defaultValue: mixed,
+     *     default_value: mixed,
      *     constraints: array<string, mixed>,
-     *     apiVisible: bool,
+     *     api_visible: bool,
      *     weight: int,
      * }
      */

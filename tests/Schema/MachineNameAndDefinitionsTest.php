@@ -110,11 +110,11 @@ final class MachineNameAndDefinitionsTest extends TestCase
         );
 
         $expected = [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'id' => 'article',
             'label' => 'Article',
             'description' => 'News article',
-            'defaultState' => 'in_review',
+            'default_state' => 'in_review',
         ];
 
         self::assertInstanceOf(DisplayableInterface::class, $bundle);
@@ -139,7 +139,7 @@ final class MachineNameAndDefinitionsTest extends TestCase
             labelTemplate: '  {first_name} {last_name}  ',
         );
         self::assertSame('{first_name} {last_name}', $withTemplate->labelTemplate);
-        self::assertSame('{first_name} {last_name}', $withTemplate->toArray()['labelTemplate'] ?? null);
+        self::assertSame('{first_name} {last_name}', $withTemplate->toArray()['label_template'] ?? null);
 
         $blankTemplate = new BundleDefinition(
             entityType: 'content',
@@ -148,7 +148,7 @@ final class MachineNameAndDefinitionsTest extends TestCase
             labelTemplate: '   ',
         );
         self::assertNull($blankTemplate->labelTemplate);
-        self::assertArrayNotHasKey('labelTemplate', $blankTemplate->toArray());
+        self::assertArrayNotHasKey('label_template', $blankTemplate->toArray());
 
         // Exact 255-char UTF-8 boundary succeeds
         $maxTemplate = str_repeat('é', 255);
@@ -251,7 +251,7 @@ final class MachineNameAndDefinitionsTest extends TestCase
         self::assertFalse($bounded->isUnlimited());
 
         $expected = [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'name' => 'tags',
             'type' => 'entity_reference',
             'cardinality' => 3,
@@ -347,15 +347,15 @@ final class MachineNameAndDefinitionsTest extends TestCase
         );
 
         $expected = [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'fieldName' => 'title',
+            'field_name' => 'title',
             'label' => 'Title',
             'description' => 'Headline',
             'required' => true,
-            'defaultValue' => 'Untitled',
+            'default_value' => 'Untitled',
             'constraints' => ['maxLength' => 120],
-            'apiVisible' => false,
+            'api_visible' => false,
             'weight' => -10,
         ];
 

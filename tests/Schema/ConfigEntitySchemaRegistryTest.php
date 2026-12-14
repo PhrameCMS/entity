@@ -207,29 +207,29 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
                 'translatable' => false,
             ],
             'entity.bundle.content.article' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'id' => 'article',
                 'label' => 'Article',
                 'description' => 'News articles',
-                'defaultState' => 'draft',
+                'default_state' => 'draft',
             ],
             'field.storage.content.title' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'name' => 'title',
                 'type' => 'string',
                 'cardinality' => 1,
                 'settings' => ['maxLength' => 255],
             ],
             'field.instance.content.article.title' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'bundle' => 'article',
-                'fieldName' => 'title',
+                'field_name' => 'title',
                 'label' => 'Title',
                 'description' => 'Article headline',
                 'required' => true,
-                'defaultValue' => null,
+                'default_value' => null,
                 'constraints' => ['minLength' => 3],
-                'apiVisible' => true,
+                'api_visible' => true,
             ],
         ]);
 
@@ -268,42 +268,45 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             'entity.type bad translatable type' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'translatable' => 'no']],
             'entity.type extra prop' => ['entity.type.a' => ['id' => 'a', 'label' => 'A', 'extra' => 1]],
             // entity.bundle.*
-            'entity.bundle missing entityType' => ['entity.bundle.c.b' => ['id' => 'b', 'label' => 'B']],
-            'entity.bundle missing id' => ['entity.bundle.c.b' => ['entityType' => 'c', 'label' => 'B']],
-            'entity.bundle missing label' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b']],
-            'entity.bundle bad entityType type' => ['entity.bundle.c.b' => ['entityType' => 1, 'id' => 'b', 'label' => 'B']],
-            'entity.bundle bad id type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 1, 'label' => 'B']],
-            'entity.bundle bad label type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 1]],
-            'entity.bundle bad description type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'description' => 1]],
-            'entity.bundle bad defaultState enum' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 'invalid_state']],
-            'entity.bundle bad defaultState type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 1]],
-            'entity.bundle bad labelTemplate type' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'labelTemplate' => 123]],
-            'entity.bundle labelTemplate too long' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'labelTemplate' => str_repeat('a', 256)]],
-            'entity.bundle extra prop' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'extra' => true]],
+            'entity.bundle missing entity_type' => ['entity.bundle.c.b' => ['id' => 'b', 'label' => 'B']],
+            'entity.bundle missing id' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'label' => 'B']],
+            'entity.bundle missing label' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b']],
+            'entity.bundle bad entity_type type' => ['entity.bundle.c.b' => ['entity_type' => 1, 'id' => 'b', 'label' => 'B']],
+            'entity.bundle bad id type' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 1, 'label' => 'B']],
+            'entity.bundle bad label type' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 1]],
+            'entity.bundle bad description type' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'description' => 1]],
+            'entity.bundle bad default_state enum' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'default_state' => 'invalid_state']],
+            'entity.bundle bad default_state type' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'default_state' => 1]],
+            'entity.bundle bad label_template type' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'label_template' => 123]],
+            'entity.bundle label_template too long' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'label_template' => str_repeat('a', 256)]],
+            'entity.bundle extra prop' => ['entity.bundle.c.b' => ['entity_type' => 'c', 'id' => 'b', 'label' => 'B', 'extra' => true]],
             // field.storage.*
-            'field.storage missing entityType' => ['field.storage.c.f' => ['name' => 'f', 'type' => 'string']],
-            'field.storage bad entityType type' => ['field.storage.c.f' => ['entityType' => 1, 'name' => 'f', 'type' => 'string']],
-            'field.storage bad name type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 1, 'type' => 'string']],
-            'field.storage bad type type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 1]],
-            'field.storage bad cardinality min' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => -5]],
-            'field.storage bad cardinality type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => 'many']],
-            'field.storage bad settings type' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'settings' => ['list']]],
-            'field.storage extra prop' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string', 'extra' => 1]],
+            'field.storage missing entity_type' => ['field.storage.c.f' => ['name' => 'f', 'type' => 'string']],
+            'field.storage bad entity_type type' => ['field.storage.c.f' => ['entity_type' => 1, 'name' => 'f', 'type' => 'string']],
+            'field.storage bad name type' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 1, 'type' => 'string']],
+            'field.storage bad type type' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 'f', 'type' => 1]],
+            'field.storage bad cardinality min' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => -5]],
+            'field.storage bad cardinality type' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 'f', 'type' => 'string', 'cardinality' => 'many']],
+            'field.storage bad settings type' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 'f', 'type' => 'string', 'settings' => ['list']]],
+            'field.storage extra prop' => ['field.storage.c.f' => ['entity_type' => 'c', 'name' => 'f', 'type' => 'string', 'extra' => 1]],
             // field.instance.*
-            'field.instance missing entityType' => ['field.instance.c.b.f' => ['bundle' => 'b', 'fieldName' => 'f', 'label' => 'F']],
-            'field.instance bad entityType type' => ['field.instance.c.b.f' => ['entityType' => 1, 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F']],
-            'field.instance bad bundle type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 1, 'fieldName' => 'f', 'label' => 'F']],
-            'field.instance bad fieldName type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 1, 'label' => 'F']],
-            'field.instance bad label type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 1]],
-            'field.instance bad description type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'description' => 1]],
-            'field.instance bad required type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'required' => 'yes']],
-            'field.instance bad constraints type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'constraints' => ['list']]],
-            'field.instance bad apiVisible type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'apiVisible' => 'yes']],
-            'field.instance bad weight string' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => '10']],
-            'field.instance bad weight float' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => 1.5]],
-            'field.instance bad weight null' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'weight' => null]],
-            'field.instance bad constraints.unique type' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'constraints' => ['unique' => 'yes']]],
-            'field.instance extra prop' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'unknownProp' => true]],
+            'field.instance missing entity_type' => ['field.instance.c.b.f' => ['bundle' => 'b', 'field_name' => 'f', 'label' => 'F']],
+            'field.instance bad entity_type type' => ['field.instance.c.b.f' => ['entity_type' => 1, 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F']],
+            'field.instance bad bundle type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 1, 'field_name' => 'f', 'label' => 'F']],
+            'field.instance bad field_name type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 1, 'label' => 'F']],
+            'field.instance bad label type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 1]],
+            'field.instance bad description type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'description' => 1]],
+            'field.instance bad required type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'required' => 'yes']],
+            'field.instance bad constraints type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'constraints' => ['list']]],
+            'field.instance bad api_visible type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'api_visible' => 'yes']],
+            'field.instance bad weight string' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'weight' => '10']],
+            'field.instance bad weight float' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'weight' => 1.5]],
+            'field.instance bad weight null' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'weight' => null]],
+            'field.instance bad constraints.unique type' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'constraints' => ['unique' => 'yes']]],
+            'field.instance extra prop' => ['field.instance.c.b.f' => ['entity_type' => 'c', 'bundle' => 'b', 'field_name' => 'f', 'label' => 'F', 'unknownProp' => true]],
+            'entity.bundle legacy camelCase keys rejected' => ['entity.bundle.c.b' => ['entityType' => 'c', 'id' => 'b', 'label' => 'B', 'defaultState' => 'draft']],
+            'field.storage legacy camelCase key rejected' => ['field.storage.c.f' => ['entityType' => 'c', 'name' => 'f', 'type' => 'string']],
+            'field.instance legacy camelCase keys rejected' => ['field.instance.c.b.f' => ['entityType' => 'c', 'bundle' => 'b', 'fieldName' => 'f', 'label' => 'F', 'apiVisible' => true]],
         ];
 
         foreach ($invalidConfigs as $label => $payload) {
@@ -329,7 +332,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         foreach (FieldStorageDefinition::RESERVED_FIELD_NAMES as $reservedName) {
             $configName = 'field.storage.content.' . $reservedName;
             $payload = [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'name' => $reservedName,
                 'type' => 'string',
                 'cardinality' => 1,
@@ -352,7 +355,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
 
         // Reject cardinality === 0 via both set() and import()
         $zeroCardinalityPayload = [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'name' => 'tags',
             'type' => 'string',
             'cardinality' => 0,
@@ -377,20 +380,20 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
 
         // Non-reserved lookalike names and valid cardinalities (-1, 1, 3) succeed
         $configManager->set('field.storage.content.id_ref', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'name' => 'id_ref',
             'type' => 'string',
             'cardinality' => FieldStorageDefinition::UNLIMITED_CARDINALITY,
         ]);
         $configManager->import([
             'field.storage.content.state_code' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'name' => 'state_code',
                 'type' => 'string',
                 'cardinality' => 1,
             ],
             'field.storage.content.created_at_override' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'name' => 'created_at_override',
                 'type' => 'string',
                 'cardinality' => 3,
@@ -541,21 +544,21 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertTrue($minimalType->revisionable);
         self::assertFalse($minimalType->translatable);
 
-        $storage->write('entity.bundle.minimal.item', ['entityType' => 'minimal', 'id' => 'item', 'label' => 'Item']);
+        $storage->write('entity.bundle.minimal.item', ['entity_type' => 'minimal', 'id' => 'item', 'label' => 'Item']);
         $minimalBundle = $registry->getBundle('minimal', 'item');
         self::assertNotNull($minimalBundle);
         self::assertSame(WorkflowState::Draft, $minimalBundle->defaultState);
 
-        $storage->write('field.storage.minimal.code', ['entityType' => 'minimal', 'name' => 'code', 'type' => 'string']);
+        $storage->write('field.storage.minimal.code', ['entity_type' => 'minimal', 'name' => 'code', 'type' => 'string']);
         $minimalStorage = $registry->getFieldStorage('minimal', 'code');
         self::assertNotNull($minimalStorage);
         self::assertSame(1, $minimalStorage->cardinality);
         self::assertSame([], $minimalStorage->settings);
 
         $storage->write('field.instance.minimal.item.code', [
-            'entityType' => 'minimal',
+            'entity_type' => 'minimal',
             'bundle' => 'item',
-            'fieldName' => 'code',
+            'field_name' => 'code',
             'label' => 'Code',
         ]);
         $minimalInstance = $registry->getFieldInstance('minimal', 'item', 'code');
@@ -619,7 +622,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         }
 
         // Mismatched bundle / storage / instance identifiers
-        $storage->write('entity.bundle.content.mismatch', ['entityType' => 'content', 'id' => 'other', 'label' => 'M']);
+        $storage->write('entity.bundle.content.mismatch', ['entity_type' => 'content', 'id' => 'other', 'label' => 'M']);
         try {
             $registry->getBundle('content', 'mismatch');
             self::fail('Expected EntityException for bundle mismatch.');
@@ -627,7 +630,7 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             self::assertStringContainsString('mismatched entityType/id', $e->getMessage());
         }
 
-        $storage->write('field.storage.content.mismatch', ['entityType' => 'content', 'name' => 'other', 'type' => 'string']);
+        $storage->write('field.storage.content.mismatch', ['entity_type' => 'content', 'name' => 'other', 'type' => 'string']);
         try {
             $registry->getFieldStorage('content', 'mismatch');
             self::fail('Expected EntityException for storage mismatch.');
@@ -636,9 +639,9 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         }
 
         $storage->write('field.instance.content.article.mismatch', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'fieldName' => 'other',
+            'field_name' => 'other',
             'label' => 'M',
         ]);
         try {
@@ -723,30 +726,30 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $reloadedCleared = $registry->getBundle('content', 'person');
         self::assertNotNull($reloadedCleared);
         self::assertNull($reloadedCleared->labelTemplate);
-        self::assertArrayNotHasKey('labelTemplate', $storage->read('entity.bundle.content.person') ?? []);
+        self::assertArrayNotHasKey('label_template', $storage->read('entity.bundle.content.person') ?? []);
 
-        // 4. Legacy config without labelTemplate and config with explicit null labelTemplate both import & hydrate cleanly
+        // 4. Legacy config without label_template and config with explicit null label_template both import & hydrate cleanly
         $configManager->import([
             'entity.type.content' => [
                 'id' => 'content',
                 'label' => 'Content',
             ],
             'entity.bundle.content.legacy' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'id' => 'legacy',
                 'label' => 'Legacy',
             ],
             'entity.bundle.content.explicit_null' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'id' => 'explicit_null',
                 'label' => 'Explicit Null',
-                'labelTemplate' => null,
+                'label_template' => null,
             ],
             'entity.bundle.content.with_tpl' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'id' => 'with_tpl',
                 'label' => 'With Template',
-                'labelTemplate' => '{sku} — {title}',
+                'label_template' => '{sku} — {title}',
             ],
         ]);
 
@@ -754,16 +757,16 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertNull($registry->getBundle('content', 'explicit_null')?->labelTemplate);
         self::assertSame('{sku} — {title}', $registry->getBundle('content', 'with_tpl')?->labelTemplate);
 
-        // 5. Corrupt non-string labelTemplate in raw storage throws EntityException
+        // 5. Corrupt non-string label_template in raw storage throws EntityException
         $storage->write('entity.bundle.content.corrupt_tpl', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'id' => 'corrupt_tpl',
             'label' => 'Corrupt',
-            'labelTemplate' => ['not-a-string'],
+            'label_template' => ['not-a-string'],
         ]);
 
         $this->expectException(EntityException::class);
-        $this->expectExceptionMessage('labelTemplate');
+        $this->expectExceptionMessage('label_template');
         $registry->getBundle('content', 'corrupt_tpl');
     }
 
@@ -830,16 +833,16 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         // Existing field.instance.* config without weight imports and loads cleanly with weight === 0.
         $configManager->import([
             'entity.type.content' => ['id' => 'content', 'label' => 'Content'],
-            'entity.bundle.content.article' => ['entityType' => 'content', 'id' => 'article', 'label' => 'Article'],
-            'field.storage.content.body' => ['entityType' => 'content', 'name' => 'body', 'type' => 'text'],
-            'field.storage.content.alpha' => ['entityType' => 'content', 'name' => 'alpha', 'type' => 'string'],
-            'field.storage.content.zeta' => ['entityType' => 'content', 'name' => 'zeta', 'type' => 'string'],
-            'field.storage.content.title' => ['entityType' => 'content', 'name' => 'title', 'type' => 'string'],
-            'field.storage.content.slug' => ['entityType' => 'content', 'name' => 'slug', 'type' => 'slug'],
+            'entity.bundle.content.article' => ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+            'field.storage.content.body' => ['entity_type' => 'content', 'name' => 'body', 'type' => 'text'],
+            'field.storage.content.alpha' => ['entity_type' => 'content', 'name' => 'alpha', 'type' => 'string'],
+            'field.storage.content.zeta' => ['entity_type' => 'content', 'name' => 'zeta', 'type' => 'string'],
+            'field.storage.content.title' => ['entity_type' => 'content', 'name' => 'title', 'type' => 'string'],
+            'field.storage.content.slug' => ['entity_type' => 'content', 'name' => 'slug', 'type' => 'slug'],
             'field.instance.content.article.zeta' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'bundle' => 'article',
-                'fieldName' => 'zeta',
+                'field_name' => 'zeta',
                 'label' => 'Zeta',
             ],
         ]);
@@ -876,16 +879,16 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             /** @var array<string, array<string, mixed>> */
             private array $items = [
                 'field.instance.content.article.zeta' => [
-                    'entityType' => 'content',
+                    'entity_type' => 'content',
                     'bundle' => 'article',
-                    'fieldName' => 'zeta',
+                    'field_name' => 'zeta',
                     'label' => 'Zeta',
                     'weight' => 0,
                 ],
                 'field.instance.content.article.alpha' => [
-                    'entityType' => 'content',
+                    'entity_type' => 'content',
                     'bundle' => 'article',
-                    'fieldName' => 'alpha',
+                    'field_name' => 'alpha',
                     'label' => 'Alpha',
                     'weight' => 0,
                 ],
@@ -940,9 +943,9 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
 
         // Corrupt non-integer weight in raw storage throws EntityException.
         $storage->write('field.instance.content.article.bad_weight', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'fieldName' => 'bad_weight',
+            'field_name' => 'bad_weight',
             'label' => 'Bad Weight',
             'weight' => 'not_an_int',
         ]);
@@ -1093,16 +1096,16 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
 
         // If raw config already has an ineligible type + unique instance, updating storage settings still blocks.
         $storage->write('field.storage.content.legacy_text', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'name' => 'legacy_text',
             'type' => 'text',
             'cardinality' => 1,
             'settings' => [],
         ]);
         $storage->write('field.instance.content.article.legacy_text', [
-            'entityType' => 'content',
+            'entity_type' => 'content',
             'bundle' => 'article',
-            'fieldName' => 'legacy_text',
+            'field_name' => 'legacy_text',
             'label' => 'Legacy Text',
             'constraints' => ['unique' => true],
         ]);
@@ -1127,12 +1130,12 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         // ConfigManager import accepts boolean unique: true/false.
         $configManager->import([
             'entity.type.content' => ['id' => 'content', 'label' => 'Content'],
-            'entity.bundle.content.article' => ['entityType' => 'content', 'id' => 'article', 'label' => 'Article'],
-            'field.storage.content.imported_slug' => ['entityType' => 'content', 'name' => 'imported_slug', 'type' => 'slug'],
+            'entity.bundle.content.article' => ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+            'field.storage.content.imported_slug' => ['entity_type' => 'content', 'name' => 'imported_slug', 'type' => 'slug'],
             'field.instance.content.article.imported_slug' => [
-                'entityType' => 'content',
+                'entity_type' => 'content',
                 'bundle' => 'article',
-                'fieldName' => 'imported_slug',
+                'field_name' => 'imported_slug',
                 'label' => 'Imported Slug',
                 'constraints' => ['unique' => true, 'maxLength' => 64],
             ],

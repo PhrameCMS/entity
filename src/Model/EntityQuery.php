@@ -46,7 +46,7 @@ final readonly class EntityQuery implements JsonSerializable
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
      *     filters: array<string, mixed>,
      *     sort: list<array{field: string, direction: 'asc'|'desc'}>,
@@ -58,7 +58,7 @@ final readonly class EntityQuery implements JsonSerializable
     public function toArray(): array
     {
         return [
-            'entityType' => $this->entityType,
+            'entity_type' => $this->entityType,
             'bundle' => $this->bundle,
             'filters' => $this->filters,
             'sort' => $this->sort,
@@ -70,7 +70,7 @@ final readonly class EntityQuery implements JsonSerializable
 
     /**
      * @return array{
-     *     entityType: string,
+     *     entity_type: string,
      *     bundle: string,
      *     filters: array<string, mixed>,
      *     sort: list<array{field: string, direction: 'asc'|'desc'}>,

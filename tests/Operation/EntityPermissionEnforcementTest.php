@@ -1223,9 +1223,9 @@ final class EntityPermissionEnforcementTest extends TestCase
         self::assertIsArray($pubRefs);
         self::assertCount(1, $pubRefs);
         self::assertIsArray($pubRefs[0]);
-        self::assertSame('aaa_secret_pub', $pubRefs[0]['sourceId']);
-        self::assertSame('Public Announcement', $pubRefs[0]['sourceDisplayLabel']);
-        self::assertSame('published', $pubRefs[0]['sourceState']);
+        self::assertSame('aaa_secret_pub', $pubRefs[0]['source_id']);
+        self::assertSame('Public Announcement', $pubRefs[0]['source_display_label']);
+        self::assertSame('published', $pubRefs[0]['source_state']);
 
         // 3. Actor with entity.taxonomy.tag.read + entity.node.page.read: filtering runs BEFORE limit!
         // aaa_* articles sort before zzz_* pages, yet limit=1 must return zzz_page_draft (count=2, redacted_count=3).
@@ -1244,7 +1244,7 @@ final class EntityPermissionEnforcementTest extends TestCase
         self::assertIsArray($pageLimitedRefs);
         self::assertCount(1, $pageLimitedRefs);
         self::assertIsArray($pageLimitedRefs[0]);
-        self::assertSame('zzz_page_draft', $pageLimitedRefs[0]['sourceId']);
+        self::assertSame('zzz_page_draft', $pageLimitedRefs[0]['source_id']);
 
         $pageAll = $this->bus->execute(new OperationRequest(
             'entity.references',
@@ -1470,8 +1470,8 @@ final class EntityPermissionEnforcementTest extends TestCase
         self::assertCount(15, $refs);
         self::assertIsArray($refs[0]);
         self::assertIsArray($refs[14]);
-        self::assertSame('zzz_page_0001', $refs[0]['sourceId']);
-        self::assertSame('zzz_page_0015', $refs[14]['sourceId']);
+        self::assertSame('zzz_page_0001', $refs[0]['source_id']);
+        self::assertSame('zzz_page_0015', $refs[14]['source_id']);
 
         // 2. EntityDeleteOperation scans past completely redacted batch 1 (500 rows) into batch 2 and stops once 10 samples are found.
         $tagDelPageReader = $this->actor('highfan_deleter', [

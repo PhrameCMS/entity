@@ -33,34 +33,34 @@ final readonly class EntityReferenceUsage implements JsonSerializable
 
     /**
      * @return array{
-     *     sourceId: string,
-     *     sourceEntityType: string,
-     *     sourceBundle: string,
-     *     sourceDisplayLabel: string,
-     *     sourceState: string,
-     *     fieldName: string,
+     *     source_id: string,
+     *     source_entity_type: string,
+     *     source_bundle: string,
+     *     source_display_label: string,
+     *     source_state: string,
+     *     field_name: string,
      * }
      */
     public function toArray(): array
     {
         return [
-            'sourceId' => $this->sourceId,
-            'sourceEntityType' => $this->sourceEntityType,
-            'sourceBundle' => $this->sourceBundle,
-            'sourceDisplayLabel' => $this->sourceDisplayLabel,
-            'sourceState' => $this->sourceState->value,
-            'fieldName' => $this->fieldName,
+            'source_id' => $this->sourceId,
+            'source_entity_type' => $this->sourceEntityType,
+            'source_bundle' => $this->sourceBundle,
+            'source_display_label' => $this->sourceDisplayLabel,
+            'source_state' => $this->sourceState->value,
+            'field_name' => $this->fieldName,
         ];
     }
 
     /**
      * @return array{
-     *     sourceId: string,
-     *     sourceEntityType: string,
-     *     sourceBundle: string,
-     *     sourceDisplayLabel: string,
-     *     sourceState: string,
-     *     fieldName: string,
+     *     source_id: string,
+     *     source_entity_type: string,
+     *     source_bundle: string,
+     *     source_display_label: string,
+     *     source_state: string,
+     *     field_name: string,
      * }
      */
     public function jsonSerialize(): array

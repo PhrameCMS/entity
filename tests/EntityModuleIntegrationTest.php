@@ -542,12 +542,12 @@ final class EntityModuleIntegrationTest extends TestCase
         self::assertSame(4, $revisionsResult->data['count']);
         $revisions = self::requireMap($revisionsResult->data['revisions']);
         self::assertSame('published', self::requireMap($revisions[0])['state']);
-        self::assertSame('Approved and published', self::requireMap($revisions[0])['logMessage']);
+        self::assertSame('Approved and published', self::requireMap($revisions[0])['log_message']);
         self::assertSame('in_review', self::requireMap($revisions[1])['state']);
         self::assertSame('draft', self::requireMap($revisions[2])['state']);
-        self::assertSame('Refined title and tags', self::requireMap($revisions[2])['logMessage']);
+        self::assertSame('Refined title and tags', self::requireMap($revisions[2])['log_message']);
         self::assertSame('draft', self::requireMap($revisions[3])['state']);
-        self::assertSame('Initial draft', self::requireMap($revisions[3])['logMessage']);
+        self::assertSame('Initial draft', self::requireMap($revisions[3])['log_message']);
 
         // List published entities.
         $listed = $bus->execute(new OperationRequest(
@@ -631,7 +631,7 @@ final class EntityModuleIntegrationTest extends TestCase
             ],
             new ExecutionContext($actor, 'lbl-2'),
         ));
-        self::assertSame('{first_name} {last_name}', self::requireMap($bundleCreated->data['bundle'])['labelTemplate']);
+        self::assertSame('{first_name} {last_name}', self::requireMap($bundleCreated->data['bundle'])['label_template']);
 
         $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'first_name', 'type' => 'string'], new ExecutionContext($actor, 'lbl-3')));
         $bus->execute(new OperationRequest('field_storage.create', ['entity_type' => 'directory', 'name' => 'last_name', 'type' => 'string'], new ExecutionContext($actor, 'lbl-4')));
@@ -657,7 +657,7 @@ final class EntityModuleIntegrationTest extends TestCase
             ],
             new ExecutionContext($actor, 'lbl-8', dryRun: true),
         ));
-        self::assertSame('Ada Lovelace', self::requireMap($dryCreate->data['entity'])['displayLabel']);
+        self::assertSame('Ada Lovelace', self::requireMap($dryCreate->data['entity'])['display_label']);
 
         $created = $bus->execute(new OperationRequest(
             'entity.create',
@@ -669,7 +669,7 @@ final class EntityModuleIntegrationTest extends TestCase
             ],
             new ExecutionContext($actor, 'lbl-9'),
         ));
-        self::assertSame('Ada Lovelace', self::requireMap($created->data['entity'])['displayLabel']);
+        self::assertSame('Ada Lovelace', self::requireMap($created->data['entity'])['display_label']);
 
         // Create second person with only first_name populated
         $bus->execute(new OperationRequest(
@@ -685,7 +685,7 @@ final class EntityModuleIntegrationTest extends TestCase
 
         // 4. entity.get and entity.list emit displayLabel reflecting labelTemplate
         $fetched = $bus->execute(new OperationRequest('entity.get', ['id' => 'per_ada'], new ExecutionContext($actor, 'lbl-11')));
-        self::assertSame('Ada Lovelace', self::requireMap($fetched->data['entity'])['displayLabel']);
+        self::assertSame('Ada Lovelace', self::requireMap($fetched->data['entity'])['display_label']);
 
         $listed = $bus->execute(new OperationRequest(
             'entity.list',
@@ -693,23 +693,23 @@ final class EntityModuleIntegrationTest extends TestCase
             new ExecutionContext($actor, 'lbl-12'),
         ));
         $items = self::requireMap($listed->data['items']);
-        self::assertSame('Ada Lovelace', self::requireMap($items[0])['displayLabel']);
-        self::assertSame('Cher', self::requireMap($items[1])['displayLabel']);
+        self::assertSame('Ada Lovelace', self::requireMap($items[0])['display_label']);
+        self::assertSame('Cher', self::requireMap($items[1])['display_label']);
 
-        // 5. Dry-run and live entity.update reflect updated displayLabel
+        // 5. Dry-run and live entity.update reflect updated display_label
         $dryUpdate = $bus->execute(new OperationRequest(
             'entity.update',
             ['id' => 'per_ada', 'fields' => ['last_name' => 'Byron']],
             new ExecutionContext($actor, 'lbl-13', dryRun: true),
         ));
-        self::assertSame('Ada Byron', self::requireMap($dryUpdate->data['entity'])['displayLabel']);
+        self::assertSame('Ada Byron', self::requireMap($dryUpdate->data['entity'])['display_label']);
 
         $liveUpdate = $bus->execute(new OperationRequest(
             'entity.update',
             ['id' => 'per_ada', 'fields' => ['last_name' => 'Byron']],
             new ExecutionContext($actor, 'lbl-14'),
         ));
-        self::assertSame('Ada Byron', self::requireMap($liveUpdate->data['entity'])['displayLabel']);
+        self::assertSame('Ada Byron', self::requireMap($liveUpdate->data['entity'])['display_label']);
 
         // 6. Update bundle label_template to include {state} and verify entity.transition (dry-run + live)
         $bundleUpdated = $bus->execute(new OperationRequest(
@@ -723,21 +723,21 @@ final class EntityModuleIntegrationTest extends TestCase
             new ExecutionContext($actor, 'lbl-15'),
         ));
         self::assertTrue($bundleUpdated->data['changed']);
-        self::assertSame('{first_name} {last_name} ({state})', self::requireMap($bundleUpdated->data['bundle'])['labelTemplate']);
+        self::assertSame('{first_name} {last_name} ({state})', self::requireMap($bundleUpdated->data['bundle'])['label_template']);
 
         $dryTransition = $bus->execute(new OperationRequest(
             'entity.transition',
             ['id' => 'per_ada', 'state' => 'published'],
             new ExecutionContext($actor, 'lbl-16', dryRun: true),
         ));
-        self::assertSame('Ada Byron (published)', self::requireMap($dryTransition->data['entity'])['displayLabel']);
+        self::assertSame('Ada Byron (published)', self::requireMap($dryTransition->data['entity'])['display_label']);
 
         $liveTransition = $bus->execute(new OperationRequest(
             'entity.transition',
             ['id' => 'per_ada', 'state' => 'published'],
             new ExecutionContext($actor, 'lbl-17'),
         ));
-        self::assertSame('Ada Byron (published)', self::requireMap($liveTransition->data['entity'])['displayLabel']);
+        self::assertSame('Ada Byron (published)', self::requireMap($liveTransition->data['entity'])['display_label']);
 
         // 7. Clear label_template back to null via bundle.create -> schema omits x-phrame-label-template and entities fall back to id
         $bundleCleared = $bus->execute(new OperationRequest(
@@ -751,7 +751,7 @@ final class EntityModuleIntegrationTest extends TestCase
             new ExecutionContext($actor, 'lbl-18'),
         ));
         self::assertTrue($bundleCleared->data['changed']);
-        self::assertArrayNotHasKey('labelTemplate', self::requireMap($bundleCleared->data['bundle']));
+        self::assertArrayNotHasKey('label_template', self::requireMap($bundleCleared->data['bundle']));
 
         $clearedSchema = $bus->execute(new OperationRequest(
             'entity.schema',
@@ -761,7 +761,7 @@ final class EntityModuleIntegrationTest extends TestCase
         self::assertArrayNotHasKey('x-phrame-label-template', self::requireMap($clearedSchema->data['schema']));
 
         $fetchedFallback = $bus->execute(new OperationRequest('entity.get', ['id' => 'per_ada'], new ExecutionContext($actor, 'lbl-20')));
-        self::assertSame('per_ada', self::requireMap($fetchedFallback->data['entity'])['displayLabel']);
+        self::assertSame('per_ada', self::requireMap($fetchedFallback->data['entity'])['display_label']);
     }
 
     public function testReferentialIntegrityDeleteProtectionAndEntityReferencesEndToEnd(): void
@@ -844,20 +844,20 @@ final class EntityModuleIntegrationTest extends TestCase
         $refItems = self::requireMap($refsFull->data['references']);
         self::assertCount(2, $refItems);
         self::assertSame([
-            'sourceId' => 'art_launch',
-            'sourceEntityType' => 'content',
-            'sourceBundle' => 'article',
-            'sourceDisplayLabel' => 'Launch Post',
-            'sourceState' => 'published',
-            'fieldName' => 'topics',
+            'source_id' => 'art_launch',
+            'source_entity_type' => 'content',
+            'source_bundle' => 'article',
+            'source_display_label' => 'Launch Post',
+            'source_state' => 'published',
+            'field_name' => 'topics',
         ], $refItems[0]);
         self::assertSame([
-            'sourceId' => 'per_ada',
-            'sourceEntityType' => 'directory',
-            'sourceBundle' => 'person',
-            'sourceDisplayLabel' => 'Ada Lovelace',
-            'sourceState' => 'draft',
-            'fieldName' => 'specialty',
+            'source_id' => 'per_ada',
+            'source_entity_type' => 'directory',
+            'source_bundle' => 'person',
+            'source_display_label' => 'Ada Lovelace',
+            'source_state' => 'draft',
+            'field_name' => 'specialty',
         ], $refItems[1]);
 
         $refsLimited = $bus->execute(new OperationRequest('entity.references', ['id' => 'topic_php', 'limit' => 1], new ExecutionContext($actor, 'r-24')));

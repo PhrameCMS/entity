@@ -37,46 +37,46 @@ final readonly class EntityRevision implements JsonSerializable
 
     /**
      * @return array{
-     *     revisionId: string,
-     *     entityId: string,
-     *     entityType: string,
+     *     revision_id: string,
+     *     entity_id: string,
+     *     entity_type: string,
      *     bundle: string,
      *     state: string,
      *     fields: array<string, mixed>,
-     *     logMessage: string,
-     *     actorId: string,
-     *     actorType: string,
-     *     createdAt: string,
+     *     log_message: string,
+     *     actor_id: string,
+     *     actor_type: string,
+     *     created_at: string,
      * }
      */
     public function toArray(): array
     {
         return [
-            'revisionId' => $this->revisionId,
-            'entityId' => $this->entityId,
-            'entityType' => $this->entityType,
+            'revision_id' => $this->revisionId,
+            'entity_id' => $this->entityId,
+            'entity_type' => $this->entityType,
             'bundle' => $this->bundle,
             'state' => $this->state->value,
             'fields' => $this->fields,
-            'logMessage' => $this->logMessage,
-            'actorId' => $this->actorId,
-            'actorType' => $this->actorType->value,
-            'createdAt' => $this->createdAt->format(DateTimeInterface::ATOM),
+            'log_message' => $this->logMessage,
+            'actor_id' => $this->actorId,
+            'actor_type' => $this->actorType->value,
+            'created_at' => $this->createdAt->format(DateTimeInterface::ATOM),
         ];
     }
 
     /**
      * @return array{
-     *     revisionId: string,
-     *     entityId: string,
-     *     entityType: string,
+     *     revision_id: string,
+     *     entity_id: string,
+     *     entity_type: string,
      *     bundle: string,
      *     state: string,
      *     fields: array<string, mixed>,
-     *     logMessage: string,
-     *     actorId: string,
-     *     actorType: string,
-     *     createdAt: string,
+     *     log_message: string,
+     *     actor_id: string,
+     *     actor_type: string,
+     *     created_at: string,
      * }
      */
     public function jsonSerialize(): array

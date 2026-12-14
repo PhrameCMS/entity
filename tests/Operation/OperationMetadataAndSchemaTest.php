@@ -25,6 +25,7 @@ use PhrameCms\Entity\Exception\EntityException;
 use PhrameCms\Entity\Field\FieldTypeRegistry;
 use PhrameCms\Entity\Operation\EntityOperationSchemas;
 use PhrameCms\Entity\Operation\FieldStorageCreateOperation;
+use PhrameCms\Entity\Schema\ConfigEntitySchemaRegistry;
 use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Tests\Schema\InMemoryEntitySchemaRegistry;
@@ -948,6 +949,55 @@ final class OperationMetadataAndSchemaTest extends TestCase
             self::fail('Expected EntityException for inverted email bounds in field_storage.create.');
         } catch (EntityException $e) {
             self::assertStringContainsString('minLength', $e->getMessage());
+        }
+    }
+
+    public function testAllOperationAndConfigSchemasUseSnakeCasePropertyKeys(): void
+    {
+        foreach ($this->registry->all() as $operation) {
+            $meta = $operation->metadata();
+            self::assertSchemaPropertiesAreSnakeCase($meta->inputSchema, $meta->name . '.inputSchema');
+            self::assertSchemaPropertiesAreSnakeCase($meta->outputSchema, $meta->name . '.outputSchema');
+        }
+
+        foreach (ConfigEntitySchemaRegistry::schemaProviders() as $provider) {
+            self::assertSchemaPropertiesAreSnakeCase($provider->schema(), 'config:' . $provider->prefix());
+        }
+    }
+
+    /**
+     * @param array<array-key, mixed> $schema
+     */
+    private static function assertSchemaPropertiesAreSnakeCase(array $schema, string $path): void
+    {
+        if (isset($schema['required']) && is_array($schema['required'])) {
+            foreach ($schema['required'] as $requiredKey) {
+                self::assertIsString($requiredKey, $path . '.required entries must be strings.');
+                self::assertMatchesRegularExpression(
+                    '/\A[a-z][a-z0-9_]*\z/',
+                    $requiredKey,
+                    sprintf('%s required key "%s" must be snake_case.', $path, $requiredKey),
+                );
+            }
+        }
+
+        if (isset($schema['properties']) && is_array($schema['properties'])) {
+            foreach ($schema['properties'] as $propName => $propSchema) {
+                self::assertIsString($propName, $path . '.properties keys must be strings.');
+                self::assertMatchesRegularExpression(
+                    '/\A[a-z][a-z0-9_]*\z/',
+                    $propName,
+                    sprintf('%s property "%s" must be snake_case.', $path, $propName),
+                );
+
+                if (is_array($propSchema)) {
+                    self::assertSchemaPropertiesAreSnakeCase($propSchema, $path . '.' . $propName);
+                }
+            }
+        }
+
+        if (isset($schema['items']) && is_array($schema['items'])) {
+            self::assertSchemaPropertiesAreSnakeCase($schema['items'], $path . '[]');
         }
     }
 

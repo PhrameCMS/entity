@@ -69,7 +69,7 @@ final class EntityUpsertOperationTest extends TestCase
         $createdEntity = self::requireMap($created->data['entity']);
         self::assertSame('art_upsert_1', $createdEntity['id']);
         self::assertSame('draft', $createdEntity['state']);
-        self::assertSame('First Title [draft]', $createdEntity['displayLabel']);
+        self::assertSame('First Title [draft]', $createdEntity['display_label']);
         $createdDiff = self::requireMap($created->data['diff']);
         self::assertNull($createdDiff['before']);
         self::assertSame($createdEntity, $createdDiff['after']);
@@ -662,7 +662,7 @@ final class EntityUpsertOperationTest extends TestCase
         $archivedEntity = self::requireMap($archived->data['entity']);
         self::assertSame('archived', $archivedEntity['state']);
         self::assertSame('Archived Post', self::requireMap($archivedEntity['fields'])['title']);
-        self::assertSame('Archived Post [archived]', $archivedEntity['displayLabel']);
+        self::assertSame('Archived Post [archived]', $archivedEntity['display_label']);
         self::assertSame(
             ['pre_save:art_pub', 'post_save:art_pub', 'transitioned:art_pub:archived'],
             $subscriber->eventLog,
@@ -897,12 +897,12 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertNotNull($dryCreate->afterHash);
         $dryCreateEntity = self::requireMap($dryCreate->data['entity']);
         self::assertSame('ent_dry_run_preview', $dryCreateEntity['id']);
-        self::assertSame('rev_dry_run_preview', $dryCreateEntity['revisionId']);
-        self::assertSame('Preview Create [draft]', $dryCreateEntity['displayLabel']);
-        self::assertSame('2026-12-03T12:00:00+00:00', $dryCreateEntity['createdAt']);
-        self::assertSame('2026-12-03T12:00:00+00:00', $dryCreateEntity['updatedAt']);
-        self::assertSame('editor', $dryCreateEntity['createdBy']);
-        self::assertSame('editor', $dryCreateEntity['updatedBy']);
+        self::assertSame('rev_dry_run_preview', $dryCreateEntity['revision_id']);
+        self::assertSame('Preview Create [draft]', $dryCreateEntity['display_label']);
+        self::assertSame('2026-12-03T12:00:00+00:00', $dryCreateEntity['created_at']);
+        self::assertSame('2026-12-03T12:00:00+00:00', $dryCreateEntity['updated_at']);
+        self::assertSame('editor', $dryCreateEntity['created_by']);
+        self::assertSame('editor', $dryCreateEntity['updated_by']);
         $dryCreateDiff = self::requireMap($dryCreate->data['diff']);
         self::assertNull($dryCreateDiff['before']);
         self::assertSame($dryCreateEntity, $dryCreateDiff['after']);
@@ -960,12 +960,12 @@ final class EntityUpsertOperationTest extends TestCase
         self::assertNotNull($dryUpdate->afterHash);
         self::assertNotSame($dryUpdate->beforeHash, $dryUpdate->afterHash);
         $dryUpdateEntity = self::requireMap($dryUpdate->data['entity']);
-        self::assertSame('rev_dry_run_preview', $dryUpdateEntity['revisionId']);
+        self::assertSame('rev_dry_run_preview', $dryUpdateEntity['revision_id']);
         self::assertSame('in_review', $dryUpdateEntity['state']);
-        self::assertSame('Dry Updated [in_review]', $dryUpdateEntity['displayLabel']);
+        self::assertSame('Dry Updated [in_review]', $dryUpdateEntity['display_label']);
         self::assertSame('Dry Updated', self::requireMap($dryUpdateEntity['fields'])['title']);
-        self::assertSame('editor', $dryUpdateEntity['updatedBy']);
-        self::assertSame('2026-12-03T12:00:00+00:00', $dryUpdateEntity['updatedAt']);
+        self::assertSame('editor', $dryUpdateEntity['updated_by']);
+        self::assertSame('2026-12-03T12:00:00+00:00', $dryUpdateEntity['updated_at']);
         $dryUpdateDiff = self::requireMap($dryUpdate->data['diff']);
         self::assertSame('draft', self::requireMap($dryUpdateDiff['before'])['state']);
         self::assertSame('in_review', self::requireMap($dryUpdateDiff['after'])['state']);
