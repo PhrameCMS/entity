@@ -4,10 +4,17 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Exception;
 
+use PhrameCms\Core\Contract\ClientErrorExceptionInterface;
+use PhrameCms\Core\Exception\DomainErrorCategory;
 use Throwable;
 
-class UnknownFieldTypeException extends EntityException
+class UnknownFieldTypeException extends EntityException implements ClientErrorExceptionInterface
 {
+    public function errorCategory(): DomainErrorCategory
+    {
+        return DomainErrorCategory::InvalidInput;
+    }
+
     /**
      * @param list<string> $availableTypes
      */

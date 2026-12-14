@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Exception;
 
+use PhrameCms\Core\Contract\ClientErrorExceptionInterface;
+use PhrameCms\Core\Exception\DomainErrorCategory;
 use PhrameCms\Entity\Model\EntityReferenceUsage;
 use Throwable;
 
-class EntityReferencedException extends EntityException
+class EntityReferencedException extends EntityException implements ClientErrorExceptionInterface
 {
     /**
      * @param list<EntityReferenceUsage> $references
@@ -25,6 +27,11 @@ class EntityReferencedException extends EntityException
             $code,
             $previous,
         );
+    }
+
+    public function errorCategory(): DomainErrorCategory
+    {
+        return DomainErrorCategory::Conflict;
     }
 
     /**
