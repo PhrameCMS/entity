@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Tests\Event;
 
+use PhrameCms\Core\Contract\ClientErrorExceptionInterface;
 use PhrameCms\Core\Event\AlterEvent;
+use PhrameCms\Core\Exception\DomainErrorCategory;
 use PhrameCms\Entity\Contract\FieldTypeInterface;
 use PhrameCms\Entity\Event\BundleSchemaAlterEvent;
 use PhrameCms\Entity\Exception\EntityException;
@@ -100,5 +102,24 @@ final class BundleSchemaAlterEventAndExceptionsTest extends TestCase
 
         $customMessage = new EntityReferencedException('ent_term_1', 2, [$usage], 'Custom message');
         self::assertSame('Custom message', $customMessage->getMessage());
+    }
+
+    public function testExpectedDomainExceptionsImplementClientErrorExceptionInterface(): void
+    {
+        self::assertFalse(is_subclass_of(EntityException::class, ClientErrorExceptionInterface::class));
+
+        /** @var list<array{EntityException, DomainErrorCategory}> $cases */
+        $cases = [
+            [EntityNotFoundException::forId('ent_1'), DomainErrorCategory::NotFound],
+            [EntityReferencedException::forTarget('ent_1', 2), DomainErrorCategory::Conflict],
+            [new SchemaConflictException('Schema conflict'), DomainErrorCategory::Conflict],
+            [InvalidWorkflowTransitionException::between(WorkflowState::Archived, WorkflowState::Published), DomainErrorCategory::InvalidState],
+            [UnknownFieldTypeException::forType('missing'), DomainErrorCategory::InvalidInput],
+        ];
+
+        foreach ($cases as [$exception, $expectedCategory]) {
+            self::assertInstanceOf(ClientErrorExceptionInterface::class, $exception);
+            self::assertSame($expectedCategory, $exception->errorCategory());
+        }
     }
 }

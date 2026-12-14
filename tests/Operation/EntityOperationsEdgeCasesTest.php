@@ -143,7 +143,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             ));
             self::fail('Expected ValidationException.');
         } catch (ValidationException $e) {
-            self::assertArrayHasKey('/type', $e->toArray()['errorsByPath']);
+            self::assertArrayHasKey('/type', $e->toArray()['errors_by_path']);
         }
 
         $fieldStorageOp = $this->kernel->container()->get(FieldStorageCreateOperation::class);
@@ -1532,7 +1532,7 @@ final class EntityOperationsEdgeCasesTest extends TestCase
             ));
             self::fail('Expected ValidationException for non-boolean constraints.unique.');
         } catch (ValidationException $e) {
-            self::assertArrayHasKey('/constraints/unique', $e->toArray()['errorsByPath']);
+            self::assertArrayHasKey('/constraints/unique', $e->toArray()['errors_by_path']);
         }
 
         // 2. Attach unique slug on article and page.

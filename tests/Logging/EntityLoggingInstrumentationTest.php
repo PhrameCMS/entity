@@ -16,7 +16,10 @@ use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
 use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Contract\SchemaValidatorInterface;
+use PhrameCms\Core\Exception\AuthorizationException;
+use PhrameCms\Core\Exception\DomainErrorCategory;
 use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -921,6 +924,146 @@ final class EntityLoggingInstrumentationTest extends TestCase
         }
     }
 
+    public function testOperationBusLogsEntityNotFoundAtDebugRatherThanError(): void
+    {
+        $loggerFactory = new RecordingLoggerChannelFactory();
+        $connection = new InMemoryConnection();
+
+        $policyEnforcer = new class implements PolicyEnforcerInterface {
+            public function assertAllowed(
+                ActorInterface $actor,
+                string $operation,
+                array $requiredPermissions,
+                array $context = [],
+            ): void {
+                $scopes = $actor->scopes();
+                if (in_array('*', $scopes, true)) {
+                    return;
+                }
+
+                foreach ($requiredPermissions as $permission) {
+                    if (!in_array($permission, $scopes, true)) {
+                        throw AuthorizationException::denied(
+                            actorId: $actor->id(),
+                            operation: $operation,
+                            requiredPermissions: $requiredPermissions,
+                        );
+                    }
+                }
+            }
+        };
+
+        $policyModule = new readonly class ($policyEnforcer) implements ModuleInterface {
+            public function __construct(
+                private PolicyEnforcerInterface $enforcer,
+            ) {}
+
+            public function name(): string
+            {
+                return 'test.scope_policy';
+            }
+
+            public function dependencies(): array
+            {
+                return [];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $enforcer = $this->enforcer;
+                $builder->singleton(
+                    PolicyEnforcerInterface::class,
+                    static fn(): PolicyEnforcerInterface => $enforcer,
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new ConfigModule(),
+            new EntityModule(),
+            $policyModule,
+            new TestLoggingOverrideModule($loggerFactory, $connection),
+        ]);
+        $kernel->boot();
+
+        $bus = $kernel->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus);
+
+        $admin = $this->actor('admin', ['*']);
+        $anonymous = $this->actor('anonymous', ['entity.content.article.read_published']);
+
+        $bus->execute(new OperationRequest(
+            operation: 'schema.apply',
+            input: [
+                'entity_types' => [['id' => 'content', 'label' => 'Content']],
+                'bundles' => [['entity_type' => 'content', 'id' => 'article', 'label' => 'Article']],
+                'fields' => [
+                    [
+                        'entity_type' => 'content',
+                        'name' => 'title',
+                        'type' => 'string',
+                        'instances' => [
+                            ['bundle' => 'article', 'label' => 'Title', 'required' => true],
+                        ],
+                    ],
+                ],
+            ],
+            context: new ExecutionContext($admin, 'setup-schema'),
+        ));
+
+        $created = $bus->execute(new OperationRequest(
+            operation: 'entity.create',
+            input: [
+                'entity_type' => 'content',
+                'bundle' => 'article',
+                'fields' => ['title' => 'Unpublished Draft'],
+            ],
+            context: new ExecutionContext($admin, 'create-draft'),
+        ));
+        self::assertIsArray($created->data['entity']);
+        self::assertIsString($created->data['entity']['id']);
+        $draftId = $created->data['entity']['id'];
+
+        // 1. Non-existent entity via entity.get
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'entity.get',
+                input: ['id' => 'ent_does_not_exist'],
+                context: new ExecutionContext($anonymous, 'get-missing'),
+            ));
+            self::fail('Expected EntityNotFoundException for non-existent entity.');
+        } catch (EntityNotFoundException) {
+        }
+
+        // 2. Draft entity via entity.get for anonymous actor with only read_published
+        try {
+            $bus->execute(new OperationRequest(
+                operation: 'entity.get',
+                input: ['id' => $draftId],
+                context: new ExecutionContext($anonymous, 'get-draft-as-anon'),
+            ));
+            self::fail('Expected EntityNotFoundException for draft entity with read_published only.');
+        } catch (EntityNotFoundException) {
+        }
+
+        $coreRecords = $loggerFactory->recordsFor(OperationBus::LOG_CHANNEL);
+        self::assertCount(2, $coreRecords);
+
+        foreach ($coreRecords as $record) {
+            self::assertSame('debug', $record['level']);
+            self::assertSame('Operation "{operation}" rejected during execution.', $record['message']);
+            self::assertSame('entity.get', $record['context']['operation']);
+            self::assertSame(EntityNotFoundException::class, $record['context']['exception']);
+            self::assertSame(DomainErrorCategory::NotFound->value, $record['context']['error_category']);
+            self::assertFalse($record['context']['dry_run']);
+        }
+
+        self::assertSame([], $loggerFactory->recordsFor(DatabaseEntityRepository::LOG_CHANNEL));
+    }
+
     private function createArticleSchemaRegistry(): InMemoryEntitySchemaRegistry
     {
         $schema = new InMemoryEntitySchemaRegistry();
@@ -1011,7 +1154,7 @@ final class EntityLoggingInstrumentationTest extends TestCase
              */
             public function scopes(): array
             {
-                return [];
+                return $this->permissions;
             }
 
             public function onBehalfOf(): ?string

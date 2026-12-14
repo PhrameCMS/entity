@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Exception;
 
+use PhrameCms\Core\Contract\ClientErrorExceptionInterface;
+use PhrameCms\Core\Exception\DomainErrorCategory;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Throwable;
 
-class InvalidWorkflowTransitionException extends EntityException
+class InvalidWorkflowTransitionException extends EntityException implements ClientErrorExceptionInterface
 {
+    public function errorCategory(): DomainErrorCategory
+    {
+        return DomainErrorCategory::InvalidState;
+    }
+
     public static function between(
         WorkflowState $from,
         WorkflowState $to,

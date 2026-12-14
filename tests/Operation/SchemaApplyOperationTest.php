@@ -1395,7 +1395,7 @@ final class SchemaApplyOperationTest extends TestCase
             ));
             self::fail('Expected ValidationException for non-boolean constraints.unique on schema.apply.');
         } catch (ValidationException $e) {
-            self::assertArrayHasKey('/fields/0/instances/0/constraints/unique', $e->toArray()['errorsByPath']);
+            self::assertArrayHasKey('/fields/0/instances/0/constraints/unique', $e->toArray()['errors_by_path']);
         }
         self::assertCount(0, $configManager->snapshots());
 
