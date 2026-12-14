@@ -240,6 +240,33 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         self::assertSame('Article', $registry->getBundle('content', 'article')?->label);
         self::assertSame(255, $registry->getFieldStorage('content', 'title')?->settings['maxLength']);
         self::assertTrue($registry->getFieldInstance('content', 'article', 'title')?->required);
+
+        // Lock exact snake_case property definitions on the config schema providers
+        $bundleSchema = $providers[1]->schema();
+        self::assertSame(['entity_type', 'id', 'label'], $bundleSchema['required']);
+        /** @var array<string, array<string, mixed>> $bundleProps */
+        $bundleProps = $bundleSchema['properties'];
+        self::assertSame(['type' => 'string', 'pattern' => '^[a-z][a-z0-9_]*$'], $bundleProps['entity_type']);
+        self::assertSame(['type' => 'string', 'enum' => WorkflowState::values()], $bundleProps['default_state']);
+        self::assertSame(['type' => ['string', 'null'], 'maxLength' => 255], $bundleProps['label_template']);
+
+        $storageSchema = $providers[2]->schema();
+        self::assertSame(['entity_type', 'name', 'type'], $storageSchema['required']);
+        /** @var array<string, array<string, mixed>> $storageProps */
+        $storageProps = $storageSchema['properties'];
+        self::assertSame(['type' => 'string', 'pattern' => '^[a-z][a-z0-9_]*$'], $storageProps['entity_type']);
+
+        $instanceSchema = $providers[3]->schema();
+        self::assertSame(['entity_type', 'bundle', 'field_name', 'label'], $instanceSchema['required']);
+        /** @var array<string, array<string, mixed>> $instanceProps */
+        $instanceProps = $instanceSchema['properties'];
+        self::assertSame(['type' => 'string', 'pattern' => '^[a-z][a-z0-9_]*$'], $instanceProps['entity_type']);
+        self::assertSame(['type' => 'string', 'pattern' => '^[a-z][a-z0-9_]*$'], $instanceProps['field_name']);
+        self::assertSame(
+            ['type' => ['string', 'integer', 'number', 'boolean', 'array', 'object', 'null']],
+            $instanceProps['default_value'],
+        );
+        self::assertSame(['type' => 'boolean'], $instanceProps['api_visible']);
     }
 
     public function testConfigManagerRejectsInvalidPayloadsAcrossAllFourPrefixes(): void

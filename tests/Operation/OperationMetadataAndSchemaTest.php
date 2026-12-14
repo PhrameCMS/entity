@@ -963,6 +963,115 @@ final class OperationMetadataAndSchemaTest extends TestCase
         foreach (ConfigEntitySchemaRegistry::schemaProviders() as $provider) {
             self::assertSchemaPropertiesAreSnakeCase($provider->schema(), 'config:' . $provider->prefix());
         }
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => [
+                'id',
+                'entity_type',
+                'bundle',
+                'revision_id',
+                'state',
+                'display_label',
+                'fields',
+                'created_at',
+                'updated_at',
+                'created_by',
+                'updated_by',
+            ],
+            'properties' => [
+                'id' => ['type' => 'string'],
+                'entity_type' => ['type' => 'string'],
+                'bundle' => ['type' => 'string'],
+                'revision_id' => ['type' => 'string'],
+                'state' => ['type' => 'string'],
+                'display_label' => ['type' => 'string'],
+                'fields' => ['type' => 'object'],
+                'created_at' => ['type' => 'string'],
+                'updated_at' => ['type' => 'string'],
+                'created_by' => ['type' => 'string'],
+                'updated_by' => ['type' => 'string'],
+            ],
+            'additionalProperties' => false,
+        ], EntityOperationSchemas::entityRecordSchema());
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => ['entity_id', 'revisions', 'count'],
+            'properties' => [
+                'entity_id' => ['type' => 'string'],
+                'revisions' => [
+                    'type' => 'array',
+                    'items' => [
+                        'type' => 'object',
+                        'required' => [
+                            'revision_id',
+                            'entity_id',
+                            'entity_type',
+                            'bundle',
+                            'state',
+                            'fields',
+                            'log_message',
+                            'actor_id',
+                            'actor_type',
+                            'created_at',
+                        ],
+                        'properties' => [
+                            'revision_id' => ['type' => 'string'],
+                            'entity_id' => ['type' => 'string'],
+                            'entity_type' => ['type' => 'string'],
+                            'bundle' => ['type' => 'string'],
+                            'state' => ['type' => 'string'],
+                            'fields' => ['type' => 'object'],
+                            'log_message' => ['type' => 'string'],
+                            'actor_id' => ['type' => 'string'],
+                            'actor_type' => ['type' => 'string'],
+                            'created_at' => ['type' => 'string'],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                ],
+                'count' => ['type' => 'integer', 'minimum' => 0],
+            ],
+            'additionalProperties' => false,
+        ], $this->registry->get('entity.revisions')->metadata()->outputSchema);
+
+        self::assertSame([
+            'type' => 'object',
+            'required' => ['target_id', 'count', 'redacted_count', 'references'],
+            'properties' => [
+                'target_id' => ['type' => 'string'],
+                'count' => ['type' => 'integer', 'minimum' => 0],
+                'redacted_count' => ['type' => 'integer', 'minimum' => 0],
+                'references' => [
+                    'type' => 'array',
+                    'items' => [
+                        'type' => 'object',
+                        'required' => [
+                            'source_id',
+                            'source_entity_type',
+                            'source_bundle',
+                            'source_display_label',
+                            'source_state',
+                            'field_name',
+                        ],
+                        'properties' => [
+                            'source_id' => ['type' => 'string'],
+                            'source_entity_type' => ['type' => 'string'],
+                            'source_bundle' => ['type' => 'string'],
+                            'source_display_label' => ['type' => 'string'],
+                            'source_state' => [
+                                'type' => 'string',
+                                'enum' => ['draft', 'in_review', 'published', 'archived'],
+                            ],
+                            'field_name' => ['type' => 'string'],
+                        ],
+                        'additionalProperties' => false,
+                    ],
+                ],
+            ],
+            'additionalProperties' => false,
+        ], $this->registry->get('entity.references')->metadata()->outputSchema);
     }
 
     /**
