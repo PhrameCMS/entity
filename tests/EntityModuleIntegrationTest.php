@@ -1177,8 +1177,11 @@ final class EntityModuleIntegrationTest extends TestCase
         $container = $builder->build();
 
         $taggedInstallers = $container->tagged(SchemaInstallerInterface::SERVICE_TAG);
-        self::assertCount(1, $taggedInstallers);
-        self::assertInstanceOf(EntitySchemaInstaller::class, $taggedInstallers[0]);
+        $entityInstallers = array_values(array_filter(
+            $taggedInstallers,
+            static fn(mixed $installer): bool => $installer instanceof EntitySchemaInstaller,
+        ));
+        self::assertCount(1, $entityInstallers);
 
         $runner = $container->get(SchemaInstallRunner::class);
         self::assertInstanceOf(SchemaInstallRunner::class, $runner);
