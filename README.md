@@ -23,16 +23,16 @@ composer require phramecms/entity
   - **`FieldStorage`**: Reusable field definition (field type, storage settings, cardinality `1`, `N`, or `-1` unlimited) shared across bundles of an entity type.
   - **`FieldInstance`**: Bundle-specific attachment with label, description, required flag, default value, validation constraints (including per-bundle `unique`), weight ordering, and API exposure metadata.
 - **Pluggable Field Types** (via `phrame.field_type` service tag):
-  - 12 built-in types: `string`, `text` (formatted/markdown), `integer`, `float`, `boolean`, `datetime`, `json`, `slug`, `url`, `email`, `color`, and `entity_reference`.
+  - Built-in types: `string`, `text` (formatted/markdown), `integer`, `float`, `boolean`, `datetime`, `json`, `slug`, `url`, `email`, `color`, and `entity_reference`.
   - Entity field values are stored as normalized JSON (`phrame_entities.fields`) with a materialized typed index (`phrame_entity_field_index`) for indexed fields, plus dedicated reference (`phrame_entity_references`) and uniqueness (`phrame_entity_unique_values`) indexes. Each field type declares its normalization/denormalization logic, validation rules, and **JSON Schema fragment**.
 - **Revisions & Editorial Workflow**:
   - Immutable revision history for every entity change with author/agent attribution and revision log message.
   - Built-in workflow states (`draft`, `in_review`, `published`, `archived`) so AI agents can be constrained to drafting without auto-publishing.
-- **Registered Operations (20 total)**:
-  - **Read-only (`supportsDryRun: false`, 5)**: `entity.schema`, `entity.list`, `entity.get`, `entity.references`, `entity.revisions`.
-  - **Mutating (`supportsDryRun: true`, 15)**:
-    - Schema (9): `entity_type.create`, `entity_type.delete`, `bundle.create`, `bundle.delete`, `field_storage.create`, `field_storage.delete`, `field_instance.attach`, `field_instance.detach`, `schema.apply`.
-    - Content (6): `entity.create`, `entity.update`, `entity.delete`, `entity.transition`, `entity.upsert`, `entity.batch_create`.
+- **Registered Operations**:
+  - **Read-only (`supportsDryRun: false`)**: `entity.schema`, `entity.list`, `entity.get`, `entity.references`, `entity.revisions`.
+  - **Mutating (`supportsDryRun: true`)**:
+    - Schema: `entity_type.create`, `entity_type.delete`, `bundle.create`, `bundle.delete`, `field_storage.create`, `field_storage.delete`, `field_instance.attach`, `field_instance.detach`, `schema.apply`.
+    - Content: `entity.create`, `entity.update`, `entity.delete`, `entity.transition`, `entity.upsert`, `entity.batch_create`.
 
 ## AI-First Design Role
 
