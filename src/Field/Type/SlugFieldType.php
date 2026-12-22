@@ -12,6 +12,8 @@ use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
 final readonly class SlugFieldType extends AbstractFieldType
 {
+    public const int DEFAULT_MAX_LENGTH = 255;
+
     public const string JSON_SCHEMA_PATTERN = '^[a-z0-9]+(?:-[a-z0-9]+)*$';
 
     private const string STRICT_REGEX = '/\A[a-z0-9]+(?:-[a-z0-9]+)*\z/';
@@ -24,9 +26,9 @@ final readonly class SlugFieldType extends AbstractFieldType
     public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
     {
         $minLength = $this->resolveNonNegativeInt('minLength', $storage, $instance);
-        $maxLength = $this->resolveNonNegativeInt('maxLength', $storage, $instance);
+        $maxLength = $this->resolveNonNegativeInt('maxLength', $storage, $instance) ?? self::DEFAULT_MAX_LENGTH;
 
-        if ($minLength !== null && $maxLength !== null && $minLength > $maxLength) {
+        if ($minLength !== null && $minLength > $maxLength) {
             throw new EntityException(sprintf(
                 'Constraint "minLength" (%d) cannot exceed "maxLength" (%d) on field "%s.%s".',
                 $minLength,
@@ -45,9 +47,7 @@ final readonly class SlugFieldType extends AbstractFieldType
             $schema['minLength'] = $minLength;
         }
 
-        if ($maxLength !== null) {
-            $schema['maxLength'] = $maxLength;
-        }
+        $schema['maxLength'] = $maxLength;
 
         return $schema;
     }
