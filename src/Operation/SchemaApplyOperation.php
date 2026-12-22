@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace PhrameCms\Entity\Operation;
 
+use PhrameCms\Config\Canonicalizer;
 use PhrameCms\Config\ConfigChange;
+use PhrameCms\Config\SchemaRegistry;
 use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\OperationInterface;
 use PhrameCms\Core\Operation\ExecutionContext;
@@ -21,17 +23,22 @@ use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Schema\SchemaApplyResult;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Log\LoggerInterface;
+use stdClass;
 use Throwable;
 
 final readonly class SchemaApplyOperation implements OperationInterface
 {
     public const string LOG_CHANNEL = 'entity';
 
+    private SchemaRegistry $configSchemaRegistry;
+
     public function __construct(
         private ConfigEntitySchemaRegistry $schemaRegistry,
         private ?EntitySecondaryIndexSynchronizerInterface $indexSynchronizer = null,
         private ?LoggerChannelFactoryInterface $loggerFactory = null,
-    ) {}
+    ) {
+        $this->configSchemaRegistry = new SchemaRegistry(ConfigEntitySchemaRegistry::schemaProviders());
+    }
 
     public function metadata(): OperationMetadata
     {
@@ -535,7 +542,7 @@ final readonly class SchemaApplyOperation implements OperationInterface
             }
         }
 
-        $serialize = static fn(ConfigChange $change): array => $change->toArray();
+        $serialize = $this->serializeChange(...);
         $diff = [
             'added' => array_map($serialize, $applyResult->mutation->diff->created),
             'modified' => array_map($serialize, $applyResult->mutation->diff->updated),
@@ -683,5 +690,72 @@ final readonly class SchemaApplyOperation implements OperationInterface
         }
 
         return array_keys($names);
+    }
+
+    /**
+     * @return array{
+     *     name: string,
+     *     before: array<string, mixed>|null,
+     *     after: array<string, mixed>|null,
+     * }
+     */
+    private function serializeChange(ConfigChange $change): array
+    {
+        $schemas = $this->configSchemaRegistry->schemasFor($change->name);
+
+        return [
+            'name' => $change->name,
+            'before' => $change->before !== null
+                ? self::normalizeConfigPayload($change->before, $schemas)
+                : null,
+            'after' => $change->after !== null
+                ? self::normalizeConfigPayload($change->after, $schemas)
+                : null,
+        ];
+    }
+
+    /**
+     * Normalizes a configuration payload through schema-aware Canonicalizer encoding so empty
+     * object-typed maps (such as `settings` and `constraints`) serialize as JSON objects (`{}`)
+     * while preserving PHP associative array access for non-empty maps.
+     *
+     * @param array<string, mixed>       $payload
+     * @param list<array<string, mixed>> $schemas
+     *
+     * @return array<string, mixed>
+     */
+    private static function normalizeConfigPayload(array $payload, array $schemas): array
+    {
+        $encoded = Canonicalizer::encodeWithSchemas($payload, $schemas);
+        $decoded = json_decode($encoded, associative: false, flags: JSON_THROW_ON_ERROR);
+        assert($decoded instanceof stdClass);
+
+        return self::decodeObjectNode($decoded);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function decodeObjectNode(stdClass $object): array
+    {
+        /** @var array<string, mixed> $result */
+        $result = array_map(self::decodeValue(...), get_object_vars($object));
+
+        return $result;
+    }
+
+    private static function decodeValue(mixed $value): mixed
+    {
+        if ($value instanceof stdClass) {
+            $normalized = self::decodeObjectNode($value);
+
+            return array_is_list($normalized) ? (object) $normalized : $normalized;
+        }
+
+        if (is_array($value)) {
+            return array_map(self::decodeValue(...), $value);
+        }
+
+        return $value;
     }
 }

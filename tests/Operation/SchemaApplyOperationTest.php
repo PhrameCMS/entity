@@ -7,9 +7,11 @@ namespace PhrameCms\Entity\Tests\Operation;
 use DateTimeZone;
 use PhrameCms\Entity\Tests\Support\AllowAllPolicyTestModule;
 use PHPUnit\Framework\TestCase;
+use PhrameCms\Config\Canonicalizer;
 use PhrameCms\Config\ConfigDiffer;
 use PhrameCms\Config\ConfigManager;
 use PhrameCms\Config\ConfigModule;
+use PhrameCms\Config\SchemaRegistry;
 use PhrameCms\Config\Contract\ConfigStorageInterface;
 use PhrameCms\Config\Event\ConfigChangedEvent;
 use PhrameCms\Config\Exception\ConfigException;
@@ -49,6 +51,7 @@ use PhrameCms\Entity\Schema\FieldInstanceDefinition;
 use PhrameCms\Entity\Schema\FieldStorageDefinition;
 use PhrameCms\Entity\Workflow\WorkflowState;
 use Psr\Container\ContainerInterface;
+use stdClass;
 
 final class SchemaApplyOperationTest extends TestCase
 {
@@ -1945,6 +1948,224 @@ final class SchemaApplyOperationTest extends TestCase
                 self::assertSame([], $registry->listFieldStorages());
                 self::assertCount(0, $configManager->snapshots());
             }
+        }
+    }
+
+    public function testDiffNormalizesEmptySettingsAndConstraintsAsJsonObjectsInDryRunAndLive(): void
+    {
+        [, $bus] = $this->bootEnvironment();
+        $actor = $this->actor('architect', ['schema.modify']);
+        $configSchemas = new SchemaRegistry(ConfigEntitySchemaRegistry::schemaProviders());
+
+        $initialPayload = [
+            'entity_types' => [
+                ['id' => 'content', 'label' => 'Content'],
+            ],
+            'bundles' => [
+                ['entity_type' => 'content', 'id' => 'article', 'label' => 'Article'],
+            ],
+            'fields' => [
+                [
+                    'entity_type' => 'content',
+                    'name' => 'title',
+                    'type' => 'string',
+                    'instances' => [
+                        ['bundle' => 'article', 'label' => 'Title'],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'body',
+                    'type' => 'text',
+                    'settings' => ['format' => 'markdown'],
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Body',
+                            'constraints' => ['maxLength' => 5000],
+                        ],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'metadata',
+                    'type' => 'json',
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Metadata',
+                            'default_value' => [['key' => 'value']],
+                        ],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'tags',
+                    'type' => 'string',
+                    'cardinality' => -1,
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Tags',
+                            'default_value' => [],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+
+        foreach ([true, false] as $dryRun) {
+            $result = $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: $initialPayload,
+                context: new ExecutionContext($actor, $dryRun ? 'json-obj-add-dry' : 'json-obj-add-live', dryRun: $dryRun),
+            ));
+
+            self::assertSame($dryRun, $result->dryRun);
+            self::assertSame($result->data['diff'], $result->diff);
+
+            $diff = self::requireMap($result->data['diff']);
+            $added = self::requireList($diff['added']);
+            $addedByName = [];
+            foreach ($added as $entry) {
+                $entryMap = self::requireMap($entry);
+                self::assertIsString($entryMap['name']);
+                $addedByName[$entryMap['name']] = $entryMap;
+            }
+
+            // Empty settings and constraints remain empty stdClass instances and serialize to JSON {}.
+            $titleStorageAfter = self::requireMap($addedByName['field.storage.content.title']['after']);
+            self::assertInstanceOf(stdClass::class, $titleStorageAfter['settings']);
+            self::assertSame([], get_object_vars($titleStorageAfter['settings']));
+
+            $titleInstanceAfter = self::requireMap($addedByName['field.instance.content.article.title']['after']);
+            self::assertInstanceOf(stdClass::class, $titleInstanceAfter['constraints']);
+            self::assertSame([], get_object_vars($titleInstanceAfter['constraints']));
+
+            // Non-empty settings and constraints remain accessible as PHP associative arrays.
+            $bodyStorageAfter = self::requireMap($addedByName['field.storage.content.body']['after']);
+            self::assertSame(['format' => 'markdown'], $bodyStorageAfter['settings']);
+
+            $bodyInstanceAfter = self::requireMap($addedByName['field.instance.content.article.body']['after']);
+            self::assertSame(['maxLength' => 5000], $bodyInstanceAfter['constraints']);
+
+            // List default values stay JSON arrays ([] and [{"key":"value"}]) with array items decoded recursively.
+            $metadataInstanceAfter = self::requireMap($addedByName['field.instance.content.article.metadata']['after']);
+            self::assertSame([['key' => 'value']], $metadataInstanceAfter['default_value']);
+
+            $tagsInstanceAfter = self::requireMap($addedByName['field.instance.content.article.tags']['after']);
+            self::assertSame([], $tagsInstanceAfter['default_value']);
+
+            // Verify raw JSON encoding of diff matches canonical schema-aware config export output.
+            $encodedDiff = json_encode($result->data['diff'], JSON_THROW_ON_ERROR);
+            self::assertStringContainsString('"settings":{}', $encodedDiff);
+            self::assertStringContainsString('"constraints":{}', $encodedDiff);
+            self::assertStringNotContainsString('"settings":[]', $encodedDiff);
+            self::assertStringNotContainsString('"constraints":[]', $encodedDiff);
+            self::assertStringContainsString('"default_value":[]', $encodedDiff);
+            self::assertStringContainsString('"default_value":[{"key":"value"}]', $encodedDiff);
+
+            foreach ($addedByName as $configName => $entry) {
+                $after = self::requireMap($entry['after']);
+                $prettyAfter = json_encode(
+                    $after,
+                    JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR,
+                ) . "\n";
+                $canonicalExport = Canonicalizer::encodeWithSchemas(
+                    Canonicalizer::decode($prettyAfter),
+                    $configSchemas->schemasFor($configName),
+                );
+                self::assertSame($canonicalExport, $prettyAfter, sprintf('Diff payload for "%s" must match canonical export JSON.', $configName));
+            }
+        }
+
+        // Verify modified diffs normalize BOTH before and after payloads (empty -> non-empty and non-empty -> empty).
+        $modifyPayload = [
+            'fields' => [
+                [
+                    'entity_type' => 'content',
+                    'name' => 'title',
+                    'type' => 'string',
+                    'settings' => ['maxLength' => 120],
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Title',
+                            'constraints' => ['unique' => true],
+                        ],
+                    ],
+                ],
+                [
+                    'entity_type' => 'content',
+                    'name' => 'body',
+                    'type' => 'text',
+                    'settings' => [],
+                    'instances' => [
+                        [
+                            'bundle' => 'article',
+                            'label' => 'Body',
+                            'constraints' => [],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+
+        foreach ([true, false] as $dryRun) {
+            $modifyResult = $bus->execute(new OperationRequest(
+                operation: 'schema.apply',
+                input: $modifyPayload,
+                context: new ExecutionContext($actor, $dryRun ? 'json-obj-mod-dry' : 'json-obj-mod-live', dryRun: $dryRun),
+            ));
+
+            self::assertSame($dryRun, $modifyResult->dryRun);
+            $encodedModifyDiff = json_encode($modifyResult->data['diff'], JSON_THROW_ON_ERROR);
+            self::assertStringNotContainsString('"settings":[]', $encodedModifyDiff);
+            self::assertStringNotContainsString('"constraints":[]', $encodedModifyDiff);
+
+            $decodedDiff = json_decode($encodedModifyDiff, false, flags: JSON_THROW_ON_ERROR);
+            self::assertInstanceOf(stdClass::class, $decodedDiff);
+            self::assertIsArray($decodedDiff->modified);
+
+            /** @var array<string, stdClass> $modifiedByName */
+            $modifiedByName = [];
+            foreach ($decodedDiff->modified as $entry) {
+                self::assertInstanceOf(stdClass::class, $entry);
+                self::assertIsString($entry->name);
+                $modifiedByName[$entry->name] = $entry;
+            }
+
+            // title storage: before.settings = {}, after.settings = {"maxLength": 120}
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.title']->before);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.title']->before->settings);
+            self::assertSame([], get_object_vars($modifiedByName['field.storage.content.title']->before->settings));
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.title']->after);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.title']->after->settings);
+            self::assertSame(['maxLength' => 120], get_object_vars($modifiedByName['field.storage.content.title']->after->settings));
+
+            // title instance: before.constraints = {}, after.constraints = {"unique": true}
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.title']->before);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.title']->before->constraints);
+            self::assertSame([], get_object_vars($modifiedByName['field.instance.content.article.title']->before->constraints));
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.title']->after);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.title']->after->constraints);
+            self::assertSame(['unique' => true], get_object_vars($modifiedByName['field.instance.content.article.title']->after->constraints));
+
+            // body storage: before.settings = {"format": "markdown"}, after.settings = {}
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.body']->before);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.body']->before->settings);
+            self::assertSame(['format' => 'markdown'], get_object_vars($modifiedByName['field.storage.content.body']->before->settings));
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.body']->after);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.storage.content.body']->after->settings);
+            self::assertSame([], get_object_vars($modifiedByName['field.storage.content.body']->after->settings));
+
+            // body instance: before.constraints = {"maxLength": 5000}, after.constraints = {}
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.body']->before);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.body']->before->constraints);
+            self::assertSame(['maxLength' => 5000], get_object_vars($modifiedByName['field.instance.content.article.body']->before->constraints));
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.body']->after);
+            self::assertInstanceOf(stdClass::class, $modifiedByName['field.instance.content.article.body']->after->constraints);
+            self::assertSame([], get_object_vars($modifiedByName['field.instance.content.article.body']->after->constraints));
         }
     }
 
