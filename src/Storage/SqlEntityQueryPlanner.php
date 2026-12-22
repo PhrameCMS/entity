@@ -58,6 +58,10 @@ final class SqlEntityQueryPlanner
         }
 
         $normalizedFilters = EntityFilterNormalizer::normalizeAll($query->filters);
+        $normalizedAnyOf = array_map(
+            static fn(array $branch): array => EntityFilterNormalizer::normalizeAll($branch),
+            $query->anyOf,
+        );
 
         $quote = static fn(string $identifier): string => self::quoteIdentifier($identifier, $driverName);
 
@@ -78,59 +82,54 @@ final class SqlEntityQueryPlanner
 
         $filterAliasCounter = 0;
 
-        foreach ($normalizedFilters as $field => $operations) {
-            if (isset(self::BASE_COLUMN_MAP[$field])) {
-                $baseColumn = self::BASE_COLUMN_MAP[$field];
-                $columnRef = 'e.' . $quote($baseColumn);
-                $isDatetimeColumn = $baseColumn === 'created_at' || $baseColumn === 'updated_at';
+        $compiledFilters = self::compileFilterMap(
+            query: $query,
+            normalizedMap: $normalizedFilters,
+            attachedStorages: $attachedStorages,
+            qFieldIndex: $qFieldIndex,
+            quote: $quote,
+            driverName: $driverName,
+            aliasCounter: $filterAliasCounter,
+        );
+        if ($compiledFilters === null) {
+            return null;
+        }
 
-                foreach ($operations as $operation) {
-                    $compiled = self::compileBaseColumnPredicate($columnRef, $operation, $driverName, $isDatetimeColumn);
-                    if ($compiled === null) {
-                        return null;
-                    }
+        foreach ($compiledFilters[0] as $part) {
+            $whereParts[] = $part;
+        }
+        foreach ($compiledFilters[1] as $param) {
+            $whereParams[] = $param;
+        }
 
-                    $whereParts[] = $compiled[0];
-                    foreach ($compiled[1] as $param) {
-                        $whereParams[] = $param;
-                    }
-                }
+        if ($normalizedAnyOf !== []) {
+            $branchSqlParts = [];
+            /** @var list<mixed> $branchParams */
+            $branchParams = [];
 
-                continue;
-            }
-
-            if (!isset($attachedStorages[$field])) {
-                return null;
-            }
-
-            $storage = $attachedStorages[$field];
-            $valueColumn = DatabaseEntityFieldIndex::valueColumnForType($storage->type);
-
-            if (!$storage->isIndexed() || $valueColumn === null) {
-                return null;
-            }
-
-            foreach ($operations as $operation) {
-                $compiled = self::compileIndexedFieldPredicate(
+            foreach ($normalizedAnyOf as $normalizedBranch) {
+                $compiledBranch = self::compileFilterMap(
                     query: $query,
-                    fieldName: $field,
-                    storage: $storage,
-                    valueColumn: $valueColumn,
-                    operation: $operation,
+                    normalizedMap: $normalizedBranch,
+                    attachedStorages: $attachedStorages,
                     qFieldIndex: $qFieldIndex,
                     quote: $quote,
                     driverName: $driverName,
                     aliasCounter: $filterAliasCounter,
                 );
-
-                if ($compiled === null) {
+                if ($compiledBranch === null) {
                     return null;
                 }
 
-                $whereParts[] = $compiled[0];
-                foreach ($compiled[1] as $param) {
-                    $whereParams[] = $param;
+                $branchSqlParts[] = '(' . implode(' AND ', $compiledBranch[0]) . ')';
+                foreach ($compiledBranch[1] as $param) {
+                    $branchParams[] = $param;
                 }
+            }
+
+            $whereParts[] = '(' . implode(' OR ', $branchSqlParts) . ')';
+            foreach ($branchParams as $param) {
+                $whereParams[] = $param;
             }
         }
 
@@ -257,6 +256,88 @@ final class SqlEntityQueryPlanner
             selectSql: $selectSql,
             selectParams: $selectParams,
         );
+    }
+
+    /**
+     * Compiles a normalized filter map into AND-able SQL predicate parts and bound parameters.
+     * Returns null when any predicate in the map requires the PHP fallback path.
+     *
+     * @param array<string, list<array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string}>> $normalizedMap
+     * @param array<string, FieldStorageDefinition> $attachedStorages
+     * @param callable(string): string $quote
+     *
+     * @return array{list<string>, list<mixed>}|null
+     */
+    private static function compileFilterMap(
+        EntityQuery $query,
+        array $normalizedMap,
+        array $attachedStorages,
+        string $qFieldIndex,
+        callable $quote,
+        string $driverName,
+        int &$aliasCounter,
+    ): ?array {
+        $parts = [];
+        /** @var list<mixed> $params */
+        $params = [];
+
+        foreach ($normalizedMap as $field => $operations) {
+            if (isset(self::BASE_COLUMN_MAP[$field])) {
+                $baseColumn = self::BASE_COLUMN_MAP[$field];
+                $columnRef = 'e.' . $quote($baseColumn);
+                $isDatetimeColumn = $baseColumn === 'created_at' || $baseColumn === 'updated_at';
+
+                foreach ($operations as $operation) {
+                    $compiled = self::compileBaseColumnPredicate($columnRef, $operation, $driverName, $isDatetimeColumn);
+                    if ($compiled === null) {
+                        return null;
+                    }
+
+                    $parts[] = $compiled[0];
+                    foreach ($compiled[1] as $param) {
+                        $params[] = $param;
+                    }
+                }
+
+                continue;
+            }
+
+            if (!isset($attachedStorages[$field])) {
+                return null;
+            }
+
+            $storage = $attachedStorages[$field];
+            $valueColumn = DatabaseEntityFieldIndex::valueColumnForType($storage->type);
+
+            if (!$storage->isIndexed() || $valueColumn === null) {
+                return null;
+            }
+
+            foreach ($operations as $operation) {
+                $compiled = self::compileIndexedFieldPredicate(
+                    query: $query,
+                    fieldName: $field,
+                    storage: $storage,
+                    valueColumn: $valueColumn,
+                    operation: $operation,
+                    qFieldIndex: $qFieldIndex,
+                    quote: $quote,
+                    driverName: $driverName,
+                    aliasCounter: $aliasCounter,
+                );
+
+                if ($compiled === null) {
+                    return null;
+                }
+
+                $parts[] = $compiled[0];
+                foreach ($compiled[1] as $param) {
+                    $params[] = $param;
+                }
+            }
+        }
+
+        return [$parts, $params];
     }
 
     /**

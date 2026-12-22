@@ -229,12 +229,17 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             'entity_type' => 'content',
             'bundle' => 'article',
             'filters' => [],
+            'any_of' => [],
             'sort' => [],
             'limit' => 50,
             'offset' => 0,
             'state' => null,
         ], $defaults->toArray());
 
+        $anyOf = [
+            ['common_name' => ['contains' => 'oak']],
+            ['scientific_name' => ['contains' => 'oak']],
+        ];
         $query = new EntityQuery(
             entityType: 'content',
             bundle: 'article',
@@ -243,12 +248,14 @@ final class ModelSerializationAndInvariantsTest extends TestCase
             limit: 1,
             offset: 40,
             state: WorkflowState::Published,
+            anyOf: $anyOf,
         );
 
         $expected = [
             'entity_type' => 'content',
             'bundle' => 'article',
             'filters' => ['title' => 'Hello'],
+            'any_of' => $anyOf,
             'sort' => [['field' => 'created_at', 'direction' => 'desc']],
             'limit' => 1,
             'offset' => 40,
@@ -291,6 +298,66 @@ final class ModelSerializationAndInvariantsTest extends TestCase
         $this->expectException(EntityException::class);
         $this->expectExceptionMessage('Sort clause at index 0');
         new EntityQuery('content', 'article', sort: [['field' => '   ', 'direction' => 'asc']]);
+    }
+
+    public function testEntityQueryValidatesAnyOfBoundsAndStructure(): void
+    {
+        self::assertSame(10, EntityQuery::MAX_ANY_OF_BRANCHES);
+
+        // Exactly 10 non-empty branches succeeds.
+        $maxBranches = [];
+        for ($i = 0; $i < EntityQuery::MAX_ANY_OF_BRANCHES; ++$i) {
+            $maxBranches[] = ['title' => 'Item ' . $i];
+        }
+        $maxQuery = new EntityQuery('content', 'article', anyOf: $maxBranches);
+        self::assertCount(10, $maxQuery->anyOf);
+
+        // 11 branches throws EntityException.
+        $tooMany = [...$maxBranches, ['title' => 'Item 10']];
+        try {
+            new EntityQuery('content', 'article', anyOf: $tooMany);
+            self::fail('Expected EntityException for 11 anyOf branches.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('10', $e->getMessage());
+            self::assertStringContainsString('11', $e->getMessage());
+        }
+
+        // Empty branch throws EntityException.
+        try {
+            new EntityQuery('content', 'article', anyOf: [['title' => 'A'], []]);
+            self::fail('Expected EntityException for empty anyOf branch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('index 1', $e->getMessage());
+            self::assertStringContainsString('non-empty filter map', $e->getMessage());
+        }
+
+        // List-shaped branch throws EntityException.
+        try {
+            /** @phpstan-ignore argument.type */
+            new EntityQuery('content', 'article', anyOf: [['not-a-map']]);
+            self::fail('Expected EntityException for list-shaped anyOf branch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('index 0', $e->getMessage());
+            self::assertStringContainsString('non-empty filter map', $e->getMessage());
+        }
+
+        // Nested anyOf inside a branch is rejected.
+        try {
+            new EntityQuery('content', 'article', anyOf: [['anyOf' => [['title' => 'A']]]]);
+            self::fail('Expected EntityException for nested anyOf.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('index 0', $e->getMessage());
+            self::assertStringContainsString('nested "anyOf"', $e->getMessage());
+        }
+
+        // Nested any_of inside a branch is rejected.
+        try {
+            new EntityQuery('content', 'article', anyOf: [['title' => 'A'], ['any_of' => [['title' => 'B']]]]);
+            self::fail('Expected EntityException for nested any_of.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('index 1', $e->getMessage());
+            self::assertStringContainsString('nested "any_of"', $e->getMessage());
+        }
     }
 
     public function testEntityPageBoundaryAndInvalidInvariants(): void

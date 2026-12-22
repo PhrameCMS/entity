@@ -251,6 +251,10 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
     {
         $this->schemaInstaller->ensureSchema();
         $normalizedFilters = EntityFilterNormalizer::normalizeAll($query->filters);
+        $normalizedAnyOf = array_map(
+            static fn(array $branch): array => EntityFilterNormalizer::normalizeAll($branch),
+            $query->anyOf,
+        );
 
         if ($this->connection->driverName() !== 'memory') {
             $plan = $this->tryPlanIndexedSqlQuery($query);
@@ -298,7 +302,10 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         $matched = [];
         foreach ($rows as $row) {
             $record = $this->hydrateEntityRow($row, $labelTemplate);
-            if ($this->matchesFilters($record, $normalizedFilters, $datetimeFields)) {
+            if (
+                $this->matchesFilters($record, $normalizedFilters, $datetimeFields)
+                && $this->matchesAnyOf($record, $normalizedAnyOf, $datetimeFields)
+            ) {
                 $matched[] = $record;
             }
         }
@@ -1013,7 +1020,7 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
         /** @var array<string, FieldStorageDefinition> $attachedStorages */
         $attachedStorages = [];
 
-        if ($query->filters !== [] || $query->sort !== []) {
+        if ($query->filters !== [] || $query->anyOf !== [] || $query->sort !== []) {
             foreach ($this->schemaRegistry->listFieldInstances($query->entityType, $query->bundle) as $instance) {
                 $storage = $this->schemaRegistry->getFieldStorage($query->entityType, $instance->fieldName);
                 if ($storage !== null) {
@@ -1579,6 +1586,25 @@ final class DatabaseEntityRepository implements EntityRepositoryInterface, Entit
             actorType: $actorType,
             createdAt: $createdAt,
         );
+    }
+
+    /**
+     * @param list<array<string, list<array{0: '='|'!='|'<'|'<='|'>'|'>=', 1: mixed}|array{0: 'in', 1: array<array-key, mixed>}|array{0: 'contains', 1: string}>>> $normalizedAnyOf
+     * @param array<string, true> $datetimeFields
+     */
+    private function matchesAnyOf(EntityRecord $record, array $normalizedAnyOf, array $datetimeFields = []): bool
+    {
+        if ($normalizedAnyOf === []) {
+            return true;
+        }
+
+        foreach ($normalizedAnyOf as $normalizedBranch) {
+            if ($this->matchesFilters($record, $normalizedBranch, $datetimeFields)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
