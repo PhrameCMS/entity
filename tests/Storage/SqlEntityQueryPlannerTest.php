@@ -763,4 +763,242 @@ final class SqlEntityQueryPlannerTest extends TestCase
         $this->expectExceptionMessage('SQL failed');
         $repository->list(new EntityQuery('content', 'article'));
     }
+
+    public function testPlansAnyOfOrFilterGroupsAcrossSqlitePgsqlAndMysqlAndFallsBackWhenUnindexed(): void
+    {
+        $storages = [
+            'common_name' => new FieldStorageDefinition('species', 'common_name', 'string', settings: ['indexed' => true]),
+            'scientific_name' => new FieldStorageDefinition('species', 'scientific_name', 'string', settings: ['indexed' => true]),
+            'conservation_status' => new FieldStorageDefinition('species', 'conservation_status', 'string', settings: ['indexed' => true]),
+            'max_height_m' => new FieldStorageDefinition('species', 'max_height_m', 'integer', settings: ['indexed' => true]),
+            'notes' => new FieldStorageDefinition('species', 'notes', 'text'),
+            'summary' => new FieldStorageDefinition('species', 'summary', 'string'),
+        ];
+
+        $query = new EntityQuery(
+            entityType: 'species',
+            bundle: 'tree',
+            filters: ['conservation_status' => ['!=' => 'EX']],
+            sort: [['field' => 'max_height_m', 'direction' => 'desc']],
+            limit: 10,
+            offset: 5,
+            state: WorkflowState::Published,
+            anyOf: [
+                [
+                    'common_name' => ['contains' => 'oak'],
+                    'max_height_m' => ['gte' => 20],
+                ],
+                [
+                    'scientific_name' => ['contains' => 'quercus'],
+                ],
+                [
+                    'created_by' => 'botanist',
+                ],
+            ],
+        );
+
+        $sqlitePlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'sqlite', $storages);
+        self::assertNotNull($sqlitePlan);
+        self::assertStringContainsString(
+            'AND ((EXISTS (SELECT 1 FROM "phrame_entity_field_index" AS f1 WHERE f1."entity_id" = e."id" AND f1."entity_type" = ? AND f1."bundle" = ? AND f1."field_name" = ? AND LOWER(f1."value_string") LIKE ? ESCAPE \'!\') AND EXISTS (SELECT 1 FROM "phrame_entity_field_index" AS f2 WHERE f2."entity_id" = e."id" AND f2."entity_type" = ? AND f2."bundle" = ? AND f2."field_name" = ? AND f2."value_int" >= ?)) OR (EXISTS (SELECT 1 FROM "phrame_entity_field_index" AS f3 WHERE f3."entity_id" = e."id" AND f3."entity_type" = ? AND f3."bundle" = ? AND f3."field_name" = ? AND LOWER(f3."value_string") LIKE ? ESCAPE \'!\')) OR (e."created_by" = ?))',
+            $sqlitePlan->countSql,
+        );
+        self::assertSame(
+            [
+                'species', 'tree', 'published',
+                'species', 'tree', 'conservation_status', 'EX',
+                'species', 'tree', 'common_name', '%oak%',
+                'species', 'tree', 'max_height_m', 20,
+                'species', 'tree', 'scientific_name', '%quercus%',
+                'botanist',
+            ],
+            $sqlitePlan->countParams,
+        );
+        self::assertSame(
+            [
+                'species', 'tree', 'max_height_m',
+                ...$sqlitePlan->countParams,
+                10,
+                5,
+            ],
+            $sqlitePlan->selectParams,
+        );
+
+        $pgPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'pgsql', $storages);
+        self::assertNotNull($pgPlan);
+        self::assertStringContainsString('OR (e."created_by" COLLATE "C" = ?))', $pgPlan->countSql);
+
+        $mysqlPlan = SqlEntityQueryPlanner::plan($query, 'phrame_entities', 'phrame_entity_field_index', 'mysql', $storages);
+        self::assertNotNull($mysqlPlan);
+        self::assertStringContainsString('OR (CAST(e.`created_by` AS BINARY) = CAST(? AS BINARY)))', $mysqlPlan->countSql);
+
+        // Any branch targeting an unindexed field, text field, unknown field, or non-ASCII contains falls back to PHP.
+        foreach ([
+            'unindexed_string' => [['common_name' => 'Oak'], ['summary' => 'tall']],
+            'text_field' => [['common_name' => 'Oak'], ['notes' => ['contains' => 'coastal']]],
+            'unknown_field' => [['common_name' => 'Oak'], ['nonexistent' => 'x']],
+            'non_ascii_contains' => [['common_name' => ['contains' => 'oak']], ['scientific_name' => ['contains' => 'chêne']]],
+        ] as $case => $anyOf) {
+            self::assertNull(
+                SqlEntityQueryPlanner::plan(
+                    new EntityQuery('species', 'tree', anyOf: $anyOf),
+                    'phrame_entities',
+                    'phrame_entity_field_index',
+                    'sqlite',
+                    $storages,
+                ),
+                sprintf('Expected PHP fallback (null plan) for anyOf case "%s".', $case),
+            );
+        }
+
+        // Invalid filter operators inside anyOf throw EntityException even when paired with an unindexed branch.
+        try {
+            SqlEntityQueryPlanner::plan(
+                new EntityQuery('species', 'tree', anyOf: [
+                    ['notes' => ['contains' => 'coastal']],
+                    ['common_name' => ['regex' => '.*']],
+                ]),
+                'phrame_entities',
+                'phrame_entity_field_index',
+                'sqlite',
+                $storages,
+            );
+            self::fail('Expected EntityException for unsupported operator inside anyOf branch.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('Unsupported filter operator', $e->getMessage());
+        }
+    }
+
+    public function testRepositoryExecutesSqlPushdownForPureAnyOfQueryWithoutTopLevelFiltersOrSort(): void
+    {
+        $configManager = new ConfigManager(
+            storage: new InMemoryConfigStorage(),
+            snapshotStore: new InMemorySnapshotStore(),
+            schemaValidator: new JsonSchemaValidator(),
+            schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+        );
+        $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+        $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+        $registry->saveEntityType(new EntityTypeDefinition('species', 'Species'));
+        $registry->saveBundle(new BundleDefinition('species', 'tree', 'Tree'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('species', 'common_name', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('species', 'scientific_name', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('species', 'tree', 'common_name', 'Common Name'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('species', 'tree', 'scientific_name', 'Scientific Name'));
+
+        $memory = new InMemoryConnection();
+        $installer = new EntitySchemaInstaller($memory);
+        $installer->install();
+
+        $fakeSqlConnection = new class ($memory) implements ConnectionInterface {
+            /** @var list<array{sql: string, params: array<int|string, mixed>}> */
+            public array $calls = [];
+
+            /** @var list<list<array<string, mixed>>> */
+            public array $responses = [];
+
+            public function __construct(private readonly InMemoryConnection $memory) {}
+
+            public function driverName(): string
+            {
+                return 'sqlite';
+            }
+
+            public function select(string $sql, array $params = []): array
+            {
+                $this->calls[] = ['sql' => $sql, 'params' => $params];
+
+                return array_shift($this->responses) ?? [];
+            }
+
+            public function execute(string $sql, array $params = []): int
+            {
+                return 0;
+            }
+
+            public function lastInsertId(?string $name = null): string
+            {
+                return '0';
+            }
+
+            public function beginTransaction(): void
+            {
+                $this->memory->beginTransaction();
+            }
+
+            public function commit(): void
+            {
+                $this->memory->commit();
+            }
+
+            public function rollback(): void
+            {
+                $this->memory->rollback();
+            }
+
+            public function inTransaction(): bool
+            {
+                return $this->memory->inTransaction();
+            }
+
+            public function transactional(callable $callback): mixed
+            {
+                return $this->memory->transactional($callback);
+            }
+
+            public function afterCommit(callable $callback): void
+            {
+                $this->memory->afterCommit($callback);
+            }
+
+            public function query(): QueryBuilderInterface
+            {
+                return $this->memory->query();
+            }
+
+            public function schema(): SchemaBuilderInterface
+            {
+                return $this->memory->schema();
+            }
+        };
+
+        $repository = new DatabaseEntityRepository(
+            connection: $fakeSqlConnection,
+            schemaRegistry: $registry,
+            fieldTypeRegistry: $fieldTypes,
+            schemaInstaller: $installer,
+        );
+
+        $fakeSqlConnection->responses = [
+            [['aggregate_count' => 1]],
+            [[
+                'id' => 'tree_1',
+                'entity_type' => 'species',
+                'bundle' => 'tree',
+                'revision_id' => 'rev_1',
+                'state' => 'published',
+                'fields' => '{"common_name":"White Oak","scientific_name":"Quercus alba"}',
+                'created_at' => '2026-11-23T10:00:00.000000Z',
+                'updated_at' => '2026-11-23T10:00:00.000000Z',
+                'created_by' => 'usr_1',
+                'updated_by' => 'usr_1',
+            ]],
+        ];
+
+        $page = $repository->list(new EntityQuery(
+            entityType: 'species',
+            bundle: 'tree',
+            anyOf: [
+                ['common_name' => ['contains' => 'oak']],
+                ['scientific_name' => ['contains' => 'oak']],
+            ],
+        ));
+
+        self::assertSame(1, $page->total);
+        self::assertCount(1, $page->items);
+        self::assertSame('tree_1', $page->items[0]->id);
+        self::assertCount(2, $fakeSqlConnection->calls);
+        self::assertStringContainsString(' OR ', $fakeSqlConnection->calls[0]['sql']);
+        self::assertStringContainsString(' OR ', $fakeSqlConnection->calls[1]['sql']);
+    }
 }

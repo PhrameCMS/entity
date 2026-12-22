@@ -864,6 +864,61 @@ final class EntityPermissionEnforcementTest extends TestCase
         self::assertIsArray($titleItems[0] ?? null);
         self::assertSame('art_pub_1', $titleItems[0]['id']);
 
+        // any_of filters work alongside published-only enforcement and exclude draft/archived entities.
+        $pubAnyOf = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'any_of' => [
+                    ['title' => 'Published One'],
+                    ['title' => 'Draft One'],
+                ],
+            ],
+            new ExecutionContext($pubReader, 'rp-list-any-of'),
+        ));
+        self::assertSame(1, $pubAnyOf->data['total']);
+        self::assertIsArray($pubAnyOf->data['items']);
+        self::assertIsArray($pubAnyOf->data['items'][0] ?? null);
+        self::assertSame('art_pub_1', $pubAnyOf->data['items'][0]['id']);
+
+        // any_of branch with explicit state='published' succeeds and still returns only published entities.
+        $pubAnyOfPublished = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'node',
+                'bundle' => 'article',
+                'any_of' => [
+                    ['state' => 'published'],
+                ],
+            ],
+            new ExecutionContext($pubReader, 'rp-list-any-of-pub'),
+        ));
+        self::assertSame(2, $pubAnyOfPublished->data['total']);
+
+        // any_of branches attempting non-published state filters throw AuthorizationException.
+        foreach ([
+            'branch_draft' => [['title' => 'Published One'], ['state' => 'draft']],
+            'branch_neq_published' => [['state' => ['neq' => 'published']]],
+            'branch_null_state' => [['state' => null]],
+        ] as $case => $anyOfBypass) {
+            $caught = false;
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    ['entity_type' => 'node', 'bundle' => 'article', 'any_of' => $anyOfBypass],
+                    new ExecutionContext($pubReader, 'rp-list-any-of-bypass-' . $case),
+                ));
+            } catch (AuthorizationException $e) {
+                $caught = true;
+                self::assertSame('pub_reader', $e->actorId());
+                self::assertSame('entity.list', $e->operation());
+                self::assertSame(['entity.node.article.read'], $e->requiredPermissions());
+                self::assertStringContainsString('non-published', $e->getMessage());
+            }
+            self::assertTrue($caught, sprintf('Expected AuthorizationException for any_of bypass case "%s".', $case));
+        }
+
         // Non-published explicit states throw AuthorizationException.
         foreach (['draft', 'in_review', 'archived'] as $forbiddenState) {
             $caught = false;

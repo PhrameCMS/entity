@@ -50,6 +50,15 @@ final readonly class EntityListOperation implements OperationInterface
                         'type' => 'object',
                         'description' => 'Optional map of field or base column names (e.g. id, created_at, updated_at) to exact-match values, arrays (in), or operator maps (eq, neq, lt, lte, gt, gte, in, contains).',
                     ],
+                    'any_of' => [
+                        'type' => 'array',
+                        'minItems' => 1,
+                        'maxItems' => EntityQuery::MAX_ANY_OF_BRANCHES,
+                        'description' => 'Optional list of 1-10 non-empty filter maps combined with logical OR (fields within each branch combine with logical AND; the group is AND-ed with top-level filters and state; 1 level deep).',
+                        'items' => [
+                            'type' => 'object',
+                        ],
+                    ],
                     'sort' => [
                         'type' => 'array',
                         'description' => 'Optional list of sort clauses ordered by precedence.',
@@ -149,6 +158,34 @@ final readonly class EntityListOperation implements OperationInterface
 
         $filters = EntityOperationSchemas::optionalObject($input, 'filters');
 
+        /** @var list<array<string, mixed>> $anyOf */
+        $anyOf = [];
+        if (array_key_exists('any_of', $input)) {
+            $rawAnyOf = $input['any_of'];
+            if (!is_array($rawAnyOf) || !array_is_list($rawAnyOf) || $rawAnyOf === []) {
+                throw new EntityException('Input "any_of" must be a non-empty list of filter maps.');
+            }
+
+            if (count($rawAnyOf) > EntityQuery::MAX_ANY_OF_BRANCHES) {
+                throw new EntityException(sprintf(
+                    'Input "any_of" cannot contain more than %d branches, got %d.',
+                    EntityQuery::MAX_ANY_OF_BRANCHES,
+                    count($rawAnyOf),
+                ));
+            }
+
+            foreach ($rawAnyOf as $index => $branch) {
+                if (!is_array($branch) || $branch === [] || array_is_list($branch)) {
+                    throw new EntityException(sprintf(
+                        'Input "any_of[%d]" must be a non-empty filter map.',
+                        $index,
+                    ));
+                }
+
+                $anyOf[] = EntityOperationSchemas::normalizeObject($branch);
+            }
+        }
+
         if ($publishedOnly) {
             if ($state !== null && $state !== WorkflowState::Published) {
                 throw AuthorizationException::denied(
@@ -162,13 +199,15 @@ final readonly class EntityListOperation implements OperationInterface
                 );
             }
 
-            if (array_key_exists('state', $filters) && $filters['state'] !== WorkflowState::Published->value) {
-                throw AuthorizationException::denied(
-                    actorId: $context->actor->id(),
-                    operation: $this->metadata()->name,
-                    requiredPermissions: [$readPermission],
-                    reason: 'Published-only read access cannot filter on non-published workflow states.',
-                );
+            foreach ([$filters, ...$anyOf] as $filterMap) {
+                if (array_key_exists('state', $filterMap) && $filterMap['state'] !== WorkflowState::Published->value) {
+                    throw AuthorizationException::denied(
+                        actorId: $context->actor->id(),
+                        operation: $this->metadata()->name,
+                        requiredPermissions: [$readPermission],
+                        reason: 'Published-only read access cannot filter on non-published workflow states.',
+                    );
+                }
             }
 
             $state = WorkflowState::Published;
@@ -228,6 +267,7 @@ final readonly class EntityListOperation implements OperationInterface
             limit: $limit,
             offset: $offset,
             state: $state,
+            anyOf: $anyOf,
         );
 
         $page = $this->repository->list($query);

@@ -1962,6 +1962,192 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         }
     }
 
+    public function testEntityListAnyOfExecutionAndValidationGuards(): void
+    {
+        $this->bus->execute(new OperationRequest(
+            'schema.apply',
+            [
+                'entity_types' => [['id' => 'species', 'label' => 'Species']],
+                'bundles' => [['entity_type' => 'species', 'id' => 'tree', 'label' => 'Tree']],
+                'fields' => [
+                    [
+                        'entity_type' => 'species',
+                        'name' => 'common_name',
+                        'type' => 'string',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'tree', 'label' => 'Common Name', 'required' => true]],
+                    ],
+                    [
+                        'entity_type' => 'species',
+                        'name' => 'scientific_name',
+                        'type' => 'string',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'tree', 'label' => 'Scientific Name', 'required' => true]],
+                    ],
+                    [
+                        'entity_type' => 'species',
+                        'name' => 'conservation_status',
+                        'type' => 'string',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'tree', 'label' => 'Conservation Status', 'required' => true]],
+                    ],
+                    [
+                        'entity_type' => 'species',
+                        'name' => 'max_height_m',
+                        'type' => 'integer',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'tree', 'label' => 'Max Height (m)', 'required' => true]],
+                    ],
+                    [
+                        'entity_type' => 'species',
+                        'name' => 'notes',
+                        'type' => 'text',
+                        'instances' => [['bundle' => 'tree', 'label' => 'Notes']],
+                    ],
+                ],
+            ],
+            new ExecutionContext($this->actor, 'anyof-schema'),
+        ));
+
+        $seed = [
+            ['id' => 'tree_1', 'state' => 'published', 'fields' => ['common_name' => 'White Oak', 'scientific_name' => 'Quercus alba', 'conservation_status' => 'LC', 'max_height_m' => 30, 'notes' => 'Hardwood forest']],
+            ['id' => 'tree_2', 'state' => 'published', 'fields' => ['common_name' => 'Coast Redwood', 'scientific_name' => 'Sequoia sempervirens', 'conservation_status' => 'EN', 'max_height_m' => 115, 'notes' => 'Coastal fog belt']],
+            ['id' => 'tree_3', 'state' => 'published', 'fields' => ['common_name' => 'Mountain Ash', 'scientific_name' => 'Eucalyptus regnans', 'conservation_status' => 'LC', 'max_height_m' => 95, 'notes' => 'Tall eucalyptus']],
+            ['id' => 'tree_4', 'state' => 'draft', 'fields' => ['common_name' => 'Poison Oak', 'scientific_name' => 'Toxicodendron diversilobum', 'conservation_status' => 'LC', 'max_height_m' => 4, 'notes' => 'Draft oak entry']],
+        ];
+
+        foreach ($seed as $idx => $spec) {
+            $this->bus->execute(new OperationRequest(
+                'entity.create',
+                ['entity_type' => 'species', 'bundle' => 'tree', ...$spec],
+                new ExecutionContext($this->actor, 'anyof-seed-' . $idx),
+            ));
+        }
+
+        // 1. Multi-field text search via any_of combined with state filter.
+        $oakSearch = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'species',
+                'bundle' => 'tree',
+                'state' => 'published',
+                'any_of' => [
+                    ['common_name' => ['contains' => 'oak']],
+                    ['scientific_name' => ['contains' => 'quercus']],
+                ],
+                'sort' => [['field' => 'id', 'direction' => 'asc']],
+            ],
+            new ExecutionContext($this->actor, 'anyof-q-1'),
+        ));
+        self::assertSame(1, $oakSearch->data['total']);
+        self::assertIsArray($oakSearch->data['items']);
+        self::assertIsArray($oakSearch->data['items'][0] ?? null);
+        self::assertSame('tree_1', $oakSearch->data['items'][0]['id']);
+
+        // 2. Heterogeneous OR (conservation_status = EN OR max_height_m >= 90) with pagination.
+        $tallOrEndangered = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'species',
+                'bundle' => 'tree',
+                'any_of' => [
+                    ['conservation_status' => 'EN'],
+                    ['max_height_m' => ['gte' => 90]],
+                ],
+                'sort' => [['field' => 'max_height_m', 'direction' => 'desc']],
+                'limit' => 1,
+                'offset' => 1,
+            ],
+            new ExecutionContext($this->actor, 'anyof-q-2'),
+        ));
+        self::assertSame(2, $tallOrEndangered->data['total']);
+        self::assertIsArray($tallOrEndangered->data['items']);
+        self::assertCount(1, $tallOrEndangered->data['items']);
+        self::assertIsArray($tallOrEndangered->data['items'][0] ?? null);
+        self::assertSame('tree_3', $tallOrEndangered->data['items'][0]['id']);
+
+        // 3. Unindexed text branch works seamlessly alongside indexed branch.
+        $mixedIndexed = $this->bus->execute(new OperationRequest(
+            'entity.list',
+            [
+                'entity_type' => 'species',
+                'bundle' => 'tree',
+                'state' => 'published',
+                'any_of' => [
+                    ['common_name' => ['contains' => 'ash']],
+                    ['notes' => ['contains' => 'coastal']],
+                ],
+                'sort' => [['field' => 'id', 'direction' => 'asc']],
+            ],
+            new ExecutionContext($this->actor, 'anyof-q-3'),
+        ));
+        self::assertSame(2, $mixedIndexed->data['total']);
+        self::assertIsArray($mixedIndexed->data['items']);
+        self::assertSame(['tree_2', 'tree_3'], array_map(
+            static fn(mixed $item): mixed => is_array($item) ? ($item['id'] ?? null) : null,
+            $mixedIndexed->data['items'],
+        ));
+
+        // 4. OperationBus rejects empty branch and nested any_of / anyOf with EntityException, and empty list / >10 branches with ValidationException.
+        foreach ([
+            'empty_branch' => [[]],
+            'nested_any_of' => [['any_of' => [['common_name' => 'White Oak']]]],
+            'nested_anyOf' => [['anyOf' => [['common_name' => 'White Oak']]]],
+        ] as $case => $badAnyOf) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    ['entity_type' => 'species', 'bundle' => 'tree', 'any_of' => $badAnyOf],
+                    new ExecutionContext($this->actor, 'anyof-bad-bus-' . $case),
+                ));
+                self::fail(sprintf('Expected EntityException for bus case "%s".', $case));
+            } catch (EntityException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        foreach ([
+            'empty_list' => [],
+            'eleven_branches' => array_fill(0, 11, ['common_name' => 'Oak']),
+        ] as $case => $schemaInvalidAnyOf) {
+            try {
+                $this->bus->execute(new OperationRequest(
+                    'entity.list',
+                    ['entity_type' => 'species', 'bundle' => 'tree', 'any_of' => $schemaInvalidAnyOf],
+                    new ExecutionContext($this->actor, 'anyof-schema-bad-' . $case),
+                ));
+                self::fail(sprintf('Expected ValidationException for schema case "%s".', $case));
+            } catch (ValidationException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // 5. Direct EntityListOperation::execute() enforces all any_of runtime guards without OperationBus.
+        $listOp = $this->kernel->container()->get(EntityListOperation::class);
+        self::assertInstanceOf(EntityListOperation::class, $listOp);
+
+        $directInvalidCases = [
+            'non_array' => ['any_of' => 'bad', 'expected' => 'non-empty list'],
+            'assoc_map' => ['any_of' => ['a' => ['common_name' => 'Oak']], 'expected' => 'non-empty list'],
+            'empty_list' => ['any_of' => [], 'expected' => 'non-empty list'],
+            'too_many' => ['any_of' => array_fill(0, 11, ['common_name' => 'Oak']), 'expected' => 'more than 10 branches'],
+            'non_array_branch' => ['any_of' => ['bad'], 'expected' => 'any_of[0]'],
+            'empty_branch' => ['any_of' => [[]], 'expected' => 'any_of[0]'],
+            'list_branch' => ['any_of' => [['not-a-map']], 'expected' => 'any_of[0]'],
+        ];
+        foreach ($directInvalidCases as $case => $spec) {
+            try {
+                $listOp->execute(
+                    ['entity_type' => 'species', 'bundle' => 'tree', 'any_of' => $spec['any_of']],
+                    new ExecutionContext($this->actor, 'anyof-direct-' . $case),
+                );
+                self::fail(sprintf('Expected EntityException for direct case "%s".', $case));
+            } catch (EntityException $e) {
+                self::assertStringContainsString($spec['expected'], $e->getMessage());
+            }
+        }
+    }
+
     private function actor(string $id): ActorInterface
     {
         return new class ($id) implements ActorInterface {

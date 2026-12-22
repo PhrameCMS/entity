@@ -3476,4 +3476,217 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
             self::assertSame($plainPage->total, $indexedPage->total, sprintf('Total mismatch for "%s".', $label));
         }
     }
+
+    public function testAnyOfOrFilterGroupsParityAcrossSqlPushdownAndPhpFallback(): void
+    {
+        $setupRepo = function (bool $indexed, string $prefix): DatabaseEntityRepository {
+            $configManager = new ConfigManager(
+                storage: new InMemoryConfigStorage(),
+                snapshotStore: new InMemorySnapshotStore(),
+                schemaValidator: new JsonSchemaValidator(),
+                schemaProviders: ConfigEntitySchemaRegistry::schemaProviders(),
+            );
+            $fieldTypes = FieldTypeRegistry::withBuiltInTypes();
+            $registry = new ConfigEntitySchemaRegistry($configManager, $fieldTypes);
+            $registry->saveEntityType(new EntityTypeDefinition('species', 'Species'));
+            $registry->saveBundle(new BundleDefinition('species', 'tree', 'Tree'));
+
+            $registry->saveFieldStorage(new FieldStorageDefinition('species', 'common_name', 'string', settings: ['indexed' => $indexed]));
+            $registry->saveFieldStorage(new FieldStorageDefinition('species', 'scientific_name', 'string', settings: ['indexed' => $indexed]));
+            $registry->saveFieldStorage(new FieldStorageDefinition('species', 'conservation_status', 'string', settings: ['indexed' => $indexed]));
+            $registry->saveFieldStorage(new FieldStorageDefinition('species', 'max_height_m', 'integer', settings: ['indexed' => $indexed]));
+            $registry->saveFieldStorage(new FieldStorageDefinition('species', 'notes', 'text'));
+
+            foreach (['common_name', 'scientific_name', 'conservation_status', 'max_height_m', 'notes'] as $fieldName) {
+                $registry->saveFieldInstance(new FieldInstanceDefinition('species', 'tree', $fieldName, ucfirst($fieldName)));
+            }
+
+            $repo = new DatabaseEntityRepository(
+                connection: $this->createConnection(),
+                schemaRegistry: $registry,
+                fieldTypeRegistry: $fieldTypes,
+                entitiesTable: $prefix . 'entities',
+                revisionsTable: $prefix . 'revisions',
+                referencesTable: $prefix . 'references',
+                fieldIndexTable: $prefix . 'field_index',
+                uniqueValuesTable: $prefix . 'unique_values',
+            );
+
+            $records = [
+                ['tree_1', WorkflowState::Published, 'usr_a', ['common_name' => 'White Oak', 'scientific_name' => 'Quercus alba oak-group', 'conservation_status' => 'LC', 'max_height_m' => 30, 'notes' => 'Temperate hardwood']],
+                ['tree_2', WorkflowState::Published, 'usr_b', ['common_name' => 'Coast Redwood', 'scientific_name' => 'Sequoia sempervirens', 'conservation_status' => 'EN', 'max_height_m' => 115, 'notes' => 'Coastal fog forest']],
+                ['tree_3', WorkflowState::Published, 'usr_a', ['common_name' => 'Mountain Ash', 'scientific_name' => 'Eucalyptus regnans', 'conservation_status' => 'LC', 'max_height_m' => 95, 'notes' => 'Tallest flowering tree']],
+                ['tree_4', WorkflowState::Published, 'usr_c', ['common_name' => 'Chêne Vert', 'scientific_name' => 'Quercus ilex', 'conservation_status' => 'LC', 'max_height_m' => 25, 'notes' => 'Mediterranean oak']],
+                ['tree_5', WorkflowState::Draft, 'usr_b', ['common_name' => 'Draft Oak', 'scientific_name' => 'Quercus draft', 'conservation_status' => 'EN', 'max_height_m' => 120, 'notes' => 'Coastal draft specimen']],
+            ];
+
+            foreach ($records as [$id, $state, $actorId, $fields]) {
+                $repo->create(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    fields: $fields,
+                    actorId: $actorId,
+                    actorType: ActorType::Human,
+                    state: $state,
+                    id: $id,
+                );
+            }
+
+            return $repo;
+        };
+
+        $indexedRepo = $setupRepo(true, 'anyof_idx_');
+        $plainRepo = $setupRepo(false, 'anyof_plain_');
+
+        /** @var array<string, array{0: EntityQuery, 1: list<string>, 2: int}> $cases */
+        $cases = [
+            'multi-field text search deduplicates entity matching both branches' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    state: WorkflowState::Published,
+                    anyOf: [
+                        ['common_name' => ['contains' => 'oak']],
+                        ['scientific_name' => ['contains' => 'quercus']],
+                    ],
+                ),
+                ['tree_1', 'tree_4'],
+                2,
+            ],
+            'heterogeneous OR with sorting and pagination slice' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'max_height_m', 'direction' => 'desc']],
+                    limit: 2,
+                    offset: 1,
+                    anyOf: [
+                        ['conservation_status' => 'EN'],
+                        ['max_height_m' => ['gte' => 90]],
+                    ],
+                ),
+                ['tree_2', 'tree_3'],
+                3,
+            ],
+            'multi-field AND inside branches combined with top-level filters and state' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    filters: ['created_by' => ['in' => ['usr_a', 'usr_b']]],
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    state: WorkflowState::Published,
+                    anyOf: [
+                        ['conservation_status' => 'LC', 'max_height_m' => ['gte' => 50]],
+                        ['conservation_status' => 'EN'],
+                    ],
+                ),
+                ['tree_2', 'tree_3'],
+                2,
+            ],
+            'unindexed text field inside anyOf branch forces PHP fallback with identical pagination' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'max_height_m', 'direction' => 'desc']],
+                    limit: 2,
+                    offset: 0,
+                    state: WorkflowState::Published,
+                    anyOf: [
+                        ['common_name' => ['contains' => 'ash']],
+                        ['notes' => ['contains' => 'coastal']],
+                        ['notes' => ['contains' => 'mediterranean']],
+                    ],
+                ),
+                ['tree_2', 'tree_3'],
+                3,
+            ],
+            'non-ASCII contains inside anyOf branch preserves UTF-8 case-folding parity' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    anyOf: [
+                        ['common_name' => ['contains' => 'CHÊNE']],
+                        ['common_name' => ['contains' => 'redwood']],
+                    ],
+                ),
+                ['tree_2', 'tree_4'],
+                2,
+            ],
+            'base column combined with indexed field in anyOf' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    state: WorkflowState::Published,
+                    anyOf: [
+                        ['id' => 'tree_1'],
+                        ['max_height_m' => ['gte' => 100]],
+                    ],
+                ),
+                ['tree_1', 'tree_2'],
+                2,
+            ],
+            'single-branch anyOf' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    anyOf: [
+                        ['conservation_status' => 'EN', 'state' => 'published'],
+                    ],
+                ),
+                ['tree_2'],
+                1,
+            ],
+            'max 10 branches in anyOf' => [
+                new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    sort: [['field' => 'id', 'direction' => 'asc']],
+                    anyOf: [
+                        ['id' => 'tree_1'],
+                        ['id' => 'missing_2'],
+                        ['id' => 'missing_3'],
+                        ['id' => 'missing_4'],
+                        ['id' => 'missing_5'],
+                        ['id' => 'missing_6'],
+                        ['id' => 'missing_7'],
+                        ['id' => 'missing_8'],
+                        ['id' => 'missing_9'],
+                        ['id' => 'tree_4'],
+                    ],
+                ),
+                ['tree_1', 'tree_4'],
+                2,
+            ],
+        ];
+
+        foreach ($cases as $label => [$query, $expectedIds, $expectedTotal]) {
+            $indexedPage = $indexedRepo->list($query);
+            $plainPage = $plainRepo->list($query);
+
+            $indexedIds = array_map(static fn($r): string => $r->id, $indexedPage->items);
+            $plainIds = array_map(static fn($r): string => $r->id, $plainPage->items);
+
+            self::assertSame($expectedIds, $indexedIds, sprintf('Indexed IDs mismatch for "%s".', $label));
+            self::assertSame($expectedIds, $plainIds, sprintf('PHP fallback IDs mismatch for "%s".', $label));
+            self::assertSame($expectedTotal, $indexedPage->total, sprintf('Indexed total mismatch for "%s".', $label));
+            self::assertSame($expectedTotal, $plainPage->total, sprintf('PHP fallback total mismatch for "%s".', $label));
+        }
+
+        // Invalid filter operator inside anyOf throws EntityException on both indexed and PHP fallback paths.
+        foreach ([$indexedRepo, $plainRepo] as $repo) {
+            try {
+                $repo->list(new EntityQuery(
+                    entityType: 'species',
+                    bundle: 'tree',
+                    anyOf: [['common_name' => ['regex' => '.*']]],
+                ));
+                self::fail('Expected EntityException for invalid operator in anyOf.');
+            } catch (EntityException $e) {
+                self::assertStringContainsString('Unsupported filter operator', $e->getMessage());
+            }
+        }
+    }
 }
