@@ -1215,23 +1215,20 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $registry->saveBundle(new BundleDefinition('content', 'article', 'Article'));
         $registry->saveBundle(new BundleDefinition('content', 'page', 'Page'));
 
-        // 1. Indexed url, slug, and email without maxLength are rejected fail-fast.
-        foreach (['url', 'slug', 'email'] as $type) {
-            $name = 'unbounded_' . $type;
-            try {
-                $registry->saveFieldStorage(new FieldStorageDefinition(
-                    entityType: 'content',
-                    name: $name,
-                    type: $type,
-                    settings: ['indexed' => true],
-                ));
-                self::fail(sprintf('Expected EntityException for unbounded indexed %s field.', $type));
-            } catch (EntityException $e) {
-                self::assertStringContainsString('maxLength', $e->getMessage());
-                self::assertStringContainsString('255', $e->getMessage());
-            }
-            self::assertFalse($storage->exists('field.storage.content.' . $name));
+        // 1. Indexed url without maxLength is rejected fail-fast (url remains unbounded by default).
+        try {
+            $registry->saveFieldStorage(new FieldStorageDefinition(
+                entityType: 'content',
+                name: 'unbounded_url',
+                type: 'url',
+                settings: ['indexed' => true],
+            ));
+            self::fail('Expected EntityException for unbounded indexed url field.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('maxLength', $e->getMessage());
+            self::assertStringContainsString('255', $e->getMessage());
         }
+        self::assertFalse($storage->exists('field.storage.content.unbounded_url'));
 
         // 2. Indexed string, url, slug, and email with maxLength > 255 are rejected fail-fast.
         foreach (['string', 'url', 'slug', 'email'] as $type) {
@@ -1251,8 +1248,10 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             self::assertFalse($storage->exists('field.storage.content.' . $name));
         }
 
-        // 3. Indexed string with omitted maxLength (defaults to 255) and url/slug/email with maxLength <= 255 succeed.
+        // 3. Indexed string (255), slug (255), and email (254) succeed with omitted maxLength, and explicit <= 255 succeeds for all bounded types.
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_string_default', 'string', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_slug_default', 'slug', settings: ['indexed' => true]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_email_default', 'email', settings: ['indexed' => true]));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_string_255', 'string', settings: ['indexed' => true, 'maxLength' => 255]));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_slug_255', 'slug', settings: ['indexed' => true, 'maxLength' => 255]));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'idx_url_255', 'url', settings: ['indexed' => true, 'maxLength' => 255]));
@@ -1267,8 +1266,8 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_slug', 'slug'));
         $registry->saveFieldStorage(new FieldStorageDefinition('content', 'plain_email', 'email'));
 
-        // 5. FieldInstanceDefinition overrides exceeding 255 or clearing maxLength to null on indexed storages are rejected.
-        foreach (['idx_string_default', 'idx_slug_255', 'idx_url_255', 'idx_email_255'] as $fieldName) {
+        // 5. FieldInstanceDefinition overrides exceeding 255 on indexed storages are rejected; clearing maxLength to null is rejected on unbounded url.
+        foreach (['idx_string_default', 'idx_slug_default', 'idx_slug_255', 'idx_url_255', 'idx_email_default', 'idx_email_255'] as $fieldName) {
             try {
                 $registry->saveFieldInstance(new FieldInstanceDefinition(
                     entityType: 'content',
@@ -1284,24 +1283,24 @@ final class ConfigEntitySchemaRegistryTest extends TestCase
             self::assertFalse($storage->exists('field.instance.content.article.' . $fieldName));
         }
 
-        // Clearing storage maxLength with explicit null on instance for url/slug/email is also rejected.
-        foreach (['idx_slug_255', 'idx_url_255', 'idx_email_255'] as $fieldName) {
-            try {
-                $registry->saveFieldInstance(new FieldInstanceDefinition(
-                    entityType: 'content',
-                    bundle: 'article',
-                    fieldName: $fieldName,
-                    label: 'Unbounded Override',
-                    constraints: ['maxLength' => null],
-                ));
-                self::fail(sprintf('Expected EntityException for instance maxLength=null on indexed %s.', $fieldName));
-            } catch (EntityException $e) {
-                self::assertStringContainsString('maxLength', $e->getMessage());
-            }
+        // Clearing storage maxLength with explicit null on instance for unbounded url is rejected.
+        try {
+            $registry->saveFieldInstance(new FieldInstanceDefinition(
+                entityType: 'content',
+                bundle: 'article',
+                fieldName: 'idx_url_255',
+                label: 'Unbounded Override',
+                constraints: ['maxLength' => null],
+            ));
+            self::fail('Expected EntityException for instance maxLength=null on indexed idx_url_255.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('maxLength', $e->getMessage());
         }
 
-        // Valid <= 255 instance overrides succeed.
+        // Valid default and <= 255 instance attachments succeed.
         $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_string_default', 'Title', constraints: ['maxLength' => 255]));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_slug_default', 'Slug'));
+        $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_email_default', 'Email'));
         $registry->saveFieldInstance(new FieldInstanceDefinition('content', 'article', 'idx_url_255', 'URL', constraints: ['maxLength' => 200]));
 
         // 6. Toggling an existing unindexed storage to indexed=true fails if an attached instance has maxLength > 255.

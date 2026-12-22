@@ -1716,13 +1716,14 @@ final class EntityOperationsEdgeCasesTest extends TestCase
         $this->bus->execute(new OperationRequest('entity_type.create', ['id' => 'node', 'label' => 'Node'], new ExecutionContext($this->actor, 'idx-op-1')));
         $this->bus->execute(new OperationRequest('bundle.create', ['entity_type' => 'node', 'id' => 'article', 'label' => 'Article'], new ExecutionContext($this->actor, 'idx-op-2')));
 
-        // 1. field_storage.create rejects unbounded indexed slug/url/email and >255 string on both dry-run and live.
+        // 1. field_storage.create rejects unbounded indexed url and >255 string/slug/email/url on both dry-run and live.
         foreach ([false, true] as $dryRun) {
             foreach ([
-                ['name' => 'bad_slug', 'type' => 'slug', 'settings' => ['indexed' => true]],
                 ['name' => 'bad_url', 'type' => 'url', 'settings' => ['indexed' => true]],
-                ['name' => 'bad_email', 'type' => 'email', 'settings' => ['indexed' => true]],
                 ['name' => 'bad_string', 'type' => 'string', 'settings' => ['indexed' => true, 'maxLength' => 256]],
+                ['name' => 'bad_slug', 'type' => 'slug', 'settings' => ['indexed' => true, 'maxLength' => 256]],
+                ['name' => 'bad_email', 'type' => 'email', 'settings' => ['indexed' => true, 'maxLength' => 256]],
+                ['name' => 'bad_url_over', 'type' => 'url', 'settings' => ['indexed' => true, 'maxLength' => 256]],
             ] as $idx => $spec) {
                 $rejected = false;
                 try {
@@ -1738,6 +1739,40 @@ final class EntityOperationsEdgeCasesTest extends TestCase
                 self::assertTrue($rejected, sprintf('Expected EntityException for %s (dryRun=%s).', $spec['name'], $dryRun ? 'true' : 'false'));
             }
         }
+
+        // 1b. Indexed slug and email without explicit maxLength succeed via both field_storage.create and schema.apply.
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'slug_idx', 'type' => 'slug', 'settings' => ['indexed' => true]],
+            new ExecutionContext($this->actor, 'idx-op-good-slug'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'field_storage.create',
+            ['entity_type' => 'node', 'name' => 'email_idx', 'type' => 'email', 'settings' => ['indexed' => true]],
+            new ExecutionContext($this->actor, 'idx-op-good-email'),
+        ));
+        $this->bus->execute(new OperationRequest(
+            'schema.apply',
+            [
+                'fields' => [
+                    [
+                        'entity_type' => 'node',
+                        'name' => 'batch_slug_idx',
+                        'type' => 'slug',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'article', 'label' => 'Batch Slug']],
+                    ],
+                    [
+                        'entity_type' => 'node',
+                        'name' => 'batch_email_idx',
+                        'type' => 'email',
+                        'settings' => ['indexed' => true],
+                        'instances' => [['bundle' => 'article', 'label' => 'Batch Email']],
+                    ],
+                ],
+            ],
+            new ExecutionContext($this->actor, 'idx-op-good-batch'),
+        ));
 
         // 2. Valid indexed storage succeeds, and field_instance.attach rejects maxLength > 255 on dry-run and live.
         $this->bus->execute(new OperationRequest(

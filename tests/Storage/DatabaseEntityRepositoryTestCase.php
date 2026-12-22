@@ -2856,15 +2856,15 @@ abstract class DatabaseEntityRepositoryTestCase extends TestCase
         $registry->saveEntityType(new EntityTypeDefinition('directory', 'Directory'));
         $registry->saveBundle(new BundleDefinition('directory', 'entry', 'Entry'));
 
-        // Indexed fields bounded <= 255 (string relies on its default maxLength=255).
+        // Indexed fields bounded <= 255 (string/slug default to 255 and email defaults to 254; url requires explicit maxLength).
         $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'title', 'string', settings: ['indexed' => true]));
-        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'slug', 'slug', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'slug', 'slug', settings: ['indexed' => true]));
         $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'website', 'url', settings: ['indexed' => true, 'maxLength' => 255]));
-        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'contact_email', 'email', settings: ['indexed' => true, 'maxLength' => 255]));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'contact_email', 'email', settings: ['indexed' => true]));
 
         // Unindexed counterparts allow > 255 characters without touching the VARCHAR(255) field index.
         $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_note', 'string', settings: ['maxLength' => 500]));
-        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_slug', 'slug'));
+        $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_slug', 'slug', settings: ['maxLength' => 500]));
         $registry->saveFieldStorage(new FieldStorageDefinition('directory', 'long_url', 'url'));
 
         foreach (['title', 'slug', 'website', 'contact_email', 'long_note', 'long_slug', 'long_url'] as $fieldName) {

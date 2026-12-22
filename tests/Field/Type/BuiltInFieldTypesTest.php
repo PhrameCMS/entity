@@ -574,8 +574,32 @@ final class BuiltInFieldTypesTest extends TestCase
     {
         $type = new SlugFieldType();
         self::assertSame('slug', $type->type());
+        self::assertSame(255, SlugFieldType::DEFAULT_MAX_LENGTH);
 
-        $storage = new FieldStorageDefinition('content', 'slug', 'slug');
+        $defaultStorage = new FieldStorageDefinition('content', 'slug', 'slug');
+        $defaultInstance = new FieldInstanceDefinition('content', 'article', 'slug', 'Slug');
+
+        self::assertSame([
+            'type' => 'string',
+            'pattern' => '^[a-z0-9]+(?:-[a-z0-9]+)*$',
+            'maxLength' => 255,
+        ], $type->jsonSchema($defaultStorage, $defaultInstance));
+
+        self::assertTrue($type->validate(str_repeat('a', 255), $defaultStorage, $defaultInstance)->isValid());
+        $tooLongDefault = $type->validate(str_repeat('a', 256), $defaultStorage, $defaultInstance);
+        self::assertFalse($tooLongDefault->isValid());
+        self::assertSame('maxLength', $tooLongDefault->errors[0]->keyword);
+
+        // Explicit storage settings override and instance override (including >255 on unindexed slug)
+        $storageOverride = new FieldStorageDefinition('content', 'slug', 'slug', settings: ['maxLength' => 300]);
+        self::assertSame([
+            'type' => 'string',
+            'pattern' => '^[a-z0-9]+(?:-[a-z0-9]+)*$',
+            'maxLength' => 300,
+        ], $type->jsonSchema($storageOverride, $defaultInstance));
+        self::assertTrue($type->validate(str_repeat('a', 300), $storageOverride, $defaultInstance)->isValid());
+        self::assertFalse($type->validate(str_repeat('a', 301), $storageOverride, $defaultInstance)->isValid());
+
         $instance = new FieldInstanceDefinition(
             entityType: 'content',
             bundle: 'article',
@@ -589,16 +613,25 @@ final class BuiltInFieldTypesTest extends TestCase
             'pattern' => '^[a-z0-9]+(?:-[a-z0-9]+)*$',
             'minLength' => 3,
             'maxLength' => 64,
-        ], $type->jsonSchema($storage, $instance));
+        ], $type->jsonSchema($defaultStorage, $instance));
 
-        self::assertTrue($type->validate('hello-world-2026', $storage, $instance)->isValid());
-        self::assertTrue($type->validate('abc', $storage, $instance)->isValid());
-        self::assertFalse($type->validate('ab', $storage, $instance)->isValid());
+        self::assertTrue($type->validate('hello-world-2026', $defaultStorage, $instance)->isValid());
+        self::assertTrue($type->validate('abc', $defaultStorage, $instance)->isValid());
+        self::assertFalse($type->validate('ab', $defaultStorage, $instance)->isValid());
 
-        self::assertSame('hello-world', $type->normalize('hello-world', $storage));
-        self::assertSame('hello-world', $type->denormalize('hello-world', $storage));
-        self::assertNull($type->normalize(null, $storage));
-        self::assertNull($type->denormalize(null, $storage));
+        // minLength equal to default maxLength (255) is valid.
+        $boundaryMinInstance = new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', constraints: ['minLength' => 255]);
+        self::assertSame([
+            'type' => 'string',
+            'pattern' => '^[a-z0-9]+(?:-[a-z0-9]+)*$',
+            'minLength' => 255,
+            'maxLength' => 255,
+        ], $type->jsonSchema($defaultStorage, $boundaryMinInstance));
+
+        self::assertSame('hello-world', $type->normalize('hello-world', $defaultStorage));
+        self::assertSame('hello-world', $type->denormalize('hello-world', $defaultStorage));
+        self::assertNull($type->normalize(null, $defaultStorage));
+        self::assertNull($type->denormalize(null, $defaultStorage));
     }
 
     #[DataProvider('invalidSlugsProvider')]
@@ -635,10 +668,24 @@ final class BuiltInFieldTypesTest extends TestCase
     {
         $type = new SlugFieldType();
         $storage = new FieldStorageDefinition('content', 'slug', 'slug');
-        $instance = new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', constraints: ['minLength' => 10, 'maxLength' => 4]);
 
-        $this->expectException(EntityException::class);
-        $type->jsonSchema($storage, $instance);
+        $explicitInverted = new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', constraints: ['minLength' => 10, 'maxLength' => 4]);
+        try {
+            $type->jsonSchema($storage, $explicitInverted);
+            self::fail('Expected EntityException when minLength exceeds explicit maxLength.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minLength', $e->getMessage());
+            self::assertStringContainsString('maxLength', $e->getMessage());
+        }
+
+        $exceedsDefault = new FieldInstanceDefinition('content', 'article', 'slug', 'Slug', constraints: ['minLength' => 256]);
+        try {
+            $type->jsonSchema($storage, $exceedsDefault);
+            self::fail('Expected EntityException when minLength exceeds default maxLength (255).');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('256', $e->getMessage());
+            self::assertStringContainsString('255', $e->getMessage());
+        }
     }
 
     public function testEntityReferenceFieldTypeSchemaValidationAndNormalization(): void
@@ -772,6 +819,10 @@ final class BuiltInFieldTypesTest extends TestCase
         self::assertTrue($type->validate('https://example.com/docs?page=1#top', $defaultStorage, $defaultInstance)->isValid());
         self::assertTrue($type->validate('HTTPS://EXAMPLE.COM/path', $defaultStorage, $defaultInstance)->isValid());
         self::assertTrue($type->validate('http://localhost:8080/api', $defaultStorage, $defaultInstance)->isValid());
+        // Unindexed URLs remain unbounded by default so long URLs with query strings (>255 chars) are accepted.
+        $longUrl = 'https://example.com/search?q=' . str_repeat('a', 260);
+        self::assertGreaterThan(255, strlen($longUrl));
+        self::assertTrue($type->validate($longUrl, $defaultStorage, $defaultInstance)->isValid());
 
         self::assertSame('https://example.com/a', $type->normalize('https://example.com/a', $defaultStorage));
         self::assertSame('https://example.com/a', $type->denormalize('https://example.com/a', $defaultStorage));
@@ -964,6 +1015,7 @@ final class BuiltInFieldTypesTest extends TestCase
     {
         $type = new EmailFieldType();
         self::assertSame('email', $type->type());
+        self::assertSame(254, EmailFieldType::DEFAULT_MAX_LENGTH);
 
         $defaultStorage = new FieldStorageDefinition('content', 'contact_email', 'email');
         $defaultInstance = new FieldInstanceDefinition('content', 'article', 'contact_email', 'Contact Email');
@@ -971,10 +1023,39 @@ final class BuiltInFieldTypesTest extends TestCase
         self::assertSame([
             'type' => 'string',
             'format' => 'email',
+            'maxLength' => 254,
         ], $type->jsonSchema($defaultStorage, $defaultInstance));
 
         self::assertTrue($type->validate('user@example.com', $defaultStorage, $defaultInstance)->isValid());
         self::assertTrue($type->validate('alice+tag@sub.example.co.uk', $defaultStorage, $defaultInstance)->isValid());
+
+        // Exact RFC 5321 default maxLength boundary: 254 chars valid, 255 chars rejected by maxLength.
+        $email254 = str_repeat('a', 64) . '@' . str_repeat('b', 63) . '.' . str_repeat('c', 63) . '.' . str_repeat('d', 57) . '.com';
+        self::assertSame(254, strlen($email254));
+        self::assertTrue($type->validate($email254, $defaultStorage, $defaultInstance)->isValid());
+
+        $email255 = str_repeat('a', 64) . '@' . str_repeat('b', 63) . '.' . str_repeat('c', 63) . '.' . str_repeat('d', 58) . '.com';
+        self::assertSame(255, strlen($email255));
+        $tooLongDefault = $type->validate($email255, $defaultStorage, $defaultInstance);
+        self::assertFalse($tooLongDefault->isValid());
+        self::assertSame('maxLength', $tooLongDefault->errors[0]->keyword);
+
+        // Storage-level override above default maxLength is honored on unindexed email fields.
+        $extendedStorage = new FieldStorageDefinition('content', 'contact_email', 'email', settings: ['maxLength' => 320]);
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'email',
+            'maxLength' => 320,
+        ], $type->jsonSchema($extendedStorage, $defaultInstance));
+
+        // minLength equal to default maxLength (254) is valid.
+        $boundaryMinInstance = new FieldInstanceDefinition('content', 'article', 'contact_email', 'Contact Email', constraints: ['minLength' => 254]);
+        self::assertSame([
+            'type' => 'string',
+            'format' => 'email',
+            'minLength' => 254,
+            'maxLength' => 254,
+        ], $type->jsonSchema($defaultStorage, $boundaryMinInstance));
 
         self::assertSame('user@example.com', $type->normalize('user@example.com', $defaultStorage));
         self::assertSame('user@example.com', $type->denormalize('user@example.com', $defaultStorage));
@@ -1015,8 +1096,28 @@ final class BuiltInFieldTypesTest extends TestCase
             'Contact Email',
             constraints: ['minLength' => 20, 'maxLength' => 10],
         );
-        $this->expectException(EntityException::class);
-        $type->jsonSchema($defaultStorage, $invertedInstance);
+        try {
+            $type->jsonSchema($defaultStorage, $invertedInstance);
+            self::fail('Expected EntityException when minLength exceeds explicit maxLength.');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('minLength', $e->getMessage());
+            self::assertStringContainsString('maxLength', $e->getMessage());
+        }
+
+        $exceedsDefaultInstance = new FieldInstanceDefinition(
+            'content',
+            'article',
+            'contact_email',
+            'Contact Email',
+            constraints: ['minLength' => 255],
+        );
+        try {
+            $type->jsonSchema($defaultStorage, $exceedsDefaultInstance);
+            self::fail('Expected EntityException when minLength exceeds default maxLength (254).');
+        } catch (EntityException $e) {
+            self::assertStringContainsString('255', $e->getMessage());
+            self::assertStringContainsString('254', $e->getMessage());
+        }
     }
 
     #[DataProvider('invalidEmailsProvider')]

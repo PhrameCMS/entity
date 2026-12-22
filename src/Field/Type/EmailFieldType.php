@@ -12,6 +12,8 @@ use PhrameCms\Entity\Schema\FieldStorageDefinition;
 
 final readonly class EmailFieldType extends AbstractFieldType
 {
+    public const int DEFAULT_MAX_LENGTH = 254;
+
     private const string CONTROL_CHAR_REGEX = '/[\x00-\x1F\x7F]/';
 
     public function type(): string
@@ -22,9 +24,9 @@ final readonly class EmailFieldType extends AbstractFieldType
     public function jsonSchema(FieldStorageDefinition $storage, FieldInstanceDefinition $instance): array
     {
         $minLength = $this->resolveNonNegativeInt('minLength', $storage, $instance);
-        $maxLength = $this->resolveNonNegativeInt('maxLength', $storage, $instance);
+        $maxLength = $this->resolveNonNegativeInt('maxLength', $storage, $instance) ?? self::DEFAULT_MAX_LENGTH;
 
-        if ($minLength !== null && $maxLength !== null && $minLength > $maxLength) {
+        if ($minLength !== null && $minLength > $maxLength) {
             throw new EntityException(sprintf(
                 'Constraint "minLength" (%d) cannot exceed "maxLength" (%d) on field "%s.%s".',
                 $minLength,
@@ -43,9 +45,7 @@ final readonly class EmailFieldType extends AbstractFieldType
             $schema['minLength'] = $minLength;
         }
 
-        if ($maxLength !== null) {
-            $schema['maxLength'] = $maxLength;
-        }
+        $schema['maxLength'] = $maxLength;
 
         return $schema;
     }

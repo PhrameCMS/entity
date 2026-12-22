@@ -493,6 +493,7 @@ final class BundleSchemaCompilerTest extends TestCase
             'items' => [
                 'type' => 'string',
                 'format' => 'email',
+                'maxLength' => 254,
             ],
             'title' => 'CC Emails',
             'x-phrame-weight' => 0,
